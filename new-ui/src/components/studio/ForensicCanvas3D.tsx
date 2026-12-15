@@ -1,18 +1,19 @@
 import React, {Suspense} from 'react';
 import {Canvas} from '@react-three/fiber';
 import * as THREE from 'three';
-import {CaseEdge, Scene3D} from './Scene3D';
+import {Scene3D} from './Scene3D';
+import {GraphEdgeData, GraphNodeData, NodeType} from '../../utils/mapTraceToGraph';
 
 interface ForensicCanvas3DProps {
-  nodes: string[];
-  edges: CaseEdge[];
-  exits: any[];
-  boundaries: any[];
+  nodes: GraphNodeData[];
+  edges: GraphEdgeData[];
+  hiddenNodeTypes: Set<NodeType>;
+  focusedNodeIds: Set<string> | null;
   visibleHop: number;
-  selectedAddress: string | null;
+  selectedNodeId: string | null;
   selectedEdgeId: string | null;
-  onSelectNode: (address: string) => void;
-  onSelectEdge: (edge: CaseEdge) => void;
+  onSelectNode: (node: GraphNodeData) => void;
+  onSelectEdge: (edge: GraphEdgeData) => void;
   resetViewTrigger: number;
   onDeselect?: () => void;
 }
@@ -20,10 +21,10 @@ interface ForensicCanvas3DProps {
 export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
   nodes,
   edges,
-  exits,
-  boundaries,
+  hiddenNodeTypes,
+  focusedNodeIds,
   visibleHop,
-  selectedAddress,
+  selectedNodeId,
   selectedEdgeId,
   onSelectNode,
   onSelectEdge,
@@ -33,7 +34,7 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
   return (
     <div className="canvas-3d-frame">
       <Canvas
-        camera={{position: [0, 10, 32], fov: 46}}
+        camera={{position: [0, 10, 34], fov: 46}}
         onPointerMissed={() => onDeselect?.()}
         gl={{
           antialias: true,
@@ -43,7 +44,7 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
         }}
         dpr={[1, 2]}
       >
-        <color attach="background" args={['#141418']} />
+        <color attach="background" args={['#111318']} />
         <ambientLight intensity={0.65} />
         <directionalLight position={[12, 20, 16]} intensity={0.75} />
 
@@ -51,10 +52,10 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
           <Scene3D
             nodes={nodes}
             edges={edges}
-            exits={exits}
-            boundaries={boundaries}
+            hiddenNodeTypes={hiddenNodeTypes}
+            focusedNodeIds={focusedNodeIds}
             visibleHop={visibleHop}
-            selectedAddress={selectedAddress}
+            selectedNodeId={selectedNodeId}
             selectedEdgeId={selectedEdgeId}
             onSelectNode={onSelectNode}
             onSelectEdge={onSelectEdge}

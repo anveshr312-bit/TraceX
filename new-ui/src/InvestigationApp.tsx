@@ -1,24 +1,29 @@
-import {useEffect, useRef, useState} from 'react';
-import {Download, FileText, History, Play, RefreshCw, RotateCcw, Upload, X} from 'lucide-react';
+import {useEffect, useMemo, useRef, useState} from 'react';
+import {
+  Download,
+  FileText,
+  History,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Upload,
+  X,
+} from 'lucide-react';
 import './investigation.css';
 import {ComplaintIntake, RegistryPanel, CaseWorkflow} from './WorkflowPanels';
 import {ForensicCanvas3D} from './components/studio/ForensicCanvas3D';
-
-type Event = {
-  id: string;
-  from: string;
-  to: string;
-  amount: string;
-  raw_amount: string;
-  attributed_raw: string;
-  decimals: number;
-  asset: string;
-  tx_hash: string;
-  hop_number: number;
-  evidence_id: string;
-  timestamp: number;
-  mode: string;
-};
+import {NODE_COLORS} from './components/studio/Scene3D';
+import {
+  formatUnits,
+  GraphEdgeData,
+  GraphNodeData,
+  mapTraceToGraph,
+  NodeType,
+  TraceEvent,
+  TraceResult,
+} from './utils/mapTraceToGraph';
 
 type Case = {
   id: string;
@@ -35,22 +40,18 @@ type Case = {
     paused_for_budget?: boolean;
     retry_at?: number;
   };
-  result?: {
-    nodes: string[];
-    edges: Event[];
-    findings: any[];
-    exits: any[];
-    limitations: string[];
-    attribution_explanation: string;
-    boundaries: any[];
-    stopped_branches?: any[];
-    label_snapshot?: any[];
-    principal_raw?: string;
-    decimals?: number;
-    asset?: string;
-    execution_request?: {end_timestamp?: number};
-  };
+  result?: TraceResult;
 };
+
+const NODE_TYPE_LABELS: Record<NodeType, string> = {
+  FRAUD_ORIGIN: 'Origin',
+  EXCHANGE_EXIT: 'VASP Exit',
+  MIXER: 'Boundary / Mixer',
+  PEEL_CHAIN: 'Hop 1 / Peel',
+  INTERMEDIATE: 'Intermediate',
+};
+
+const ALL_NODE_TYPES: NodeType[] = ['FRAUD_ORIGIN', 'EXCHANGE_EXIT', 'MIXER', 'PEEL_CHAIN', 'INTERMEDIATE'];
 
 const endpoint = import.meta.env.VITE_API_URL || '';
 const short = (s: string) => (s.length > 22 ? `${s.slice(0, 10)}…${s.slice(-8)}` : s);
@@ -83,6 +84,16 @@ export default function InvestigationApp() {
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState('INVESTIGATION');
   const [pollVersion, setPollVersion] = useState(0);
+  const [showNewCase, setShowNewCase] = useState(false);
+  const [showAdminTools, setShowAdminTools] = useState(false);
+
+  const [hiddenNodeTypes, setHiddenNodeTypes] = useState<Set<NodeType>>(new Set());
+  const [focusedFindingIdx, setFocusedFindingIdx] = useState<number | null>(null);
+  const [selectedNode, setSelectedNode] = useState<GraphNodeData | null>(null);
+  const [selectedEdge, setSelectedEdge] = useState<GraphEdgeData | null>(null);
+  const [viewMode, setViewMode] = useState<'3D' | '2D'>('3D');
+  const [resetViewTrigger, setResetViewTrigger] = useState(0);
+
   const csrf = useRef('');
   const selection = useRef<string | null>(null);
   const detailRef = useRef<HTMLElement | null>(null);
@@ -135,6 +146,9 @@ export default function InvestigationApp() {
     setActive(null);
     setDetail(null);
     setError('');
+    setSelectedNode(null);
+    setSelectedEdge(null);
+    setFocusedFindingIdx(null);
     if (!selected) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -164,6 +178,28 @@ export default function InvestigationApp() {
     }
   }, [detail]);
 
+  const result = active?.result;
+  const mappedGraph = useMemo(() => mapTraceToGraph(result), [result]);
+  const [visibleHop, setVisibleHop] = useState<number>(0);
+
+  useEffect(() => {
+    setVisibleHop(mappedGraph.maxHop);
+  }, [mappedGraph.maxHop, active?.id]);
+
+  const focusedNodeIds = useMemo(() => {
+    if (focusedFindingIdx === null || !result?.findings?.[focusedFindingIdx]) return null;
+    const targetFinding = result.findings[focusedFindingIdx];
+    const evSet = new Set(targetFinding.evidence_ids || []);
+    const matched = new Set<string>();
+    for (const edge of mappedGraph.edges) {
+      if (evSet.has(edge.evidence_id)) {
+        matched.add(edge.from.toLowerCase());
+        matched.add(edge.to.toLowerCase());
+      }
+    }
+    return matched.size > 0 ? matched : null;
+  }, [focusedFindingIdx, result, mappedGraph.edges]);
+
   async function action(path: string, body?: unknown, download?: string) {
     const id = selected;
     setBusy(true);
@@ -187,6 +223,7 @@ export default function InvestigationApp() {
   }
 
   const created = (id: string) => {
+    setShowNewCase(false);
     setSelected(id);
     refresh().catch(e => setError(e.message));
   };
@@ -241,22 +278,36 @@ export default function InvestigationApp() {
     );
   }
 
-  const result = active?.result;
   const isRunning = active ? ['queued', 'running'].includes(active.status) : false;
+  const hasInspector = Boolean(selectedNode || selectedEdge);
 
   return (
     <div className="ix">
       <header>
         <div>
-          <p className="eyebrow">TraceX</p>
-          <h1>Investigation workspace</h1>
+          <p className="eyebrow">TraceX / Forensic investigation dashboard</p>
+          <h1>{active ? active.reference : 'Investigation workspace'}</h1>
         </div>
         <div className="header-meta">
+          {active && (
+            <span className={'mode ' + (active.mode === 'DEMONSTRATION' ? 'demo' : '')}>
+              <span className="status-dot" />
+              {active.mode} · {active.status.toUpperCase()}
+            </span>
+          )}
+          <button className="primary" onClick={() => setShowNewCase(true)}>
+            <Plus size={16} strokeWidth={1.5} />
+            New Case
+          </button>
+          <button onClick={() => setShowAdminTools(v => !v)}>
+            <SlidersHorizontal size={16} strokeWidth={1.5} />
+            Registry &amp; Metrics
+          </button>
           <span>
             {user.username} · {user.role}
           </span>
           {user.development_mode ? (
-            <span className="muted">Local development — login bypassed</span>
+            <span className="muted">Local development</span>
           ) : (
             <button
               onClick={async () => {
@@ -284,28 +335,131 @@ export default function InvestigationApp() {
         </p>
       )}
 
-      <div className="toolbar-row">
-        <details>
-          <summary>Operational measurements and integrations</summary>
-          <div className="btn-row">
-            <button onClick={() => action('/metrics')}>Measured run statistics</button>
-            <button onClick={() => action('/integrations/status')}>Integration availability</button>
+      {showAdminTools && (
+        <div className="toolbar-row">
+          <details open>
+            <summary>Operational measurements and integrations</summary>
+            <div className="btn-row">
+              <button onClick={() => action('/metrics')}>Measured run statistics</button>
+              <button onClick={() => action('/integrations/status')}>Integration availability</button>
+            </div>
+          </details>
+          <RegistryPanel api={call} onError={setError} role={user.role} />
+        </div>
+      )}
+
+      {showNewCase && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Open new case">
+          <div className="modal-card">
+            <div className="inspection-head">
+              <h2>New investigation case</h2>
+              <button onClick={() => setShowNewCase(false)}>
+                <X size={16} strokeWidth={1.5} />
+                Close
+              </button>
+            </div>
+            <ComplaintIntake api={call} onError={setError} onCreated={created} />
+            <details>
+              <summary>Advanced transaction input / demonstration</summary>
+              <form
+                onSubmit={async e => {
+                  e.preventDefault();
+                  setBusy(true);
+                  setError('');
+                  const f = new FormData(e.currentTarget);
+                  try {
+                    const c = await call('/cases', {
+                      reference: f.get('reference'),
+                      mode,
+                      chain: f.get('chain'),
+                      tx_hash: mode === 'DEMONSTRATION' ? '0x' + '0'.repeat(64) : f.get('tx_hash'),
+                      event_index: Number(f.get('event_index')),
+                      max_hops: Number(f.get('max_hops')),
+                      max_nodes: Number(f.get('max_nodes')),
+                      max_pages: 5,
+                      include_internal: f.get('include_internal') === 'on',
+                      end_timestamp: f.get('end_time')
+                        ? Math.floor(new Date(String(f.get('end_time'))).getTime() / 1000)
+                        : null,
+                    });
+                    await refresh();
+                    created(c.id);
+                  } catch (e: any) {
+                    setError(e.message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <label>
+                  Reference
+                  <input name="reference" required maxLength={160} />
+                </label>
+                <label>
+                  Mode
+                  <select value={mode} onChange={e => setMode(e.target.value)}>
+                    <option>INVESTIGATION</option>
+                    <option>DEMONSTRATION</option>
+                  </select>
+                </label>
+                <label>
+                  Chain
+                  <select name="chain" key={mode}>
+                    {(mode === 'DEMONSTRATION' ? ['ETH'] : ['ETH', 'POLYGON', 'BSC', 'TRON']).map(c => (
+                      <option key={c}>{c}</option>
+                    ))}
+                  </select>
+                </label>
+                {mode === 'INVESTIGATION' ? (
+                  <label>
+                    Incident transaction hash
+                    <input name="tx_hash" required pattern="(0x)?[a-fA-F0-9]{64}" />
+                  </label>
+                ) : (
+                  <p className="warning">Explicit synthetic fixture. No real-world attribution.</p>
+                )}
+                <label>
+                  Transfer event index (-1 for native transfer)
+                  <input name="event_index" type="number" defaultValue={-1} min={-1} required />
+                </label>
+                <label>
+                  Maximum downstream hops
+                  <input name="max_hops" type="number" min={1} max={15} defaultValue={5} required />
+                </label>
+                <label>
+                  Maximum addresses
+                  <input name="max_nodes" type="number" min={2} max={1000} defaultValue={100} required />
+                </label>
+                <label>
+                  End time (local; optional)
+                  <input name="end_time" type="datetime-local" />
+                </label>
+                <label className="checkbox">
+                  <input type="checkbox" name="include_internal" />
+                  <span>Include supported EVM internal native transfers (requires callTracer)</span>
+                </label>
+                <div className="btn-row">
+                  <button className="primary" disabled={busy}>
+                    Queue investigation
+                  </button>
+                </div>
+              </form>
+            </details>
           </div>
-        </details>
-        <RegistryPanel api={call} onError={setError} role={user.role} />
-      </div>
+        </div>
+      )}
 
       <div className="workspace">
         <aside>
           <div className="section-head">
-            <h2>Investigations</h2>
+            <h2>Cases</h2>
             <button onClick={() => refresh().catch(e => setError(e.message))} title="Refresh case list">
               <RefreshCw size={16} strokeWidth={1.5} />
               Refresh
             </button>
           </div>
           <div className="case-list">
-            {cases.length === 0 && <p className="muted">No cases recorded yet.</p>}
+            {cases.length === 0 && <p className="muted">No cases recorded yet. Click New Case to begin.</p>}
             {cases.map(c => (
               <button
                 className={'case ' + (selected === c.id ? 'chosen' : '')}
@@ -320,98 +474,51 @@ export default function InvestigationApp() {
             ))}
           </div>
 
-          <ComplaintIntake api={call} onError={setError} onCreated={created} />
-
-          <details>
-            <summary>Advanced transaction input / demonstration</summary>
-            <h2>Open a case</h2>
-            <form
-              onSubmit={async e => {
-                e.preventDefault();
-                setBusy(true);
-                setError('');
-                const f = new FormData(e.currentTarget);
-                try {
-                  const c = await call('/cases', {
-                    reference: f.get('reference'),
-                    mode,
-                    chain: f.get('chain'),
-                    tx_hash: mode === 'DEMONSTRATION' ? '0x' + '0'.repeat(64) : f.get('tx_hash'),
-                    event_index: Number(f.get('event_index')),
-                    max_hops: Number(f.get('max_hops')),
-                    max_nodes: Number(f.get('max_nodes')),
-                    max_pages: 5,
-                    include_internal: f.get('include_internal') === 'on',
-                    end_timestamp: f.get('end_time')
-                      ? Math.floor(new Date(String(f.get('end_time'))).getTime() / 1000)
-                      : null,
-                  });
-                  await refresh();
-                  setSelected(c.id);
-                } catch (e: any) {
-                  setError(e.message);
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              <label>
-                Reference
-                <input name="reference" required maxLength={160} />
-              </label>
-              <label>
-                Mode
-                <select value={mode} onChange={e => setMode(e.target.value)}>
-                  <option>INVESTIGATION</option>
-                  <option>DEMONSTRATION</option>
-                </select>
-              </label>
-              <label>
-                Chain
-                <select name="chain" key={mode}>
-                  {(mode === 'DEMONSTRATION' ? ['ETH'] : ['ETH', 'POLYGON', 'BSC', 'TRON']).map(c => (
-                    <option key={c}>{c}</option>
-                  ))}
-                </select>
-              </label>
-              {mode === 'INVESTIGATION' ? (
-                <label>
-                  Incident transaction hash
-                  <input name="tx_hash" required pattern="(0x)?[a-fA-F0-9]{64}" />
-                </label>
-              ) : (
-                <p className="warning">Explicit synthetic fixture. No real-world attribution.</p>
-              )}
-              <label>
-                Transfer event index (-1 for native transfer)
-                <input name="event_index" type="number" defaultValue={-1} min={-1} required />
-              </label>
-              <label>
-                Maximum downstream hops
-                <input name="max_hops" type="number" min={1} max={15} defaultValue={5} required />
-              </label>
-              <label>
-                Maximum addresses
-                <input name="max_nodes" type="number" min={2} max={1000} defaultValue={100} required />
-              </label>
-              <label>
-                End time (local; optional)
-                <input name="end_time" type="datetime-local" />
-              </label>
-              <label className="checkbox">
-                <input type="checkbox" name="include_internal" />
-                <span>Include supported EVM internal native transfers (requires callTracer)</span>
-              </label>
-              <div className="btn-row">
-                <button className="primary" disabled={busy}>
-                  Queue investigation
-                </button>
+          {result && (
+            <>
+              <h3>Node filters</h3>
+              <div className="filter-chips">
+                {ALL_NODE_TYPES.map(t => {
+                  const visible = !hiddenNodeTypes.has(t);
+                  return (
+                    <button
+                      key={t}
+                      className={'filter-chip ' + (visible ? 'active' : '')}
+                      onClick={() =>
+                        setHiddenNodeTypes(prev => {
+                          const next = new Set(prev);
+                          if (next.has(t)) next.delete(t);
+                          else next.add(t);
+                          return next;
+                        })
+                      }
+                    >
+                      <span className="legend-swatch" style={{background: NODE_COLORS[t]}} />
+                      {NODE_TYPE_LABELS[t]}
+                    </button>
+                  );
+                })}
               </div>
-            </form>
-            <p className="muted">
-              Configured RPC nodes and Etherscan receive EVM queries. TronGrid receives TRON queries. Provider responses are preserved. No LLM receives case data.
-            </p>
-          </details>
+
+              <h3>Findings ({result.findings.length})</h3>
+              {result.findings.length === 0 ? (
+                <p className="muted">No rule findings for preserved events.</p>
+              ) : (
+                <div className="case-list">
+                  {result.findings.map((f, idx) => (
+                    <button
+                      key={idx}
+                      className={'case ' + (focusedFindingIdx === idx ? 'chosen' : '')}
+                      onClick={() => setFocusedFindingIdx(prev => (prev === idx ? null : idx))}
+                    >
+                      <strong>{f.rule}</strong>
+                      <small>{f.classification}</small>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
         </aside>
 
         <main>
@@ -432,24 +539,290 @@ export default function InvestigationApp() {
             <div className="empty">
               <h2>Select or open an investigation</h2>
               <p>Results appear only from a persisted case. Missing evidence stays unavailable.</p>
+              <div className="btn-row">
+                <button className="primary" onClick={() => setShowNewCase(true)}>
+                  <Plus size={16} strokeWidth={1.5} />
+                  New Case
+                </button>
+              </div>
             </div>
           ) : (
             <>
-              <div className={'mode ' + (active.mode === 'DEMONSTRATION' ? 'demo' : '')}>
-                <span className="status-dot" />
-                <span>
-                  {active.mode} · {active.status.toUpperCase()}
-                </span>
-              </div>
-              <h2>{active.reference}</h2>
-              <p className="muted mono">{active.id}</p>
               {active.error && <p className="error">{active.error}</p>}
 
-              <div className="btn-row">
+              {isRunning && (
+                <section className="case-outcome" aria-live="polite">
+                  <h3>Investigation running in background</h3>
+                  <p>
+                    {active.progress?.phase || 'Waiting for a worker'} · {active.progress?.saved_responses || 0} provider responses · {result?.edges.length || 0} transfers · slice {active.progress?.slices || 0}
+                  </p>
+                  {active.progress?.retry_at && (
+                    <p>Next retry: {new Date(active.progress.retry_at * 1000).toLocaleTimeString()}</p>
+                  )}
+                  <button
+                    onClick={async () => {
+                      await action(`/cases/${active.id}/cancel`, {});
+                      setSelected(null);
+                      await refresh();
+                    }}
+                  >
+                    Cancel investigation
+                  </button>
+                </section>
+              )}
+
+              {result ? (
+                <>
+                  <section className="kpi-grid" aria-label="Case summary metrics">
+                    <div className="kpi-card">
+                      <p className="kpi-label">Traced amount</p>
+                      <p className="kpi-value">
+                        {formatUnits(result.principal_raw, result.decimals ?? 18)}
+                      </p>
+                      <p className="kpi-sub">
+                        {result.asset || 'native'} ({result.decimals ?? 18} decimals)
+                      </p>
+                    </div>
+                    <div className="kpi-card">
+                      <p className="kpi-label">Addresses examined</p>
+                      <p className="kpi-value">{result.nodes.length}</p>
+                      <p className="kpi-sub">Observed in scope</p>
+                    </div>
+                    <div className="kpi-card">
+                      <p className="kpi-label">Observed transfers</p>
+                      <p className="kpi-value">{result.edges.length}</p>
+                      <p className="kpi-sub">
+                        Hops {mappedGraph.minHop}–{mappedGraph.maxHop}
+                      </p>
+                    </div>
+                    <div className="kpi-card">
+                      <p className="kpi-label">Exits / Boundaries</p>
+                      <p className="kpi-value">
+                        {result.exits.length} / {result.boundaries.length}
+                      </p>
+                      <p className="kpi-sub">
+                        {result.exits.length > 0 ? 'VASP reached' : 'Unresolved'}
+                      </p>
+                    </div>
+                  </section>
+
+                  <div className={'graph-split ' + (hasInspector ? 'with-inspector' : '')}>
+                    <div className="graph-panel">
+                      <div className="graph-toolbar">
+                        <div className="btn-row" style={{margin: 0}}>
+                          <button
+                            className={viewMode === '3D' ? 'primary' : ''}
+                            onClick={() => setViewMode(v => (v === '3D' ? '2D' : '3D'))}
+                          >
+                            {viewMode === '3D' ? '2D View' : '3D View'}
+                          </button>
+                          {viewMode === '3D' && (
+                            <button onClick={() => setResetViewTrigger(t => t + 1)}>
+                              <RotateCcw size={16} strokeWidth={1.5} />
+                              Recenter
+                            </button>
+                          )}
+                          <button
+                            disabled={busy || isRunning}
+                            onClick={() =>
+                              action(`/cases/${active.id}/evidence/export`, {}, `${active.mode}_${active.id}_evidence.json`)
+                            }
+                          >
+                            <Download size={16} strokeWidth={1.5} />
+                            Export
+                          </button>
+                          <a
+                            target="_blank"
+                            rel="noreferrer"
+                            href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${active.id}/report.pdf`}
+                          >
+                            PDF Report
+                          </a>
+                          <a
+                            target="_blank"
+                            rel="noreferrer"
+                            href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${active.id}/report`}
+                          >
+                            HTML Report
+                          </a>
+                        </div>
+                      </div>
+
+                      {mappedGraph.nodes.length === 0 ? (
+                        <div className="empty">
+                          <p>No transfers recorded for this case yet.</p>
+                        </div>
+                      ) : viewMode === '3D' ? (
+                        <ForensicCanvas3D
+                          nodes={mappedGraph.nodes}
+                          edges={mappedGraph.edges}
+                          hiddenNodeTypes={hiddenNodeTypes}
+                          focusedNodeIds={focusedNodeIds}
+                          visibleHop={visibleHop}
+                          selectedNodeId={selectedNode?.id || null}
+                          selectedEdgeId={selectedEdge?.id || null}
+                          onSelectNode={node => {
+                            setSelectedEdge(null);
+                            setSelectedNode(node);
+                          }}
+                          onSelectEdge={edge => {
+                            setSelectedNode(null);
+                            setSelectedEdge(edge);
+                          }}
+                          resetViewTrigger={resetViewTrigger}
+                          onDeselect={() => {
+                            setSelectedNode(null);
+                            setSelectedEdge(null);
+                          }}
+                        />
+                      ) : (
+                        <TransferGraph
+                          nodes={result.nodes}
+                          edges={result.edges.filter(e => e.hop_number <= visibleHop)}
+                        />
+                      )}
+
+                      {mappedGraph.maxHop > mappedGraph.minHop && (
+                        <div className="hop-bar">
+                          <span>
+                            Hops {mappedGraph.minHop} → {visibleHop} (max {mappedGraph.maxHop})
+                          </span>
+                          <input
+                            type="range"
+                            min={mappedGraph.minHop}
+                            max={mappedGraph.maxHop}
+                            step={1}
+                            value={visibleHop}
+                            onChange={e => setVisibleHop(Number(e.target.value))}
+                            aria-label="Filter visible hops"
+                          />
+                          <button
+                            onClick={() => setVisibleHop(v => Math.max(mappedGraph.minHop, v - 1))}
+                            disabled={visibleHop <= mappedGraph.minHop}
+                          >
+                            -1
+                          </button>
+                          <button
+                            onClick={() => setVisibleHop(v => Math.min(mappedGraph.maxHop, v + 1))}
+                            disabled={visibleHop >= mappedGraph.maxHop}
+                          >
+                            +1
+                          </button>
+                          <button
+                            onClick={() => setVisibleHop(mappedGraph.maxHop)}
+                            disabled={visibleHop === mappedGraph.maxHop}
+                          >
+                            All
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {hasInspector && (
+                      <aside className="inspector-drawer" aria-label="Selected item inspector">
+                        {selectedNode && (
+                          <>
+                            <div className="inspection-head">
+                              <h4>Selected address</h4>
+                              <button onClick={() => setSelectedNode(null)}>
+                                <X size={16} strokeWidth={1.5} />
+                              </button>
+                            </div>
+                            <dl>
+                              <dt>Address</dt>
+                              <dd className="address">{selectedNode.address}</dd>
+                              <dt>Classification</dt>
+                              <dd>{NODE_TYPE_LABELS[selectedNode.type]}</dd>
+                              <dt>Observed hop</dt>
+                              <dd>{selectedNode.hop_number}</dd>
+                              <dt>Attributed inflow</dt>
+                              <dd>
+                                {selectedNode.amount} {selectedNode.asset} ({selectedNode.attributed_raw} raw)
+                              </dd>
+                              <dt>Transfers</dt>
+                              <dd>
+                                {selectedNode.inboundCount} in · {selectedNode.outboundCount} out
+                              </dd>
+                              <dt>Attribution / boundary</dt>
+                              <dd>
+                                {selectedNode.exit
+                                  ? `${selectedNode.exit.name} (${selectedNode.exit.kind})`
+                                  : selectedNode.boundary
+                                  ? `${selectedNode.boundary.kind} (${selectedNode.boundary.status})`
+                                  : 'Unattributed'}
+                              </dd>
+                            </dl>
+                            {selectedNode.findings.length > 0 && (
+                              <>
+                                <h4>Linked findings</h4>
+                                {selectedNode.findings.map((f, i) => (
+                                  <p key={i} className="muted">
+                                    <strong>{f.rule}:</strong> {f.explanation}
+                                  </p>
+                                ))}
+                              </>
+                            )}
+                            {selectedNode.evidence_ids.length > 0 && (
+                              <div className="btn-row">
+                                {selectedNode.evidence_ids.map(eid => (
+                                  <button key={eid} onClick={() => action(`/cases/${active.id}/evidence/${eid}`)}>
+                                    Inspect {short(eid)}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {selectedEdge && (
+                          <>
+                            <div className="inspection-head">
+                              <h4>Selected transfer</h4>
+                              <button onClick={() => setSelectedEdge(null)}>
+                                <X size={16} strokeWidth={1.5} />
+                              </button>
+                            </div>
+                            <dl>
+                              <dt>From → To</dt>
+                              <dd className="address">
+                                {selectedEdge.from} → {selectedEdge.to}
+                              </dd>
+                              <dt>Hop number</dt>
+                              <dd>{selectedEdge.hop_number}</dd>
+                              <dt>Observed amount</dt>
+                              <dd>
+                                {selectedEdge.amount} ({selectedEdge.asset})
+                              </dd>
+                              <dt>Attributed upper bound</dt>
+                              <dd>{exact(selectedEdge.attributed_raw, selectedEdge.decimals)}</dd>
+                              <dt>Transaction hash</dt>
+                              <dd className="address">{selectedEdge.tx_hash}</dd>
+                              <dt>Timestamp</dt>
+                              <dd>{new Date(selectedEdge.timestamp * 1000).toISOString()}</dd>
+                            </dl>
+                            <div className="btn-row">
+                              <button onClick={() => action(`/cases/${active.id}/evidence/${selectedEdge.evidence_id}`)}>
+                                Inspect evidence {short(selectedEdge.evidence_id)}
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </aside>
+                    )}
+                  </div>
+                </>
+              ) : (
+                !isRunning && (
+                  <div className="empty">
+                    <p>No trace result persisted yet for this case.</p>
+                  </div>
+                )
+              )}
+
+              <nav className="action-bar" aria-label="Case actions">
                 {!isRunning && (
                   <button
                     disabled={busy}
-                    title="Creates a separate run with current evidence and reviewed labels; preserves this case unchanged"
                     onClick={async () => {
                       setBusy(true);
                       try {
@@ -463,7 +836,7 @@ export default function InvestigationApp() {
                     }}
                   >
                     <RotateCcw size={16} strokeWidth={1.5} />
-                    Run a fresh investigation with these details
+                    Rerun fresh
                   </button>
                 )}
                 {active.progress?.paused_for_budget && (
@@ -483,81 +856,9 @@ export default function InvestigationApp() {
                     }}
                   >
                     <Play size={16} strokeWidth={1.5} />
-                    Continue saved investigation
+                    Resume
                   </button>
                 )}
-              </div>
-
-              {isRunning && (
-                <section className="case-outcome" aria-live="polite">
-                  <h3>Investigation continues in the background</h3>
-                  <p>
-                    You can leave this page and return. Saved evidence is reused automatically when a work slice ends. Displayed paths are provisional until the run finishes.
-                  </p>
-                  <p>
-                    {active.progress?.phase || 'Waiting for a worker'} · {active.progress?.saved_responses || 0} provider responses preserved · {result?.edges.length || 0} transfers displayed · work slice {active.progress?.slices || 0}
-                  </p>
-                  {active.progress?.retry_at && (
-                    <p>Next provider retry: {new Date(active.progress.retry_at * 1000).toLocaleTimeString()}. No action is needed.</p>
-                  )}
-                  <button
-                    onClick={async () => {
-                      await action(`/cases/${active.id}/cancel`, {});
-                      setSelected(null);
-                      await refresh();
-                    }}
-                  >
-                    Cancel investigation
-                  </button>
-                </section>
-              )}
-
-              {result && (
-                <section className="case-outcome">
-                  <h3>
-                    {isRunning
-                      ? 'Following the reported funds'
-                      : result.exits.length
-                      ? 'Reviewed service endpoints reached'
-                      : 'Exchange identification remains unresolved'}
-                  </h3>
-                  <p>
-                    {result.edges.length} observed transfers connect {result.nodes.length} addresses in the examined scope. An address identifies a destination on the network; it does not identify a person.
-                  </p>
-                  {result.exits.length > 0 ? (
-                    <p>
-                      Reached: {result.exits.map(x => x.name).join(', ')}. Review the source evidence and paths below before taking action.
-                    </p>
-                  ) : (
-                    <p>No reviewed exchange endpoint has been established. This does not mean the funds never reached an exchange.</p>
-                  )}
-                  {result.label_snapshot &&
-                    result.label_snapshot.filter(x => x.chain === active.request.chain && x.kind === 'EXCHANGE').length === 0 && (
-                      <p className="warning">
-                        Attribution coverage is missing: this run has no reviewed exchange addresses for {active.request.chain}. An administrator needs to connect or maintain a sourced attribution registry. Tracing alone cannot supply exchange names.
-                      </p>
-                    )}
-                  <p>
-                    <strong>Next step: </strong>
-                    {isRunning
-                      ? 'Let the worker continue; you can return later.'
-                      : active.progress?.paused_for_budget
-                      ? 'Continue the saved investigation using the button above.'
-                      : result.exits.length
-                      ? 'Review the reached service, supporting transfers, and verified contact in the case findings.'
-                      : 'Review the coverage limitations below. Missing provider access and attribution sources need administrator attention.'}
-                  </p>
-                </section>
-              )}
-
-              <nav className="action-bar" aria-label="Case actions">
-                <button
-                  disabled={busy || isRunning}
-                  onClick={() => action(`/cases/${active.id}/evidence/export`, {}, `${active.mode}_${active.id}_evidence.json`)}
-                >
-                  <Download size={16} strokeWidth={1.5} />
-                  Export evidence
-                </button>
                 <button onClick={() => action(`/cases/${active.id}/audit`)}>
                   <History size={16} strokeWidth={1.5} />
                   Audit history
@@ -571,7 +872,7 @@ export default function InvestigationApp() {
                   onClick={() => action(`/cases/${active.id}/replay`, {})}
                 >
                   <RotateCcw size={16} strokeWidth={1.5} />
-                  Replay preserved evidence
+                  Replay
                 </button>
                 <label className="file-btn">
                   <Upload size={16} strokeWidth={1.5} />
@@ -602,12 +903,7 @@ export default function InvestigationApp() {
 
               {result && (
                 <>
-                  {result.execution_request?.end_timestamp && (
-                    <p className="muted">
-                      This run examines transfers up to {new Date(result.execution_request.end_timestamp * 1000).toLocaleString()}. Monitoring creates a new evidence snapshot for later activity.
-                    </p>
-                  )}
-                  <p>{result.attribution_explanation}</p>
+                  <p className="muted">{result.attribution_explanation}</p>
                   {result.limitations.length > 0 && (
                     <section className="warning">
                       <h3>Coverage and limitations</h3>
@@ -619,8 +915,8 @@ export default function InvestigationApp() {
                     </section>
                   )}
                   {Boolean(result.stopped_branches?.length) && (
-                    <details open>
-                      <summary>Where tracing stopped</summary>
+                    <details>
+                      <summary>Where tracing stopped ({result.stopped_branches?.length})</summary>
                       {result.stopped_branches?.map((b: any, i: number) => (
                         <article key={i}>
                           <strong>{b.code.replaceAll('_', ' ')}</strong>
@@ -632,78 +928,50 @@ export default function InvestigationApp() {
                     </details>
                   )}
 
-                  <h3>Observed transfer graph</h3>
-                  <TraceGraphPanel
-                    nodes={result.nodes}
-                    edges={result.edges}
-                    exits={result.exits}
-                    boundaries={result.boundaries}
-                    onInspectEvidence={(eid: string) => action(`/cases/${active.id}/evidence/${eid}`)}
-                  />
-                  <p className="muted">
-                    Edges are transfers, not proof of common ownership. Amounts below are exact; no fiat conversion or account balance is inferred.
-                  </p>
-
-                  <div className="table">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>Hop</th>
-                          <th>From → To</th>
-                          <th>Observed amount / asset</th>
-                          <th>Attributed upper bound</th>
-                          <th>Evidence</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {result.edges.map(e => (
-                          <tr key={e.id}>
-                            <td>{e.hop_number}</td>
-                            <td title={e.from + ' → ' + e.to}>
-                              <span className="address">
-                                {short(e.from)} → {short(e.to)}
-                              </span>
-                              <small className="address" title={e.id}>
-                                Event: {e.id}
-                              </small>
-                              <small className="address">
-                                {short(e.tx_hash)} · {new Date(e.timestamp * 1000).toISOString()}
-                              </small>
-                            </td>
-                            <td>
-                              {e.amount}
-                              <small>{e.asset}</small>
-                            </td>
-                            <td>{exact(e.attributed_raw, e.decimals)}</td>
-                            <td>
-                              <button onClick={() => action(`/cases/${active.id}/evidence/${e.evidence_id}`)}>Inspect</button>
-                            </td>
+                  <details open>
+                    <summary>Observed transfer ledger ({result.edges.length})</summary>
+                    <div className="table">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Hop</th>
+                            <th>From → To</th>
+                            <th>Observed amount / asset</th>
+                            <th>Attributed upper bound</th>
+                            <th>Evidence</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <h3>Observations and inferences</h3>
-                  {result.findings.length ? (
-                    result.findings.map((f, i) => (
-                      <article key={i}>
-                        <strong>
-                          {f.classification} · {f.rule}
-                        </strong>
-                        <p>{f.explanation}</p>
-                        <div className="btn-row">
-                          {f.evidence_ids.map((id: string) => (
-                            <button key={id} onClick={() => action(`/cases/${active.id}/evidence/${id}`)}>
-                              {short(id)}
-                            </button>
+                        </thead>
+                        <tbody>
+                          {result.edges.map(e => (
+                            <tr key={e.id}>
+                              <td>{e.hop_number}</td>
+                              <td title={e.from + ' → ' + e.to}>
+                                <span className="address">
+                                  {short(e.from)} → {short(e.to)}
+                                </span>
+                                <small className="address" title={e.id}>
+                                  Event: {e.id}
+                                </small>
+                                <small className="address">
+                                  {short(e.tx_hash)} · {new Date(e.timestamp * 1000).toISOString()}
+                                </small>
+                              </td>
+                              <td>
+                                {e.amount}
+                                <small>{e.asset}</small>
+                              </td>
+                              <td>{exact(e.attributed_raw, e.decimals)}</td>
+                              <td>
+                                <button onClick={() => action(`/cases/${active.id}/evidence/${e.evidence_id}`)}>
+                                  Inspect
+                                </button>
+                              </td>
+                            </tr>
                           ))}
-                        </div>
-                      </article>
-                    ))
-                  ) : (
-                    <p>No rule findings for the preserved events.</p>
-                  )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
 
                   <h3>Sourced off-ramps</h3>
                   {result.exits.length ? (
@@ -729,14 +997,7 @@ export default function InvestigationApp() {
                       </article>
                     ))
                   ) : (
-                    <p>No sourced exchange endpoint established. KYC/customer identity is unavailable.</p>
-                  )}
-
-                  {result.boundaries.length > 0 && (
-                    <details>
-                      <summary>Execution boundaries ({result.boundaries.length})</summary>
-                      <pre>{JSON.stringify(result.boundaries, null, 2)}</pre>
-                    </details>
+                    <p className="muted">No sourced exchange endpoint established. KYC/customer identity is unavailable.</p>
                   )}
                 </>
               )}
@@ -752,44 +1013,45 @@ export default function InvestigationApp() {
                 onCreated={created}
               />
 
-              <h3>Investigator annotation</h3>
-              <form
-                onSubmit={async e => {
-                  e.preventDefault();
-                  const f = new FormData(e.currentTarget);
-                  await action(`/cases/${active.id}/annotations`, {
-                    text: f.get('text'),
-                    classification: f.get('classification'),
-                    evidence_ids: String(f.get('evidence_ids') || '')
-                      .split(',')
-                      .map(s => s.trim())
-                      .filter(Boolean),
-                  });
-                }}
-              >
-                <label>
-                  Classification
-                  <select name="classification">
-                    <option>observation</option>
-                    <option>inference</option>
-                    <option>exchange_confirmed_identity</option>
-                  </select>
-                </label>
-                <label>
-                  Evidence IDs (comma separated)
-                  <input name="evidence_ids" />
-                </label>
-                <label>
-                  Note
-                  <textarea name="text" required maxLength={4000} />
-                </label>
-                <div className="btn-row">
-                  <button disabled={busy}>Record annotation</button>
-                </div>
-              </form>
-
               <details>
-                <summary>Attach external evidence (UTF-8 text)</summary>
+                <summary>Investigator annotation, evidence attachment &amp; CCTP v1 compare</summary>
+                <h3>Investigator annotation</h3>
+                <form
+                  onSubmit={async e => {
+                    e.preventDefault();
+                    const f = new FormData(e.currentTarget);
+                    await action(`/cases/${active.id}/annotations`, {
+                      text: f.get('text'),
+                      classification: f.get('classification'),
+                      evidence_ids: String(f.get('evidence_ids') || '')
+                        .split(',')
+                        .map(s => s.trim())
+                        .filter(Boolean),
+                    });
+                  }}
+                >
+                  <label>
+                    Classification
+                    <select name="classification">
+                      <option>observation</option>
+                      <option>inference</option>
+                      <option>exchange_confirmed_identity</option>
+                    </select>
+                  </label>
+                  <label>
+                    Evidence IDs (comma separated)
+                    <input name="evidence_ids" />
+                  </label>
+                  <label>
+                    Note
+                    <textarea name="text" required maxLength={4000} />
+                  </label>
+                  <div className="btn-row">
+                    <button disabled={busy}>Record annotation</button>
+                  </div>
+                </form>
+
+                <h3>Attach external evidence (UTF-8 text)</h3>
                 <form
                   onSubmit={async e => {
                     e.preventDefault();
@@ -826,13 +1088,8 @@ export default function InvestigationApp() {
                     <button disabled={busy}>Preserve submission</button>
                   </div>
                 </form>
-                <p className="muted">
-                  Submitted evidence is not automatically authenticated. Exchange identity annotations require supervisor review.
-                </p>
-              </details>
 
-              <details>
-                <summary>Compare preserved CCTP v1 crossing</summary>
+                <h3>Compare preserved CCTP v1 crossing</h3>
                 <form
                   onSubmit={async e => {
                     e.preventDefault();
@@ -854,9 +1111,6 @@ export default function InvestigationApp() {
                     <button disabled={busy}>Compare preserved protocol messages</button>
                   </div>
                 </form>
-                <p className="muted">
-                  Requires an operator-reviewed transmitter registry. Unsupported crossings remain unresolved; no automatic token attribution is claimed.
-                </p>
               </details>
             </>
           )}
@@ -866,217 +1120,7 @@ export default function InvestigationApp() {
   );
 }
 
-function TraceGraphPanel({
-  nodes,
-  edges,
-  exits,
-  boundaries,
-  onInspectEvidence,
-}: {
-  nodes: string[];
-  edges: Event[];
-  exits: any[];
-  boundaries: any[];
-  onInspectEvidence: (id: string) => void;
-}) {
-  const maxHop = edges.length > 0 ? Math.max(...edges.map(e => e.hop_number)) : 0;
-  const [viewMode, setViewMode] = useState<'3D' | '2D'>('3D');
-  const [visibleHop, setVisibleHop] = useState<number>(maxHop);
-  const [resetViewTrigger, setResetViewTrigger] = useState(0);
-  const [selectedAddress, setSelectedAddress] = useState<string | null>(null);
-  const [selectedEdge, setSelectedEdge] = useState<Event | null>(null);
-
-  useEffect(() => {
-    setVisibleHop(maxHop);
-    setSelectedAddress(null);
-    setSelectedEdge(null);
-  }, [maxHop, nodes.length, edges.length]);
-
-  const selectedNodeInfo = selectedAddress
-    ? (() => {
-        const lower = selectedAddress.toLowerCase();
-        const incoming = edges.filter(e => e.to.toLowerCase() === lower);
-        const outgoing = edges.filter(e => e.from.toLowerCase() === lower);
-        const exitMatch = (exits || []).find(x => String(x.address || '').toLowerCase() === lower);
-        const boundaryMatch = (boundaries || []).find(b => String(b.address || '').toLowerCase() === lower);
-        const minHop =
-          edges.length > 0 && edges[0].from.toLowerCase() === lower
-            ? 0
-            : incoming.length > 0
-            ? Math.min(...incoming.map(e => e.hop_number + 1))
-            : outgoing.length > 0
-            ? Math.min(...outgoing.map(e => e.hop_number))
-            : 0;
-        const evidenceIds = Array.from(new Set([...incoming, ...outgoing].map(e => e.evidence_id)));
-        return {incoming, outgoing, exitMatch, boundaryMatch, minHop, evidenceIds};
-      })()
-    : null;
-
-  return (
-    <div className="graph-panel">
-      <div className="graph-toolbar">
-        <div className="graph-legend">
-          <span className="legend-item">
-            <span className="legend-swatch" style={{background: '#e5484d'}} />
-            Origin
-          </span>
-          <span className="legend-item">
-            <span className="legend-swatch" style={{background: '#79a6bf'}} />
-            Observed
-          </span>
-          <span className="legend-item">
-            <span className="legend-swatch" style={{background: '#d1b782'}} />
-            Boundary
-          </span>
-          <span className="legend-item">
-            <span className="legend-swatch" style={{background: '#4cc38a'}} />
-            VASP Exit
-          </span>
-          <span className="muted">
-            {nodes.length} addresses · {edges.length} transfers
-          </span>
-        </div>
-        <div className="btn-row" style={{margin: 0}}>
-          <button
-            className={viewMode === '3D' ? 'primary' : ''}
-            onClick={() => setViewMode(v => (v === '3D' ? '2D' : '3D'))}
-          >
-            {viewMode === '3D' ? 'Switch to 2D' : 'Switch to 3D'}
-          </button>
-          {viewMode === '3D' && (
-            <button onClick={() => setResetViewTrigger(t => t + 1)}>
-              <RotateCcw size={16} strokeWidth={1.5} />
-              Reset camera
-            </button>
-          )}
-        </div>
-      </div>
-
-      {viewMode === '3D' ? (
-        <ForensicCanvas3D
-          nodes={nodes}
-          edges={edges}
-          exits={exits}
-          boundaries={boundaries}
-          visibleHop={visibleHop}
-          selectedAddress={selectedAddress}
-          selectedEdgeId={selectedEdge?.id || null}
-          onSelectNode={addr => {
-            setSelectedEdge(null);
-            setSelectedAddress(addr);
-          }}
-          onSelectEdge={edge => {
-            setSelectedAddress(null);
-            setSelectedEdge(edge);
-          }}
-          resetViewTrigger={resetViewTrigger}
-          onDeselect={() => {
-            setSelectedAddress(null);
-            setSelectedEdge(null);
-          }}
-        />
-      ) : (
-        <TransferGraph nodes={nodes} edges={edges.filter(e => e.hop_number <= visibleHop)} />
-      )}
-
-      {maxHop > 0 && (
-        <div className="hop-bar">
-          <span>
-            Hop filter: 0 → {visibleHop} (of {maxHop})
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={maxHop}
-            step={1}
-            value={visibleHop}
-            onChange={e => setVisibleHop(Number(e.target.value))}
-            aria-label="Filter visible hops"
-          />
-          <button onClick={() => setVisibleHop(maxHop)} disabled={visibleHop === maxHop}>
-            Show all
-          </button>
-        </div>
-      )}
-
-      {selectedAddress && selectedNodeInfo && (
-        <div className="graph-inspector">
-          <div className="inspection-head">
-            <h4>Selected address</h4>
-            <button onClick={() => setSelectedAddress(null)}>
-              <X size={16} strokeWidth={1.5} />
-              Close
-            </button>
-          </div>
-          <dl>
-            <dt>Address</dt>
-            <dd className="address">{selectedAddress}</dd>
-            <dt>Observed hop</dt>
-            <dd>{selectedNodeInfo.minHop}</dd>
-            <dt>Observed transfers</dt>
-            <dd>
-              {selectedNodeInfo.incoming.length} inbound · {selectedNodeInfo.outgoing.length} outbound
-            </dd>
-            <dt>Attribution / status</dt>
-            <dd>
-              {selectedNodeInfo.exitMatch
-                ? `Reviewed VASP: ${selectedNodeInfo.exitMatch.name} (${selectedNodeInfo.exitMatch.kind})`
-                : selectedNodeInfo.boundaryMatch
-                ? `Protocol boundary: ${selectedNodeInfo.boundaryMatch.kind}`
-                : 'Unattributed address'}
-            </dd>
-          </dl>
-          {selectedNodeInfo.evidenceIds.length > 0 && (
-            <div className="btn-row">
-              {selectedNodeInfo.evidenceIds.map(eid => (
-                <button key={eid} onClick={() => onInspectEvidence(eid)}>
-                  Inspect evidence {short(eid)}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {selectedEdge && (
-        <div className="graph-inspector">
-          <div className="inspection-head">
-            <h4>Selected transfer</h4>
-            <button onClick={() => setSelectedEdge(null)}>
-              <X size={16} strokeWidth={1.5} />
-              Close
-            </button>
-          </div>
-          <dl>
-            <dt>From → To</dt>
-            <dd className="address">
-              {selectedEdge.from} → {selectedEdge.to}
-            </dd>
-            <dt>Hop number</dt>
-            <dd>{selectedEdge.hop_number}</dd>
-            <dt>Observed amount</dt>
-            <dd>
-              {selectedEdge.amount} ({selectedEdge.asset})
-            </dd>
-            <dt>Attributed upper bound</dt>
-            <dd>{exact(selectedEdge.attributed_raw, selectedEdge.decimals)}</dd>
-            <dt>Transaction hash</dt>
-            <dd className="address">{selectedEdge.tx_hash}</dd>
-            <dt>Timestamp</dt>
-            <dd>{new Date(selectedEdge.timestamp * 1000).toISOString()}</dd>
-          </dl>
-          <div className="btn-row">
-            <button onClick={() => onInspectEvidence(selectedEdge.evidence_id)}>
-              Inspect evidence {short(selectedEdge.evidence_id)}
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function TransferGraph({nodes, edges}: {nodes: string[]; edges: Event[]}){
+function TransferGraph({nodes, edges}: {nodes: string[]; edges: TraceEvent[]}) {
   const visible = nodes.slice(0, 60);
   const cols = 5;
   const colW = 200;
@@ -1129,7 +1173,6 @@ function TransferGraph({nodes, edges}: {nodes: string[]; edges: Event[]}){
         })}
         {visible.map(n => {
           const p = positions.get(n)!;
-          const label = short(n);
           return (
             <g key={n}>
               <circle cx={p.x} cy={p.y} r={7} fill="#d1b782" stroke="#18181b" strokeWidth={2} />
@@ -1142,7 +1185,7 @@ function TransferGraph({nodes, edges}: {nodes: string[]; edges: Event[]}){
                 fontSize={10}
                 fontFamily="JetBrains Mono, ui-monospace, monospace"
               >
-                {label}
+                {short(n)}
               </text>
               <title>{n}</title>
             </g>

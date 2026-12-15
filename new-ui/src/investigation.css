@@ -542,6 +542,131 @@
   background: #1a1918;
 }
 
+.ix .kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+
+.ix .kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+
+.ix .kpi-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 0 0 6px;
+}
+
+.ix .kpi-value {
+  font-size: 22px;
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.15;
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+}
+
+.ix .kpi-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.ix .graph-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  margin: 12px 0 20px;
+}
+
+.ix .graph-split.with-inspector {
+  grid-template-columns: minmax(0, 1fr) 340px;
+}
+
+.ix .graph-split .graph-panel {
+  margin: 0;
+}
+
+.ix .inspector-drawer {
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  padding: 16px;
+  max-height: 576px;
+  overflow-y: auto;
+}
+
+.ix .inspector-drawer dl {
+  grid-template-columns: 1fr;
+  gap: 4px;
+}
+
+.ix .inspector-drawer dt {
+  margin-top: 8px;
+}
+
+.ix .filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 16px;
+}
+
+.ix .filter-chip {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+
+.ix .filter-chip.active {
+  border-color: var(--accent);
+  background: rgba(209, 183, 130, 0.14);
+}
+
+.ix .modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(8, 9, 12, 0.78);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 32px 16px;
+  overflow-y: auto;
+  z-index: 50;
+}
+
+.ix .modal-card {
+  width: 100%;
+  max-width: 680px;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 16px;
+  padding: 24px;
+}
+
+@media (max-width: 1120px) {
+  .ix .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ix .graph-split.with-inspector {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .ix .kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .ix .graph svg {
   display: block;
   width: 100%;

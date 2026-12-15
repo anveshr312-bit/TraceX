@@ -3,60 +3,38 @@ import * as THREE from 'three';
 import {useThree} from '@react-three/fiber';
 import {Html, Line, OrbitControls} from '@react-three/drei';
 import type {OrbitControls as OrbitControlsImpl} from 'three-stdlib';
-
-export interface CaseEdge {
-  id: string;
-  from: string;
-  to: string;
-  amount: string;
-  raw_amount: string;
-  attributed_raw: string;
-  decimals: number;
-  asset: string;
-  tx_hash: string;
-  hop_number: number;
-  evidence_id: string;
-  timestamp: number;
-  mode: string;
-}
-
-export interface SceneNode {
-  address: string;
-  hop: number;
-  role: 'origin' | 'exit' | 'boundary' | 'intermediate';
-  label?: string;
-  position: [number, number, number];
-}
+import {GraphEdgeData, GraphNodeData, NodeType} from '../../utils/mapTraceToGraph';
 
 interface Scene3DProps {
-  nodes: string[];
-  edges: CaseEdge[];
-  exits: any[];
-  boundaries: any[];
+  nodes: GraphNodeData[];
+  edges: GraphEdgeData[];
+  hiddenNodeTypes: Set<NodeType>;
+  focusedNodeIds: Set<string> | null;
   visibleHop: number;
-  selectedAddress: string | null;
+  selectedNodeId: string | null;
   selectedEdgeId: string | null;
-  onSelectNode: (address: string) => void;
-  onSelectEdge: (edge: CaseEdge) => void;
+  onSelectNode: (node: GraphNodeData) => void;
+  onSelectEdge: (edge: GraphEdgeData) => void;
   resetViewTrigger: number;
 }
 
 const short = (s: string) => (s.length > 18 ? `${s.slice(0, 8)}…${s.slice(-6)}` : s);
 
-const ROLE_COLOR: Record<SceneNode['role'], string> = {
-  origin: '#e5484d',
-  exit: '#4cc38a',
-  boundary: '#d1b782',
-  intermediate: '#79a6bf',
+export const NODE_COLORS: Record<NodeType, string> = {
+  FRAUD_ORIGIN: '#e5484d',
+  EXCHANGE_EXIT: '#4cc38a',
+  MIXER: '#d1b782',
+  PEEL_CHAIN: '#60a5fa',
+  INTERMEDIATE: '#79a6bf',
 };
 
 export const Scene3D: React.FC<Scene3DProps> = ({
   nodes,
   edges,
-  exits,
-  boundaries,
+  hiddenNodeTypes,
+  focusedNodeIds,
   visibleHop,
-  selectedAddress,
+  selectedNodeId,
   selectedEdgeId,
   onSelectNode,
   onSelectEdge,
@@ -68,92 +46,61 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
 
   useEffect(() => {
-    camera.position.set(0, 10, 32);
+    camera.position.set(0, 10, 34);
     if (controlsRef.current) {
       controlsRef.current.target.set(0, 0, 0);
       controlsRef.current.update();
     }
   }, [resetViewTrigger, camera]);
 
-  const {sceneNodes, visibleEdges} = useMemo(() => {
-    const exitMap = new Map<string, string>();
-    for (const ex of exits || []) {
-      if (ex?.address) exitMap.set(String(ex.address).toLowerCase(), ex.name || 'VASP Exit');
-    }
-    const boundarySet = new Set<string>();
-    for (const b of boundaries || []) {
-      if (b?.address) boundarySet.add(String(b.address).toLowerCase());
-    }
-
+  const {positionedNodes, visibleEdges, posMap} = useMemo(() => {
     const filteredEdges = edges.filter(e => e.hop_number <= visibleHop);
-    const hopByAddr = new Map<string, number>();
     const activeAddrs = new Set<string>();
-
-    if (edges.length > 0) {
-      hopByAddr.set(edges[0].from, 0);
-      activeAddrs.add(edges[0].from);
-    } else if (nodes.length > 0) {
-      hopByAddr.set(nodes[0], 0);
-      activeAddrs.add(nodes[0]);
-    }
-
     for (const e of filteredEdges) {
-      activeAddrs.add(e.from);
-      activeAddrs.add(e.to);
-      if (!hopByAddr.has(e.from)) hopByAddr.set(e.from, e.hop_number);
-      const targetHop = e.hop_number + 1;
-      const prev = hopByAddr.get(e.to);
-      if (prev === undefined || targetHop < prev) {
-        hopByAddr.set(e.to, targetHop);
-      }
+      activeAddrs.add(e.from.toLowerCase());
+      activeAddrs.add(e.to.toLowerCase());
     }
 
-    const byHop = new Map<number, string[]>();
+    const visibleNodes = nodes.filter(n => {
+      if (hiddenNodeTypes.has(n.type)) return false;
+      if (edges.length === 0) return true;
+      return n.hop_number <= visibleHop + 1 && (activeAddrs.size === 0 || activeAddrs.has(n.address.toLowerCase()));
+    });
+
+    const byHop = new Map<number, GraphNodeData[]>();
     let maxH = 0;
-    for (const addr of Array.from(activeAddrs).slice(0, 120)) {
-      const h = hopByAddr.get(addr) ?? 0;
-      if (h > maxH) maxH = h;
-      const list = byHop.get(h) || [];
-      list.push(addr);
-      byHop.set(h, list);
+    for (const n of visibleNodes.slice(0, 140)) {
+      if (n.hop_number > maxH) maxH = n.hop_number;
+      const list = byHop.get(n.hop_number) || [];
+      list.push(n);
+      byHop.set(n.hop_number, list);
     }
 
-    const computed: SceneNode[] = [];
-    for (const [h, addrs] of byHop.entries()) {
-      const x = (h - maxH / 2) * 8;
-      const count = addrs.length;
-      addrs.forEach((addr, idx) => {
+    const pos = new Map<string, [number, number, number]>();
+    const positioned: Array<{node: GraphNodeData; position: [number, number, number]}> = [];
+
+    for (const [h, group] of byHop.entries()) {
+      const x = (h - maxH / 2) * 8.5;
+      const count = group.length;
+      group.forEach((node, idx) => {
         const angle = (idx / Math.max(count, 1)) * Math.PI * 2;
-        const ringRadius = count <= 1 ? 0 : Math.min(8, 2.4 + count * 0.45);
-        const y = count <= 1 ? 0 : Math.sin(angle) * ringRadius;
-        const z = count <= 1 ? 0 : Math.cos(angle) * ringRadius;
-        const lower = addr.toLowerCase();
-        const role: SceneNode['role'] =
-          h === 0
-            ? 'origin'
-            : exitMap.has(lower)
-            ? 'exit'
-            : boundarySet.has(lower)
-            ? 'boundary'
-            : 'intermediate';
-        computed.push({
-          address: addr,
-          hop: h,
-          role,
-          label: exitMap.get(lower),
-          position: [x, y, z],
-        });
+        const radius = count <= 1 ? 0 : Math.min(9, 2.5 + count * 0.45);
+        const y = count <= 1 ? 0 : Math.sin(angle) * radius;
+        const z = count <= 1 ? 0 : Math.cos(angle) * radius;
+        const p: [number, number, number] = [x, y, z];
+        pos.set(node.address.toLowerCase(), p);
+        positioned.push({node, position: p});
       });
     }
 
-    return {sceneNodes: computed, visibleEdges: filteredEdges};
-  }, [nodes, edges, exits, boundaries, visibleHop]);
-
-  const posMap = useMemo(() => {
-    const m = new Map<string, [number, number, number]>();
-    for (const n of sceneNodes) m.set(n.address, n.position);
-    return m;
-  }, [sceneNodes]);
+    return {
+      positionedNodes: positioned,
+      visibleEdges: filteredEdges.filter(
+        e => pos.has(e.from.toLowerCase()) && pos.has(e.to.toLowerCase()),
+      ),
+      posMap: pos,
+    };
+  }, [nodes, edges, hiddenNodeTypes, visibleHop]);
 
   return (
     <>
@@ -162,12 +109,12 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         enableDamping
         dampingFactor={0.08}
         minDistance={8}
-        maxDistance={90}
+        maxDistance={95}
       />
 
       {visibleEdges.map((edge, idx) => {
-        const a = posMap.get(edge.from);
-        const b = posMap.get(edge.to);
+        const a = posMap.get(edge.from.toLowerCase());
+        const b = posMap.get(edge.to.toLowerCase());
         if (!a || !b) return null;
         const p0 = new THREE.Vector3(...a);
         const p2 = new THREE.Vector3(...b);
@@ -177,6 +124,11 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         const points = curve.getPoints(18).map(v => [v.x, v.y, v.z] as [number, number, number]);
         const isSelected = selectedEdgeId === edge.id;
         const isHovered = hoveredEdge === edge.id;
+        const dimmed =
+          focusedNodeIds !== null &&
+          !focusedNodeIds.has(edge.from.toLowerCase()) &&
+          !focusedNodeIds.has(edge.to.toLowerCase());
+
         return (
           <group key={edge.id}>
             <Line
@@ -184,7 +136,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
               color={isSelected ? '#d1b782' : isHovered ? '#ede8de' : '#648da3'}
               lineWidth={isSelected || isHovered ? 2.5 : 1.25}
               transparent
-              opacity={isSelected || isHovered ? 1 : 0.72}
+              opacity={dimmed ? 0.18 : isSelected || isHovered ? 1 : 0.72}
             />
             <mesh
               position={[mid.x, mid.y, mid.z]}
@@ -206,30 +158,38 @@ export const Scene3D: React.FC<Scene3DProps> = ({
               <meshBasicMaterial
                 color={isSelected ? '#d1b782' : '#79a6bf'}
                 transparent
-                opacity={isSelected || isHovered ? 0.9 : 0.35}
+                opacity={dimmed ? 0.1 : isSelected || isHovered ? 0.95 : 0.35}
               />
             </mesh>
           </group>
         );
       })}
 
-      {sceneNodes.map(node => {
-        const isSelected = selectedAddress === node.address;
-        const isHovered = hoveredNode === node.address;
-        const color = ROLE_COLOR[node.role];
-        const radius = node.role === 'origin' || node.role === 'exit' ? 0.72 : 0.52;
-        const showLabel = isSelected || isHovered || node.role === 'origin' || node.role === 'exit';
+      {positionedNodes.map(({node, position}) => {
+        const lower = node.address.toLowerCase();
+        const isSelected = selectedNodeId?.toLowerCase() === lower;
+        const isHovered = hoveredNode === lower;
+        const isFocused = focusedNodeIds?.has(lower) ?? false;
+        const dimmed = focusedNodeIds !== null && !isFocused && !isSelected;
+        const color = NODE_COLORS[node.type];
+        const radius = node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT' ? 0.72 : 0.52;
+        const showLabel =
+          isSelected ||
+          isHovered ||
+          isFocused ||
+          node.type === 'FRAUD_ORIGIN' ||
+          node.type === 'EXCHANGE_EXIT';
 
         return (
-          <group key={node.address} position={node.position}>
+          <group key={node.id} position={position}>
             <mesh
               onClick={e => {
                 e.stopPropagation();
-                onSelectNode(node.address);
+                onSelectNode(node);
               }}
               onPointerOver={e => {
                 e.stopPropagation();
-                setHoveredNode(node.address);
+                setHoveredNode(lower);
                 document.body.style.cursor = 'pointer';
               }}
               onPointerOut={() => {
@@ -242,13 +202,15 @@ export const Scene3D: React.FC<Scene3DProps> = ({
                 color={isSelected ? '#ede8de' : color}
                 roughness={0.35}
                 metalness={0.15}
+                transparent={dimmed}
+                opacity={dimmed ? 0.25 : 1}
               />
             </mesh>
 
-            {(isSelected || isHovered) && (
+            {(isSelected || isHovered || isFocused) && (
               <mesh rotation={[Math.PI / 2, 0, 0]}>
                 <ringGeometry args={[radius + 0.16, radius + 0.28, 32]} />
-                <meshBasicMaterial color="#d1b782" side={THREE.DoubleSide} />
+                <meshBasicMaterial color={isFocused ? '#ede8de' : '#d1b782'} side={THREE.DoubleSide} />
               </mesh>
             )}
 
@@ -261,8 +223,8 @@ export const Scene3D: React.FC<Scene3DProps> = ({
               >
                 <div
                   style={{
-                    background: 'rgba(17, 17, 19, 0.92)',
-                    border: `1px solid ${isSelected ? '#d1b782' : 'rgba(237,232,222,0.18)'}`,
+                    background: 'rgba(17, 19, 24, 0.94)',
+                    border: `1px solid ${isSelected ? '#d1b782' : 'rgba(237,232,222,0.2)'}`,
                     borderRadius: '4px',
                     padding: '2px 6px',
                     color: '#ede8de',
@@ -271,7 +233,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  {node.label ? `${node.label} · ` : ''}
+                  {node.exit ? `${node.exit.name} · ` : node.boundary ? `${node.boundary.kind} · ` : ''}
                   {short(node.address)}
                 </div>
               </Html>
