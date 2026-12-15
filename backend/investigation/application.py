@@ -14,6 +14,9 @@ from backend.investigation.api import router, csrf, public_case
 from backend.investigation.auth import identify, permitted, current_user, development_access, DEV_CSRF
 
 ORIGINS = [x.strip() for x in os.getenv('ALLOWED_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',') if x.strip()]
+for _v_host in (os.getenv('VERCEL_URL', ''), os.getenv('VERCEL_PROJECT_PRODUCTION_URL', ''), os.getenv('VERCEL_BRANCH_URL', '')):
+    if _v_host.strip() and f'https://{_v_host.strip()}' not in ORIGINS:
+        ORIGINS.append(f'https://{_v_host.strip()}')
 if '*' in ORIGINS:
     raise RuntimeError('Explicit ALLOWED_ORIGINS required')
 

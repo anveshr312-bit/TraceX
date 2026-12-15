@@ -7,7 +7,12 @@ from sqlalchemy import Column, String, Integer, Float, JSON, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 Base = declarative_base()
-DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./cryptofraud.db')
+_raw_db_url = os.getenv('DATABASE_URL', '').strip()
+if _raw_db_url.startswith('postgres://'):
+    _raw_db_url = 'postgresql://' + _raw_db_url[len('postgres://'):]
+if '://' not in _raw_db_url:
+    _raw_db_url = 'sqlite:////tmp/cryptofraud.db' if os.getenv('VERCEL') else 'sqlite:///./cryptofraud.db'
+DATABASE_URL = _raw_db_url
 engine = create_engine(DATABASE_URL, pool_pre_ping=True,
                        connect_args={'check_same_thread': False, 'timeout': 30} if DATABASE_URL.startswith('sqlite') else {})
 if DATABASE_URL.startswith('sqlite'):
