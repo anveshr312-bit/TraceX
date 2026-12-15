@@ -22,6 +22,7 @@ interface ForensicCanvas3DProps {
   autoCamera: boolean;
   onUserCameraControl?: () => void;
   onPlaybackComplete?: () => void;
+  onHopProgress?: (hop: number) => void;
   presentationMode?: boolean;
 }
 
@@ -43,6 +44,7 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
   autoCamera,
   onUserCameraControl,
   onPlaybackComplete,
+  onHopProgress,
   presentationMode,
 }) => {
   return (
@@ -80,6 +82,7 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
             autoCamera={autoCamera}
             onUserCameraControl={onUserCameraControl}
             onPlaybackComplete={onPlaybackComplete}
+            onHopProgress={onHopProgress}
           />
         </Suspense>
       </Canvas>

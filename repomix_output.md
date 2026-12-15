@@ -10854,6 +10854,204 @@ COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 80
 ````
 
+## File: docker-compose.yml
+````yaml
+include:
+  - path: ./docker/compose.investigation.yml
+    project_directory: ./docker
+````
+
+## File: backend/investigation/store.py
+````python
+import hashlib
+import json
+import os
+import time
+import uuid
+from sqlalchemy import Column, String, Integer, Float, JSON, Text, create_engine, event
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+Base = declarative_base()
+_raw_db_url = next(
+    (os.getenv(k, '').strip() for k in ('DATABASE_URL', 'TRACEX_DATABASE_URL', 'TRACEX_POSTGRES_URL', 'POSTGRES_URL') if '://' in os.getenv(k, '')),
+    '',
+)
+if _raw_db_url.startswith('postgres://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgres://'):]
+elif _raw_db_url.startswith('postgresql+psycopg://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql+psycopg://'):]
+elif _raw_db_url.startswith('postgresql://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql://'):]
+if '://' not in _raw_db_url:
+    _raw_db_url = 'sqlite:////tmp/cryptofraud.db' if os.getenv('VERCEL') else 'sqlite:///./cryptofraud.db'
+DATABASE_URL = _raw_db_url
+engine = create_engine(DATABASE_URL, pool_pre_ping=True,
+                       connect_args={'check_same_thread': False, 'timeout': 30} if DATABASE_URL.startswith('sqlite') else {})
+if DATABASE_URL.startswith('sqlite'):
+    @event.listens_for(engine, 'connect')
+    def sqlite_config(connection, _):
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('PRAGMA busy_timeout=30000')
+Session = sessionmaker(engine, expire_on_commit=False)
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+class User(Base):
+    __tablename__ = 'investigation_users'
+    username = Column(String, primary_key=True)
+    password_hash = Column(String, nullable=False)
+    role = Column(String, nullable=False, default='INVESTIGATOR')
+    disabled = Column(Integer, default=0)
+
+class LoginSession(Base):
+    __tablename__ = 'investigation_sessions'
+    token_hash = Column(String, primary_key=True)
+    username = Column(String, nullable=False, index=True)
+    expires = Column(Float, nullable=False)
+
+class Case(Base):
+    __tablename__ = 'investigation_cases'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner = Column(String, nullable=False, index=True)
+    reference = Column(String, nullable=False)
+    mode = Column(String, nullable=False)
+    request = Column(JSON, nullable=False)
+    status = Column(String, nullable=False, default='queued')
+    result = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+    created = Column(Float, default=time.time)
+    lease_until = Column(Float, default=0)
+    lease_token = Column(String, nullable=True)
+    attempts = Column(Integer, default=0)
+
+class AuditEvent(Base):
+    __tablename__ = 'investigation_audit'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String, index=True, nullable=False)
+    actor = Column(String, nullable=False)
+    action = Column(String, nullable=False)
+    timestamp = Column(Float, default=time.time)
+    details = Column(JSON, nullable=False)
+    content_hash = Column(String, nullable=False)
+
+class Evidence(Base):
+    __tablename__ = 'investigation_evidence'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    content = Column(JSON, nullable=False)
+    captured = Column(Float, default=time.time)
+
+class Export(Base):
+    __tablename__ = 'investigation_exports'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    manifest = Column(JSON, nullable=False)
+    bundle = Column(JSON, nullable=False)
+
+class Label(Base):
+    __tablename__ = 'investigation_labels'
+    id = Column(String, primary_key=True)
+    chain = Column(String, nullable=False)
+    address = Column(String, nullable=False)
+    name = Column(String, nullable=False)
+    kind = Column(String, nullable=False)
+    source = Column(String, nullable=False)
+    verified_at = Column(String, nullable=False)
+    details = Column(JSON, nullable=False)
+
+class LoginAttempt(Base):
+    __tablename__ = 'investigation_login_attempts'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    key = Column(String, nullable=False, index=True)
+    timestamp = Column(Float, default=time.time)
+
+class WorkerHeartbeat(Base):
+    __tablename__ = 'investigation_worker_heartbeat'
+    id = Column(String, primary_key=True)
+    updated = Column(Float, nullable=False)
+
+class TraceWork(Base):
+    """Additive schema: durable run metadata, independent of worker leases."""
+    __tablename__ = 'investigation_trace_work'
+    case_id = Column(String, primary_key=True)
+    payload = Column(JSON, nullable=False)
+
+class RetentionControl(Base):
+    __tablename__ = 'investigation_retention'
+    case_id = Column(String, primary_key=True)
+    hold = Column(Integer, nullable=False, default=1)
+    reason = Column(Text, nullable=False)
+
+def audit(db, case_id, actor, action, details):
+    record = {'case_id': case_id, 'actor': actor, 'action': action, 'details': details, 'timestamp': time.time()}
+    db.add(AuditEvent(**record, content_hash=digest(record)))
+
+def initialize():
+    Base.metadata.create_all(engine)
+
+class Complaint(Base):
+    __tablename__ = 'investigation_complaints'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner = Column(String, nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    candidates = Column(JSON, default=list)
+    limitations = Column(JSON, default=list)
+    created = Column(Float, default=time.time)
+    status = Column(String, default='searching')
+
+class LabelVersion(Base):
+    __tablename__ = 'investigation_label_versions'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    label_id = Column(String, nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    reviewer = Column(String, nullable=False)
+    created = Column(Float, default=time.time)
+    sha256 = Column(String, nullable=False)
+
+class RegistryImport(Base):
+    __tablename__ = 'investigation_registry_imports'
+    id = Column(String, primary_key=True)
+    owner = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    sha256 = Column(String, nullable=False)
+    expires = Column(Float, nullable=False)
+    approved_at = Column(Float, nullable=True)
+
+class Watch(Base):
+    __tablename__ = 'investigation_watches'
+    case_id = Column(String, primary_key=True)
+    owner = Column(String, nullable=False)
+    enabled = Column(Integer, default=1)
+    interval = Column(Integer, default=300)
+    next_run = Column(Float, default=time.time)
+    lease = Column(String, nullable=True)
+    last_case_id = Column(String, nullable=True)
+    state = Column(JSON, default=dict)
+
+class Alert(Base):
+    __tablename__ = 'investigation_alerts'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    kind = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    created = Column(Float, default=time.time)
+    acknowledged_by = Column(String, nullable=True)
+
+class CaseReview(Base):
+    __tablename__ = 'investigation_reviews'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String, nullable=False, index=True)
+    actor = Column(String, nullable=False)
+    decision = Column(String, nullable=False)
+    note = Column(Text, nullable=False)
+    result_sha256 = Column(String, nullable=False)
+    created = Column(Float, default=time.time)
+````
+
 ## File: new-ui/src/components/studio/ForensicCanvas3D.tsx
 ````typescript
 import React, {Suspense} from 'react';
@@ -10880,6 +11078,7 @@ interface ForensicCanvas3DProps {
   autoCamera: boolean;
   onUserCameraControl?: () => void;
   onPlaybackComplete?: () => void;
+  onHopProgress?: (hop: number) => void;
   presentationMode?: boolean;
 }
 
@@ -10901,6 +11100,7 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
   autoCamera,
   onUserCameraControl,
   onPlaybackComplete,
+  onHopProgress,
   presentationMode,
 }) => {
   return (
@@ -10938,6 +11138,7 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
             autoCamera={autoCamera}
             onUserCameraControl={onUserCameraControl}
             onPlaybackComplete={onPlaybackComplete}
+            onHopProgress={onHopProgress}
           />
         </Suspense>
       </Canvas>
@@ -11466,8 +11667,63 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
 }
 
 .ix .canvas-3d-frame.presentation {
-  height: calc(100vh - 230px);
-  min-height: 480px;
+  width: 100vw;
+  height: 100vh;
+}
+
+.ix .presentation-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 60;
+  background: #111318;
+  overflow: hidden;
+}
+
+.ix .presentation-notch {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 70;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background: rgba(24, 24, 27, 0.92);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 9999px;
+  backdrop-filter: blur(8px);
+  font-size: 13px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.ix .presentation-notch .hop-pill {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 0 6px;
+}
+
+.ix .presentation-tooltip {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: rgba(24, 24, 27, 0.92);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--text);
+  max-width: 90vw;
 }
 
 .ix .replay-bar {
@@ -11743,202 +11999,126 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
 }
 ````
 
-## File: docker-compose.yml
-````yaml
-include:
-  - path: ./docker/compose.investigation.yml
-    project_directory: ./docker
+## File: new-ui/package.json
+````json
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port=3000 --host=127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@react-three/drei": "^10.7.9",
+    "@react-three/fiber": "^9.8.1",
+    "@react-three/postprocessing": "^3.1.2",
+    "@tailwindcss/vite": "^4.1.14",
+    "@types/three": "^0.186.0",
+    "@vitejs/plugin-react": "^5.0.4",
+    "axios": "^1.20.0",
+    "framer-motion": "^13.4.4",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "react-router-dom": "^7.18.4",
+    "three": "^0.186.1",
+    "vite": "^6.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.1.14",
+    "tsx": "^4.21.0",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.3"
+  }
+}
 ````
 
-## File: backend/investigation/store.py
+## File: .gitignore
+````
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+htmlcov/
+.coverage
+*.sqlite3
+*.db
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+.npm
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Environment & Secrets
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Operating System
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Output / generated files
+/tmp/
+/output/
+*.pdf
+*.zip
+
+# Ponytail
+ponytail.md
+
+# Internal planning & workflow docs (not for public repo)
+.planning/
+TRACEX_*.md
+PERSON*.md
+GITHUB_TWO_PERSON_WORKFLOW.md
+TraceX_Person*_*.md
+
+# AI Studio raw export (code is integrated into new-ui/)
+tracex-ai-studio-export/
+.audit/
+*.db-wal
+*.db-shm
+*.backup
+````
+
+## File: backend/main.py
 ````python
-import hashlib
-import json
-import os
-import time
-import uuid
-from sqlalchemy import Column, String, Integer, Float, JSON, Text, create_engine, event
-from sqlalchemy.orm import declarative_base, sessionmaker
-
-Base = declarative_base()
-_raw_db_url = next(
-    (os.getenv(k, '').strip() for k in ('DATABASE_URL', 'TRACEX_DATABASE_URL', 'TRACEX_POSTGRES_URL', 'POSTGRES_URL') if '://' in os.getenv(k, '')),
-    '',
-)
-if _raw_db_url.startswith('postgres://'):
-    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgres://'):]
-elif _raw_db_url.startswith('postgresql+psycopg://'):
-    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql+psycopg://'):]
-elif _raw_db_url.startswith('postgresql://'):
-    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql://'):]
-if '://' not in _raw_db_url:
-    _raw_db_url = 'sqlite:////tmp/cryptofraud.db' if os.getenv('VERCEL') else 'sqlite:///./cryptofraud.db'
-DATABASE_URL = _raw_db_url
-engine = create_engine(DATABASE_URL, pool_pre_ping=True,
-                       connect_args={'check_same_thread': False, 'timeout': 30} if DATABASE_URL.startswith('sqlite') else {})
-if DATABASE_URL.startswith('sqlite'):
-    @event.listens_for(engine, 'connect')
-    def sqlite_config(connection, _):
-        connection.execute('PRAGMA journal_mode=WAL')
-        connection.execute('PRAGMA busy_timeout=30000')
-Session = sessionmaker(engine, expire_on_commit=False)
-
-def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
-
-class User(Base):
-    __tablename__ = 'investigation_users'
-    username = Column(String, primary_key=True)
-    password_hash = Column(String, nullable=False)
-    role = Column(String, nullable=False, default='INVESTIGATOR')
-    disabled = Column(Integer, default=0)
-
-class LoginSession(Base):
-    __tablename__ = 'investigation_sessions'
-    token_hash = Column(String, primary_key=True)
-    username = Column(String, nullable=False, index=True)
-    expires = Column(Float, nullable=False)
-
-class Case(Base):
-    __tablename__ = 'investigation_cases'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    owner = Column(String, nullable=False, index=True)
-    reference = Column(String, nullable=False)
-    mode = Column(String, nullable=False)
-    request = Column(JSON, nullable=False)
-    status = Column(String, nullable=False, default='queued')
-    result = Column(JSON, nullable=True)
-    error = Column(Text, nullable=True)
-    created = Column(Float, default=time.time)
-    lease_until = Column(Float, default=0)
-    lease_token = Column(String, nullable=True)
-    attempts = Column(Integer, default=0)
-
-class AuditEvent(Base):
-    __tablename__ = 'investigation_audit'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    case_id = Column(String, index=True, nullable=False)
-    actor = Column(String, nullable=False)
-    action = Column(String, nullable=False)
-    timestamp = Column(Float, default=time.time)
-    details = Column(JSON, nullable=False)
-    content_hash = Column(String, nullable=False)
-
-class Evidence(Base):
-    __tablename__ = 'investigation_evidence'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    content = Column(JSON, nullable=False)
-    captured = Column(Float, default=time.time)
-
-class Export(Base):
-    __tablename__ = 'investigation_exports'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    manifest = Column(JSON, nullable=False)
-    bundle = Column(JSON, nullable=False)
-
-class Label(Base):
-    __tablename__ = 'investigation_labels'
-    id = Column(String, primary_key=True)
-    chain = Column(String, nullable=False)
-    address = Column(String, nullable=False)
-    name = Column(String, nullable=False)
-    kind = Column(String, nullable=False)
-    source = Column(String, nullable=False)
-    verified_at = Column(String, nullable=False)
-    details = Column(JSON, nullable=False)
-
-class LoginAttempt(Base):
-    __tablename__ = 'investigation_login_attempts'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    key = Column(String, nullable=False, index=True)
-    timestamp = Column(Float, default=time.time)
-
-class WorkerHeartbeat(Base):
-    __tablename__ = 'investigation_worker_heartbeat'
-    id = Column(String, primary_key=True)
-    updated = Column(Float, nullable=False)
-
-class TraceWork(Base):
-    """Additive schema: durable run metadata, independent of worker leases."""
-    __tablename__ = 'investigation_trace_work'
-    case_id = Column(String, primary_key=True)
-    payload = Column(JSON, nullable=False)
-
-class RetentionControl(Base):
-    __tablename__ = 'investigation_retention'
-    case_id = Column(String, primary_key=True)
-    hold = Column(Integer, nullable=False, default=1)
-    reason = Column(Text, nullable=False)
-
-def audit(db, case_id, actor, action, details):
-    record = {'case_id': case_id, 'actor': actor, 'action': action, 'details': details, 'timestamp': time.time()}
-    db.add(AuditEvent(**record, content_hash=digest(record)))
-
-def initialize():
-    Base.metadata.create_all(engine)
-
-class Complaint(Base):
-    __tablename__ = 'investigation_complaints'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    owner = Column(String, nullable=False, index=True)
-    payload = Column(JSON, nullable=False)
-    candidates = Column(JSON, default=list)
-    limitations = Column(JSON, default=list)
-    created = Column(Float, default=time.time)
-    status = Column(String, default='searching')
-
-class LabelVersion(Base):
-    __tablename__ = 'investigation_label_versions'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    label_id = Column(String, nullable=False, index=True)
-    payload = Column(JSON, nullable=False)
-    reviewer = Column(String, nullable=False)
-    created = Column(Float, default=time.time)
-    sha256 = Column(String, nullable=False)
-
-class RegistryImport(Base):
-    __tablename__ = 'investigation_registry_imports'
-    id = Column(String, primary_key=True)
-    owner = Column(String, nullable=False)
-    payload = Column(JSON, nullable=False)
-    sha256 = Column(String, nullable=False)
-    expires = Column(Float, nullable=False)
-    approved_at = Column(Float, nullable=True)
-
-class Watch(Base):
-    __tablename__ = 'investigation_watches'
-    case_id = Column(String, primary_key=True)
-    owner = Column(String, nullable=False)
-    enabled = Column(Integer, default=1)
-    interval = Column(Integer, default=300)
-    next_run = Column(Float, default=time.time)
-    lease = Column(String, nullable=True)
-    last_case_id = Column(String, nullable=True)
-    state = Column(JSON, default=dict)
-
-class Alert(Base):
-    __tablename__ = 'investigation_alerts'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    kind = Column(String, nullable=False)
-    payload = Column(JSON, nullable=False)
-    created = Column(Float, default=time.time)
-    acknowledged_by = Column(String, nullable=True)
-
-class CaseReview(Base):
-    __tablename__ = 'investigation_reviews'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    case_id = Column(String, nullable=False, index=True)
-    actor = Column(String, nullable=False)
-    decision = Column(String, nullable=False)
-    note = Column(Text, nullable=False)
-    result_sha256 = Column(String, nullable=False)
-    created = Column(Float, default=time.time)
+"""Public API entrypoint; legacy prototype routers are intentionally not mounted."""
+from backend.investigation.application import app
 ````
 
 ## File: new-ui/src/components/studio/Scene3D.tsx
@@ -11967,6 +12147,7 @@ interface Scene3DProps {
   autoCamera: boolean;
   onUserCameraControl?: () => void;
   onPlaybackComplete?: () => void;
+  onHopProgress?: (hop: number) => void;
 }
 
 const short = (s: string) => (s.length > 18 ? `${s.slice(0, 8)}…${s.slice(-6)}` : s);
@@ -12009,6 +12190,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   autoCamera,
   onUserCameraControl,
   onPlaybackComplete,
+  onHopProgress,
 }) => {
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const {camera} = useThree();
@@ -12031,6 +12213,17 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   // Growth progress: 0 = only Origin, maxHop + 1 = full tree complete
   const growthRef = useRef<number>(maxHop + 1);
   const completedNotifiedRef = useRef<boolean>(false);
+  const lastReportedHopRef = useRef<number>(maxHop);
+
+  // Reset growth to Hop 0 when Replay is triggered
+  useEffect(() => {
+    if (replayTrigger > 0) {
+      growthRef.current = 0.05;
+      completedNotifiedRef.current = false;
+      lastReportedHopRef.current = 0;
+      onHopProgress?.(0);
+    }
+  }, [replayTrigger, onHopProgress]);
 
   // Reset growth to Hop 0 when Replay is triggered
   useEffect(() => {
@@ -12267,10 +12460,17 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   const targetLookAt = useMemo(() => new THREE.Vector3(), []);
 
   useFrame((state, delta) => {
+    const dt = Math.min(delta, 0.1);
     if (isPlaying) {
-      growthRef.current = Math.min(maxHop + 1.2, growthRef.current + delta * playbackSpeed * 0.85);
+      growthRef.current = Math.min(maxHop + 1.2, growthRef.current + dt * playbackSpeed * 0.85);
+      const floored = Math.min(maxHop, Math.max(0, Math.floor(growthRef.current)));
+      if (floored !== lastReportedHopRef.current) {
+        lastReportedHopRef.current = floored;
+        onHopProgress?.(floored);
+      }
       if (growthRef.current >= maxHop + 1.15 && !completedNotifiedRef.current) {
         completedNotifiedRef.current = true;
+        onHopProgress?.(maxHop);
         onPlaybackComplete?.();
       }
     }
@@ -12324,23 +12524,33 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       posAttr.needsUpdate = true;
     }
 
-    // Auto-Camera choreography: Hop 0 zoom in -> frontier tracking -> final full-tree zoom out
+    // 3-Stage Damped Camera Choreography (frame-rate-independent THREE.MathUtils.damp)
     if (autoCamera && isPlaying && controlsRef.current) {
       const hopSpacing = maxHop > 5 ? 9.0 : 8.0;
-      if (p < 0.7) {
-        targetLookAt.set(0, 0, 0);
-        targetCamPos.set(-4, 4, 14);
-      } else if (p < maxHop + 0.6) {
-        const activeX = Math.min(maxHop, p) * hopSpacing;
-        targetLookAt.set(activeX * 0.72, 0, 0);
-        targetCamPos.set(activeX * 0.55 - 8, 10 + p * 1.6, 22 + p * 4.5);
+      const stage3Start = Math.max(2.2, maxHop - 1.2);
+      if (p < 1.5) {
+        // Stage 1 (Hop 0 -> Hop 1): Angled 3/4 Origin close-up
+        targetLookAt.set(Math.min(1, p) * 3.0, 0, 0);
+        targetCamPos.set(-5, 5, 16);
+      } else if (p < stage3Start) {
+        // Stage 2 (Middle Hops): Elevated overhead "Upper View" over the expanding tree
+        const lookX = Math.min(maxHop, p) * hopSpacing * 0.55;
+        const elevY = Math.max(26, treeSpan * 0.62);
+        const elevZ = Math.max(18, treeSpan * 0.34);
+        targetLookAt.set(lookX, 0, 0);
+        targetCamPos.set(lookX - 4, elevY, elevZ);
       } else {
+        // Stage 3 (Final Hops -> Completion): Wide panoramic pull-back framing the full tree
         targetLookAt.set(treeCenterX, 0, 0);
-        targetCamPos.set(treeCenterX, 16, treeSpan * 0.98);
+        targetCamPos.set(treeCenterX, Math.max(18, treeSpan * 0.36), Math.max(36, treeSpan * 0.96));
       }
-      const lerpAlpha = Math.min(1, delta * 2.5);
-      camera.position.lerp(targetCamPos, lerpAlpha);
-      controlsRef.current.target.lerp(targetLookAt, lerpAlpha);
+      const lambda = 2.6;
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPos.x, lambda, dt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPos.y, lambda, dt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamPos.z, lambda, dt);
+      controlsRef.current.target.x = THREE.MathUtils.damp(controlsRef.current.target.x, targetLookAt.x, lambda, dt);
+      controlsRef.current.target.y = THREE.MathUtils.damp(controlsRef.current.target.y, targetLookAt.y, lambda, dt);
+      controlsRef.current.target.z = THREE.MathUtils.damp(controlsRef.current.target.z, targetLookAt.z, lambda, dt);
       controlsRef.current.update();
     }
   });
@@ -12569,6 +12779,8 @@ export default function InvestigationApp() {
   const [replayTrigger, setReplayTrigger] = useState(0);
   const [autoCamera, setAutoCamera] = useState(true);
   const [presentationMode, setPresentationMode] = useState(false);
+  const [playbackHop, setPlaybackHop] = useState(0);
+  const [playbackDone, setPlaybackDone] = useState(false);
 
   const csrf = useRef('');
   const selection = useRef<string | null>(null);
@@ -12627,6 +12839,8 @@ export default function InvestigationApp() {
     setFocusedFindingIdx(null);
     setIsPlaying(false);
     setReplayTrigger(0);
+    setPlaybackHop(0);
+    setPlaybackDone(false);
     if (!selected) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -12662,7 +12876,29 @@ export default function InvestigationApp() {
 
   useEffect(() => {
     setVisibleHop(mappedGraph.maxHop);
+    setPlaybackHop(mappedGraph.maxHop);
   }, [mappedGraph.maxHop, active?.id]);
+
+  const enterPresentation = () => {
+    setPresentationMode(true);
+    document.documentElement.requestFullscreen?.().catch(() => {});
+  };
+
+  const exitPresentation = () => {
+    setPresentationMode(false);
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    if (!presentationMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') exitPresentation();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [presentationMode]);
 
   const focusedNodeIds = useMemo(() => {
     if (focusedFindingIdx === null || !result?.findings?.[focusedFindingIdx]) return null;
@@ -12761,6 +12997,127 @@ export default function InvestigationApp() {
 
   return (
     <div className="ix">
+      {presentationMode && result && (
+        <div className="presentation-overlay" role="region" aria-label="Full-screen 3D presentation">
+          <ForensicCanvas3D
+            nodes={mappedGraph.nodes}
+            edges={mappedGraph.edges}
+            hiddenNodeTypes={hiddenNodeTypes}
+            focusedNodeIds={focusedNodeIds}
+            visibleHop={visibleHop}
+            selectedNodeId={selectedNode?.id || null}
+            selectedEdgeId={selectedEdge?.id || null}
+            onSelectNode={node => {
+              setSelectedEdge(null);
+              setSelectedNode(node);
+            }}
+            onSelectEdge={edge => {
+              setSelectedNode(null);
+              setSelectedEdge(edge);
+            }}
+            resetViewTrigger={resetViewTrigger}
+            onDeselect={() => {
+              setSelectedNode(null);
+              setSelectedEdge(null);
+            }}
+            isPlaying={isPlaying}
+            playbackSpeed={playbackSpeed}
+            replayTrigger={replayTrigger}
+            autoCamera={autoCamera}
+            onUserCameraControl={() => setAutoCamera(false)}
+            onPlaybackComplete={() => {
+              setIsPlaying(false);
+              setPlaybackDone(true);
+            }}
+            onHopProgress={setPlaybackHop}
+            presentationMode
+          />
+
+          {(selectedNode || selectedEdge) && (
+            <div className="presentation-tooltip">
+              {selectedNode ? (
+                <span>
+                  <strong className="address">{short(selectedNode.address)}</strong> · Hop {selectedNode.hop_number} ·{' '}
+                  {selectedNode.amount} {selectedNode.asset}
+                  {selectedNode.exit ? ` · ${selectedNode.exit.name}` : ''}
+                </span>
+              ) : selectedEdge ? (
+                <span>
+                  <strong className="address">
+                    {short(selectedEdge.from)} → {short(selectedEdge.to)}
+                  </strong>{' '}
+                  · Hop {selectedEdge.hop_number} · {selectedEdge.amount} {selectedEdge.asset}
+                </span>
+              ) : null}
+              <button
+                onClick={() => {
+                  setSelectedNode(null);
+                  setSelectedEdge(null);
+                }}
+              >
+                <X size={14} strokeWidth={1.5} />
+              </button>
+            </div>
+          )}
+
+          <div className="presentation-notch">
+            {playbackDone && !isPlaying ? (
+              <button
+                className="primary"
+                onClick={() => {
+                  setVisibleHop(mappedGraph.maxHop);
+                  setPlaybackDone(false);
+                  setAutoCamera(true);
+                  setReplayTrigger(t => t + 1);
+                  setIsPlaying(true);
+                }}
+              >
+                <RotateCcw size={16} strokeWidth={1.5} />
+                Replay
+              </button>
+            ) : (
+              <button
+                className="primary"
+                onClick={() => {
+                  if (!isPlaying && replayTrigger === 0) {
+                    setVisibleHop(mappedGraph.maxHop);
+                    setPlaybackDone(false);
+                    setAutoCamera(true);
+                    setReplayTrigger(t => t + 1);
+                    setIsPlaying(true);
+                  } else {
+                    setIsPlaying(p => !p);
+                  }
+                }}
+              >
+                {isPlaying ? <Pause size={16} strokeWidth={1.5} /> : <Play size={16} strokeWidth={1.5} />}
+                {isPlaying ? 'Pause' : 'Play'}
+              </button>
+            )}
+            <span className="hop-pill">
+              Hop {playbackHop} / {mappedGraph.maxHop}
+            </span>
+            <button
+              onClick={() => {
+                const order: Array<1 | 2 | 4> = [1, 2, 4];
+                const idx = order.indexOf(playbackSpeed as 1 | 2 | 4);
+                setPlaybackSpeed(order[(idx + 1) % order.length]);
+              }}
+              title="Cycle playback speed"
+            >
+              {playbackSpeed}x
+            </button>
+            <button className={autoCamera ? 'primary' : ''} onClick={() => setAutoCamera(a => !a)}>
+              Cam: {autoCamera ? 'Auto' : 'Manual'}
+            </button>
+            <button onClick={exitPresentation} title="Exit presentation (Esc)">
+              <Minimize2 size={16} strokeWidth={1.5} />
+              Exit
+            </button>
+          </div>
+        </div>
+      )}
+
       <header>
         <div>
           <p className="eyebrow">TraceX / Forensic investigation dashboard</p>
@@ -13191,8 +13548,12 @@ export default function InvestigationApp() {
                           replayTrigger={replayTrigger}
                           autoCamera={autoCamera}
                           onUserCameraControl={() => setAutoCamera(false)}
-                          onPlaybackComplete={() => setIsPlaying(false)}
-                          presentationMode={presentationMode}
+                          onPlaybackComplete={() => {
+                            setIsPlaying(false);
+                            setPlaybackDone(true);
+                          }}
+                          onHopProgress={setPlaybackHop}
+                          presentationMode={false}
                         />
                       ) : (
                         <TransferGraph
@@ -13206,8 +13567,9 @@ export default function InvestigationApp() {
                           <button
                             className="primary"
                             onClick={() => {
-                              if (!isPlaying && replayTrigger === 0) {
+                              if (!isPlaying && (replayTrigger === 0 || playbackDone)) {
                                 setVisibleHop(mappedGraph.maxHop);
+                                setPlaybackDone(false);
                                 setAutoCamera(true);
                                 setReplayTrigger(t => t + 1);
                                 setIsPlaying(true);
@@ -13217,11 +13579,12 @@ export default function InvestigationApp() {
                             }}
                           >
                             {isPlaying ? <Pause size={16} strokeWidth={1.5} /> : <Play size={16} strokeWidth={1.5} />}
-                            {isPlaying ? 'Pause' : 'Play'}
+                            {isPlaying ? 'Pause' : playbackDone ? 'Replay' : 'Play'}
                           </button>
                           <button
                             onClick={() => {
                               setVisibleHop(mappedGraph.maxHop);
+                              setPlaybackDone(false);
                               setAutoCamera(true);
                               setReplayTrigger(t => t + 1);
                               setIsPlaying(true);
@@ -13246,9 +13609,9 @@ export default function InvestigationApp() {
                           >
                             Auto-Camera: {autoCamera ? 'On' : 'Off'}
                           </button>
-                          <button onClick={() => setPresentationMode(m => !m)}>
-                            {presentationMode ? <Minimize2 size={16} strokeWidth={1.5} /> : <Maximize2 size={16} strokeWidth={1.5} />}
-                            {presentationMode ? 'Exit Presentation' : 'Presentation Mode'}
+                          <button onClick={enterPresentation}>
+                            <Maximize2 size={16} strokeWidth={1.5} />
+                            Present
                           </button>
                         </div>
                       )}
@@ -13821,128 +14184,6 @@ function EvidenceInspection({detail}: {detail: any}) {
     </article>
   );
 }
-````
-
-## File: new-ui/package.json
-````json
-{
-  "name": "react-example",
-  "private": true,
-  "version": "0.0.0",
-  "type": "module",
-  "scripts": {
-    "dev": "vite --port=3000 --host=127.0.0.1",
-    "build": "tsc --noEmit && vite build",
-    "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
-  },
-  "dependencies": {
-    "@react-three/drei": "^10.7.9",
-    "@react-three/fiber": "^9.8.1",
-    "@react-three/postprocessing": "^3.1.2",
-    "@tailwindcss/vite": "^4.1.14",
-    "@types/three": "^0.186.0",
-    "@vitejs/plugin-react": "^5.0.4",
-    "axios": "^1.20.0",
-    "framer-motion": "^13.4.4",
-    "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
-    "react": "^19.0.1",
-    "react-dom": "^19.0.1",
-    "react-router-dom": "^7.18.4",
-    "three": "^0.186.1",
-    "vite": "^6.2.3"
-  },
-  "devDependencies": {
-    "@types/node": "^22.14.0",
-    "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
-    "tailwindcss": "^4.1.14",
-    "tsx": "^4.21.0",
-    "typescript": "~5.8.2",
-    "vite": "^6.2.3"
-  }
-}
-````
-
-## File: .gitignore
-````
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-venv/
-.venv/
-*.egg-info/
-dist/
-build/
-.pytest_cache/
-htmlcov/
-.coverage
-*.sqlite3
-*.db
-
-# Node / Next.js
-node_modules/
-.next/
-out/
-*.tsbuildinfo
-.npm
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# Environment & Secrets
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# Operating System
-.DS_Store
-Thumbs.db
-Desktop.ini
-
-# Output / generated files
-/tmp/
-/output/
-*.pdf
-*.zip
-
-# Ponytail
-ponytail.md
-
-# Internal planning & workflow docs (not for public repo)
-.planning/
-TRACEX_*.md
-PERSON*.md
-GITHUB_TWO_PERSON_WORKFLOW.md
-TraceX_Person*_*.md
-
-# AI Studio raw export (code is integrated into new-ui/)
-tracex-ai-studio-export/
-.audit/
-*.db-wal
-*.db-shm
-*.backup
-````
-
-## File: backend/main.py
-````python
-"""Public API entrypoint; legacy prototype routers are intentionally not mounted."""
-from backend.investigation.application import app
 ````
 
 ## File: new-ui/src/App.tsx

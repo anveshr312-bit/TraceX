@@ -22,6 +22,7 @@ interface Scene3DProps {
   autoCamera: boolean;
   onUserCameraControl?: () => void;
   onPlaybackComplete?: () => void;
+  onHopProgress?: (hop: number) => void;
 }
 
 const short = (s: string) => (s.length > 18 ? `${s.slice(0, 8)}…${s.slice(-6)}` : s);
@@ -64,6 +65,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   autoCamera,
   onUserCameraControl,
   onPlaybackComplete,
+  onHopProgress,
 }) => {
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const {camera} = useThree();
@@ -86,6 +88,17 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   // Growth progress: 0 = only Origin, maxHop + 1 = full tree complete
   const growthRef = useRef<number>(maxHop + 1);
   const completedNotifiedRef = useRef<boolean>(false);
+  const lastReportedHopRef = useRef<number>(maxHop);
+
+  // Reset growth to Hop 0 when Replay is triggered
+  useEffect(() => {
+    if (replayTrigger > 0) {
+      growthRef.current = 0.05;
+      completedNotifiedRef.current = false;
+      lastReportedHopRef.current = 0;
+      onHopProgress?.(0);
+    }
+  }, [replayTrigger, onHopProgress]);
 
   // Reset growth to Hop 0 when Replay is triggered
   useEffect(() => {
@@ -322,10 +335,17 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   const targetLookAt = useMemo(() => new THREE.Vector3(), []);
 
   useFrame((state, delta) => {
+    const dt = Math.min(delta, 0.1);
     if (isPlaying) {
-      growthRef.current = Math.min(maxHop + 1.2, growthRef.current + delta * playbackSpeed * 0.85);
+      growthRef.current = Math.min(maxHop + 1.2, growthRef.current + dt * playbackSpeed * 0.85);
+      const floored = Math.min(maxHop, Math.max(0, Math.floor(growthRef.current)));
+      if (floored !== lastReportedHopRef.current) {
+        lastReportedHopRef.current = floored;
+        onHopProgress?.(floored);
+      }
       if (growthRef.current >= maxHop + 1.15 && !completedNotifiedRef.current) {
         completedNotifiedRef.current = true;
+        onHopProgress?.(maxHop);
         onPlaybackComplete?.();
       }
     }
@@ -379,23 +399,33 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       posAttr.needsUpdate = true;
     }
 
-    // Auto-Camera choreography: Hop 0 zoom in -> frontier tracking -> final full-tree zoom out
+    // 3-Stage Damped Camera Choreography (frame-rate-independent THREE.MathUtils.damp)
     if (autoCamera && isPlaying && controlsRef.current) {
       const hopSpacing = maxHop > 5 ? 9.0 : 8.0;
-      if (p < 0.7) {
-        targetLookAt.set(0, 0, 0);
-        targetCamPos.set(-4, 4, 14);
-      } else if (p < maxHop + 0.6) {
-        const activeX = Math.min(maxHop, p) * hopSpacing;
-        targetLookAt.set(activeX * 0.72, 0, 0);
-        targetCamPos.set(activeX * 0.55 - 8, 10 + p * 1.6, 22 + p * 4.5);
+      const stage3Start = Math.max(2.2, maxHop - 1.2);
+      if (p < 1.5) {
+        // Stage 1 (Hop 0 -> Hop 1): Angled 3/4 Origin close-up
+        targetLookAt.set(Math.min(1, p) * 3.0, 0, 0);
+        targetCamPos.set(-5, 5, 16);
+      } else if (p < stage3Start) {
+        // Stage 2 (Middle Hops): Elevated overhead "Upper View" over the expanding tree
+        const lookX = Math.min(maxHop, p) * hopSpacing * 0.55;
+        const elevY = Math.max(26, treeSpan * 0.62);
+        const elevZ = Math.max(18, treeSpan * 0.34);
+        targetLookAt.set(lookX, 0, 0);
+        targetCamPos.set(lookX - 4, elevY, elevZ);
       } else {
+        // Stage 3 (Final Hops -> Completion): Wide panoramic pull-back framing the full tree
         targetLookAt.set(treeCenterX, 0, 0);
-        targetCamPos.set(treeCenterX, 16, treeSpan * 0.98);
+        targetCamPos.set(treeCenterX, Math.max(18, treeSpan * 0.36), Math.max(36, treeSpan * 0.96));
       }
-      const lerpAlpha = Math.min(1, delta * 2.5);
-      camera.position.lerp(targetCamPos, lerpAlpha);
-      controlsRef.current.target.lerp(targetLookAt, lerpAlpha);
+      const lambda = 2.6;
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, targetCamPos.x, lambda, dt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, targetCamPos.y, lambda, dt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, targetCamPos.z, lambda, dt);
+      controlsRef.current.target.x = THREE.MathUtils.damp(controlsRef.current.target.x, targetLookAt.x, lambda, dt);
+      controlsRef.current.target.y = THREE.MathUtils.damp(controlsRef.current.target.y, targetLookAt.y, lambda, dt);
+      controlsRef.current.target.z = THREE.MathUtils.damp(controlsRef.current.target.z, targetLookAt.z, lambda, dt);
       controlsRef.current.update();
     }
   });

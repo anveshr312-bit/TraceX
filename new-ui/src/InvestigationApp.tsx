@@ -101,6 +101,8 @@ export default function InvestigationApp() {
   const [replayTrigger, setReplayTrigger] = useState(0);
   const [autoCamera, setAutoCamera] = useState(true);
   const [presentationMode, setPresentationMode] = useState(false);
+  const [playbackHop, setPlaybackHop] = useState(0);
+  const [playbackDone, setPlaybackDone] = useState(false);
 
   const csrf = useRef('');
   const selection = useRef<string | null>(null);
@@ -159,6 +161,8 @@ export default function InvestigationApp() {
     setFocusedFindingIdx(null);
     setIsPlaying(false);
     setReplayTrigger(0);
+    setPlaybackHop(0);
+    setPlaybackDone(false);
     if (!selected) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -194,7 +198,29 @@ export default function InvestigationApp() {
 
   useEffect(() => {
     setVisibleHop(mappedGraph.maxHop);
+    setPlaybackHop(mappedGraph.maxHop);
   }, [mappedGraph.maxHop, active?.id]);
+
+  const enterPresentation = () => {
+    setPresentationMode(true);
+    document.documentElement.requestFullscreen?.().catch(() => {});
+  };
+
+  const exitPresentation = () => {
+    setPresentationMode(false);
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    if (!presentationMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') exitPresentation();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [presentationMode]);
 
   const focusedNodeIds = useMemo(() => {
     if (focusedFindingIdx === null || !result?.findings?.[focusedFindingIdx]) return null;
@@ -293,6 +319,127 @@ export default function InvestigationApp() {
 
   return (
     <div className="ix">
+      {presentationMode && result && (
+        <div className="presentation-overlay" role="region" aria-label="Full-screen 3D presentation">
+          <ForensicCanvas3D
+            nodes={mappedGraph.nodes}
+            edges={mappedGraph.edges}
+            hiddenNodeTypes={hiddenNodeTypes}
+            focusedNodeIds={focusedNodeIds}
+            visibleHop={visibleHop}
+            selectedNodeId={selectedNode?.id || null}
+            selectedEdgeId={selectedEdge?.id || null}
+            onSelectNode={node => {
+              setSelectedEdge(null);
+              setSelectedNode(node);
+            }}
+            onSelectEdge={edge => {
+              setSelectedNode(null);
+              setSelectedEdge(edge);
+            }}
+            resetViewTrigger={resetViewTrigger}
+            onDeselect={() => {
+              setSelectedNode(null);
+              setSelectedEdge(null);
+            }}
+            isPlaying={isPlaying}
+            playbackSpeed={playbackSpeed}
+            replayTrigger={replayTrigger}
+            autoCamera={autoCamera}
+            onUserCameraControl={() => setAutoCamera(false)}
+            onPlaybackComplete={() => {
+              setIsPlaying(false);
+              setPlaybackDone(true);
+            }}
+            onHopProgress={setPlaybackHop}
+            presentationMode
+          />
+
+          {(selectedNode || selectedEdge) && (
+            <div className="presentation-tooltip">
+              {selectedNode ? (
+                <span>
+                  <strong className="address">{short(selectedNode.address)}</strong> · Hop {selectedNode.hop_number} ·{' '}
+                  {selectedNode.amount} {selectedNode.asset}
+                  {selectedNode.exit ? ` · ${selectedNode.exit.name}` : ''}
+                </span>
+              ) : selectedEdge ? (
+                <span>
+                  <strong className="address">
+                    {short(selectedEdge.from)} → {short(selectedEdge.to)}
+                  </strong>{' '}
+                  · Hop {selectedEdge.hop_number} · {selectedEdge.amount} {selectedEdge.asset}
+                </span>
+              ) : null}
+              <button
+                onClick={() => {
+                  setSelectedNode(null);
+                  setSelectedEdge(null);
+                }}
+              >
+                <X size={14} strokeWidth={1.5} />
+              </button>
+            </div>
+          )}
+
+          <div className="presentation-notch">
+            {playbackDone && !isPlaying ? (
+              <button
+                className="primary"
+                onClick={() => {
+                  setVisibleHop(mappedGraph.maxHop);
+                  setPlaybackDone(false);
+                  setAutoCamera(true);
+                  setReplayTrigger(t => t + 1);
+                  setIsPlaying(true);
+                }}
+              >
+                <RotateCcw size={16} strokeWidth={1.5} />
+                Replay
+              </button>
+            ) : (
+              <button
+                className="primary"
+                onClick={() => {
+                  if (!isPlaying && replayTrigger === 0) {
+                    setVisibleHop(mappedGraph.maxHop);
+                    setPlaybackDone(false);
+                    setAutoCamera(true);
+                    setReplayTrigger(t => t + 1);
+                    setIsPlaying(true);
+                  } else {
+                    setIsPlaying(p => !p);
+                  }
+                }}
+              >
+                {isPlaying ? <Pause size={16} strokeWidth={1.5} /> : <Play size={16} strokeWidth={1.5} />}
+                {isPlaying ? 'Pause' : 'Play'}
+              </button>
+            )}
+            <span className="hop-pill">
+              Hop {playbackHop} / {mappedGraph.maxHop}
+            </span>
+            <button
+              onClick={() => {
+                const order: Array<1 | 2 | 4> = [1, 2, 4];
+                const idx = order.indexOf(playbackSpeed as 1 | 2 | 4);
+                setPlaybackSpeed(order[(idx + 1) % order.length]);
+              }}
+              title="Cycle playback speed"
+            >
+              {playbackSpeed}x
+            </button>
+            <button className={autoCamera ? 'primary' : ''} onClick={() => setAutoCamera(a => !a)}>
+              Cam: {autoCamera ? 'Auto' : 'Manual'}
+            </button>
+            <button onClick={exitPresentation} title="Exit presentation (Esc)">
+              <Minimize2 size={16} strokeWidth={1.5} />
+              Exit
+            </button>
+          </div>
+        </div>
+      )}
+
       <header>
         <div>
           <p className="eyebrow">TraceX / Forensic investigation dashboard</p>
@@ -723,8 +870,12 @@ export default function InvestigationApp() {
                           replayTrigger={replayTrigger}
                           autoCamera={autoCamera}
                           onUserCameraControl={() => setAutoCamera(false)}
-                          onPlaybackComplete={() => setIsPlaying(false)}
-                          presentationMode={presentationMode}
+                          onPlaybackComplete={() => {
+                            setIsPlaying(false);
+                            setPlaybackDone(true);
+                          }}
+                          onHopProgress={setPlaybackHop}
+                          presentationMode={false}
                         />
                       ) : (
                         <TransferGraph
@@ -738,8 +889,9 @@ export default function InvestigationApp() {
                           <button
                             className="primary"
                             onClick={() => {
-                              if (!isPlaying && replayTrigger === 0) {
+                              if (!isPlaying && (replayTrigger === 0 || playbackDone)) {
                                 setVisibleHop(mappedGraph.maxHop);
+                                setPlaybackDone(false);
                                 setAutoCamera(true);
                                 setReplayTrigger(t => t + 1);
                                 setIsPlaying(true);
@@ -749,11 +901,12 @@ export default function InvestigationApp() {
                             }}
                           >
                             {isPlaying ? <Pause size={16} strokeWidth={1.5} /> : <Play size={16} strokeWidth={1.5} />}
-                            {isPlaying ? 'Pause' : 'Play'}
+                            {isPlaying ? 'Pause' : playbackDone ? 'Replay' : 'Play'}
                           </button>
                           <button
                             onClick={() => {
                               setVisibleHop(mappedGraph.maxHop);
+                              setPlaybackDone(false);
                               setAutoCamera(true);
                               setReplayTrigger(t => t + 1);
                               setIsPlaying(true);
@@ -778,9 +931,9 @@ export default function InvestigationApp() {
                           >
                             Auto-Camera: {autoCamera ? 'On' : 'Off'}
                           </button>
-                          <button onClick={() => setPresentationMode(m => !m)}>
-                            {presentationMode ? <Minimize2 size={16} strokeWidth={1.5} /> : <Maximize2 size={16} strokeWidth={1.5} />}
-                            {presentationMode ? 'Exit Presentation' : 'Presentation Mode'}
+                          <button onClick={enterPresentation}>
+                            <Maximize2 size={16} strokeWidth={1.5} />
+                            Present
                           </button>
                         </div>
                       )}
