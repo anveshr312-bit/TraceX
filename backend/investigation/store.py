@@ -12,7 +12,11 @@ _raw_db_url = next(
     '',
 )
 if _raw_db_url.startswith('postgres://'):
-    _raw_db_url = 'postgresql://' + _raw_db_url[len('postgres://'):]
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgres://'):]
+elif _raw_db_url.startswith('postgresql+psycopg://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql+psycopg://'):]
+elif _raw_db_url.startswith('postgresql://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql://'):]
 if '://' not in _raw_db_url:
     _raw_db_url = 'sqlite:////tmp/cryptofraud.db' if os.getenv('VERCEL') else 'sqlite:///./cryptofraud.db'
 DATABASE_URL = _raw_db_url
