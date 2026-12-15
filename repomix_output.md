@@ -42,6 +42,7 @@ backend/
       test_api.py
       test_bridges.py
       test_checkpoints.py
+      test_demo_scam.py
       test_invariants.py
       test_movements.py
       test_providers.py
@@ -52,6 +53,7 @@ backend/
     application.py
     auth.py
     bridges.py
+    demo_scam_generator.py
     discovery.py
     engine.py
     evaluation.py
@@ -126,216 +128,267 @@ vercel.json
 
 # Files
 
-## File: new-ui/src/utils/mapTraceToGraph.ts
-````typescript
-export type NodeType = 'FRAUD_ORIGIN' | 'EXCHANGE_EXIT' | 'MIXER' | 'PEEL_CHAIN' | 'INTERMEDIATE';
+## File: backend/investigation/tests/test_demo_scam.py
+````python
+from backend.investigation.demo_scam_generator import generate_top_tier_scam
+from backend.investigation.engine import analyze
 
-export interface TraceEvent {
-  id: string;
-  from: string;
-  to: string;
-  amount: string;
-  raw_amount: string;
-  attributed_raw: string;
-  decimals: number;
-  asset: string;
-  tx_hash: string;
-  hop_number: number;
-  evidence_id: string;
-  timestamp: number;
-  mode: string;
-}
 
-export interface TraceFinding {
-  classification: string;
-  rule: string;
-  explanation: string;
-  evidence_ids: string[];
-}
+def test_top_tier_scam_generator_scale_and_schema():
+    captured = []
 
-export interface TraceExit {
-  id: string;
-  name: string;
-  address: string;
-  kind: string;
-  source: string;
-  verified_at: string;
-  customer_identity?: string;
-}
+    def capture(record):
+        eid = f'ev-{len(captured)}'
+        captured.append(record)
+        return eid
 
-export interface TraceBoundary {
-  address: string;
-  kind: string;
-  source: string;
-  status: string;
-}
+    result = generate_top_tier_scam(capture, '0x' + 'a' * 64, 'ETH')
 
-export interface TraceResult {
-  nodes: string[];
-  edges: TraceEvent[];
-  findings: TraceFinding[];
-  exits: TraceExit[];
-  boundaries: TraceBoundary[];
-  limitations: string[];
-  attribution_explanation: string;
-  stopped_branches?: any[];
-  label_snapshot?: any[];
-  principal_raw?: string;
-  decimals?: number;
-  asset?: string;
-  incident?: {from?: string; to?: string; asset?: string; decimals?: number};
-  execution_request?: {end_timestamp?: number};
-}
+    assert result['mode'] == 'DEMONSTRATION'
+    assert len(result['nodes']) >= 1500
+    assert len(result['edges']) >= 3500
+    assert len(result['findings']) >= 10
+    assert len(result['boundaries']) >= 2
+    assert len(result['exits']) >= 2
+    assert len(result['stopped_branches']) >= 2
+    assert all(e['mode'] == 'DEMONSTRATION' and e['classification'] == 'simulated_transfer' for e in result['edges'])
+    # Verify engine.analyze() runs cleanly on all generated edges
+    all_findings = analyze(result['edges'])
+    assert len(all_findings) >= 10
+````
 
-export interface GraphNodeData {
-  id: string;
-  address: string;
-  type: NodeType;
-  hop_number: number;
-  attributed_raw: string;
-  amount: string;
-  decimals: number;
-  asset: string;
-  evidence_ids: string[];
-  findings: TraceFinding[];
-  exit?: TraceExit;
-  boundary?: TraceBoundary;
-  inboundCount: number;
-  outboundCount: number;
-}
+## File: backend/investigation/demo_scam_generator.py
+````python
+"""Deterministic large-scale scam topology generator for DEMONSTRATION mode only."""
+import hashlib
+import random
+from backend.investigation.engine import VERSION, amount, analyze
 
-export interface GraphEdgeData extends TraceEvent {
-  findings: TraceFinding[];
-}
 
-export interface MappedTraceGraph {
-  nodes: GraphNodeData[];
-  edges: GraphEdgeData[];
-  minHop: number;
-  maxHop: number;
-}
+def _addr(seed: str) -> str:
+    return '0x' + hashlib.sha256(f'demo-addr:{seed}'.encode()).hexdigest()[:40]
 
-export function formatUnits(raw: string | undefined, decimals = 18): string {
-  if (!raw) return '0';
-  const clean = raw.replace(/^0+/, '') || '0';
-  if (decimals <= 0) return clean;
-  const padded = clean.padStart(decimals + 1, '0');
-  const whole = padded.slice(0, -decimals);
-  const frac = padded.slice(-decimals).replace(/0+$/, '');
-  return frac ? `${whole}.${frac.slice(0, 6)}` : whole;
-}
 
-export function mapTraceToGraph(result?: TraceResult | null): MappedTraceGraph {
-  if (!result || (!result.nodes?.length && !result.edges?.length)) {
-    return {nodes: [], edges: [], minHop: 0, maxHop: 0};
-  }
+def _tx(seed: str) -> str:
+    return '0x' + hashlib.sha256(f'demo-tx:{seed}'.encode()).hexdigest()
 
-  const edges = result.edges || [];
-  const findings = result.findings || [];
-  const decimals = result.decimals ?? edges[0]?.decimals ?? 18;
-  const asset = result.asset ?? edges[0]?.asset ?? 'native';
 
-  const originAddr = (result.incident?.from || edges[0]?.from || result.nodes[0] || '').toLowerCase();
-  const exitByAddr = new Map<string, TraceExit>();
-  for (const ex of result.exits || []) {
-    if (ex?.address) exitByAddr.set(ex.address.toLowerCase(), ex);
-  }
-  const boundaryByAddr = new Map<string, TraceBoundary>();
-  for (const b of result.boundaries || []) {
-    if (b?.address) boundaryByAddr.set(b.address.toLowerCase(), b);
-  }
+def generate_top_tier_scam(capture, tx_hash: str, chain: str = 'ETH') -> dict:
+    """Build a deterministic 2,000+ wallet, 4,000+ edge DEMONSTRATION laundering graph."""
+    rng = random.Random(20261216)
+    asset = '0xdac17f958d2ee523a2206206994597c13d831ec7'
+    decimals = 6
+    principal_raw = 4_850_000 * (10 ** decimals)  # 4,850,000 USDT
+    base_ts = 1730000000
+    base_block = 21_100_000
 
-  const hopByAddr = new Map<string, number>();
-  const attrByAddr = new Map<string, bigint>();
-  const inboundCount = new Map<string, number>();
-  const outboundCount = new Map<string, number>();
-  const evidenceByAddr = new Map<string, Set<string>>();
+    victim = _addr('victim-0')
+    drainer = _addr('syndicate-drainer-hub')
 
-  if (originAddr) {
-    hopByAddr.set(originAddr, 0);
-  }
+    stage_evidence: dict[int, str] = {}
+    for h in range(0, 9):
+        stage_evidence[h] = capture({
+            'mode': 'DEMONSTRATION',
+            'classification': 'simulated_transfer',
+            'stage': f'hop_{h}',
+            'note': 'Synthetic industrial approval-phishing topology; no real-world attribution.',
+        })
 
-  for (const e of edges) {
-    const fromL = e.from.toLowerCase();
-    const toL = e.to.toLowerCase();
+    edges: list[dict] = []
+    nodes: set[str] = {victim, drainer}
+    tx_counter = 0
 
-    if (!hopByAddr.has(fromL)) hopByAddr.set(fromL, e.hop_number);
-    const nextHop = e.hop_number + 1;
-    const prevToHop = hopByAddr.get(toL);
-    if (prevToHop === undefined || nextHop < prevToHop) {
-      hopByAddr.set(toL, nextHop);
-    }
+    def add_edge(sender: str, recipient: str, raw_val: int, hop: int, dt: int) -> None:
+        nonlocal tx_counter
+        tx_counter += 1
+        nodes.add(sender)
+        nodes.add(recipient)
+        ts = base_ts + dt
+        blk = base_block + (dt // 12)
+        h = tx_hash if hop == 0 else _tx(f'{hop}:{tx_counter}')
+        eid = stage_evidence[hop]
+        raw_s = str(max(1, raw_val))
+        edges.append({
+            'id': f'DEMO:scam:{hop}:{tx_counter}',
+            'tx_hash': h,
+            'event_index': 0 if hop == 0 else tx_counter % 5,
+            'chain': chain,
+            'from': sender,
+            'to': recipient,
+            'raw_amount': raw_s,
+            'attributed_raw': raw_s,
+            'decimals': decimals,
+            'asset': asset,
+            'block': blk,
+            'timestamp': ts,
+            'order': [blk, tx_counter, 0],
+            'hop_number': hop,
+            'evidence_id': eid,
+            'mode': 'DEMONSTRATION',
+            'classification': 'simulated_transfer',
+            'amount': amount(raw_s, decimals),
+            'attribution': 'tracked_funds_first_upper_bound',
+        })
 
-    inboundCount.set(toL, (inboundCount.get(toL) || 0) + 1);
-    outboundCount.set(fromL, (outboundCount.get(fromL) || 0) + 1);
+    # Hop 0: Victim -> Drainer Hub
+    add_edge(victim, drainer, principal_raw, 0, 0)
 
-    const attr = BigInt(e.attributed_raw || '0');
-    attrByAddr.set(toL, (attrByAddr.get(toL) || 0n) + attr);
-    if (fromL === originAddr && !attrByAddr.has(originAddr)) {
-      attrByAddr.set(originAddr, BigInt(result.principal_raw || e.attributed_raw || '0'));
-    }
+    # Hop 1: Rapid fan-out into 45 primary mule branches
+    mule_count = 45
+    mules = [_addr(f'mule-1-{i}') for i in range(mule_count)]
+    per_mule = principal_raw // mule_count
+    for i, m in enumerate(mules):
+        add_edge(drainer, m, per_mule, 1, 60 + i * 3)
 
-    if (!evidenceByAddr.has(fromL)) evidenceByAddr.set(fromL, new Set());
-    if (!evidenceByAddr.has(toL)) evidenceByAddr.set(toL, new Set());
-    if (e.evidence_id) {
-      evidenceByAddr.get(fromL)!.add(e.evidence_id);
-      evidenceByAddr.get(toL)!.add(e.evidence_id);
-    }
-  }
+    # Hop 2: Automated peel chains (85% forward / 15% peeled off to secondary wallets)
+    hop2_forward: list[tuple[str, int]] = []
+    for i, m in enumerate(mules):
+        peel_a = _addr(f'peel-2a-{i}')
+        peel_b = _addr(f'peel-2b-{i}')
+        fwd_val = (per_mule * 85) // 100
+        peel_val = per_mule - fwd_val
+        add_edge(m, peel_a, fwd_val, 2, 210 + i * 4)
+        add_edge(m, peel_b, peel_val, 2, 230 + i * 4)
+        hop2_forward.append((peel_a, fwd_val))
 
-  const allAddrs = new Set<string>();
-  for (const n of result.nodes || []) allAddrs.add(n);
-  for (const e of edges) {
-    allAddrs.add(e.from);
-    allAddrs.add(e.to);
-  }
+    # Hop 3-4: Shared relayer & Sybil layering (~1,600 fresh intermediary addresses)
+    relayers = [_addr(f'relayer-3-{i}') for i in range(18)]
+    relayer_totals = [0] * len(relayers)
+    for i, (src, val) in enumerate(hop2_forward):
+        r_idx = i % len(relayers)
+        add_edge(src, relayers[r_idx], val, 3, 500 + i * 5)
+        relayer_totals[r_idx] += val
 
-  const mappedEdges: GraphEdgeData[] = edges.map(e => ({
-    ...e,
-    findings: findings.filter(f => f.evidence_ids?.includes(e.evidence_id)),
-  }));
+    sybil_nodes: list[tuple[str, int]] = []
+    sybil_idx = 0
+    for r_idx, relayer in enumerate(relayers):
+        fan = 85  # 18 * 85 = 1,530 Sybil addresses
+        chunk = relayer_totals[r_idx] // fan
+        for j in range(fan):
+            syb = _addr(f'sybil-4-{sybil_idx}')
+            sybil_idx += 1
+            add_edge(relayer, syb, chunk, 4, 900 + sybil_idx)
+            sybil_nodes.append((syb, chunk))
 
-  const mappedNodes: GraphNodeData[] = Array.from(allAddrs).map(addr => {
-    const lower = addr.toLowerCase();
-    const hop = hopByAddr.get(lower) ?? 0;
-    const exit = exitByAddr.get(lower);
-    const boundary = boundaryByAddr.get(lower);
-    const evSet = evidenceByAddr.get(lower) || new Set<string>();
-    const evIds = Array.from(evSet);
-    const nodeFindings = findings.filter(f => f.evidence_ids?.some(id => evSet.has(id)));
-    const hasPeel = nodeFindings.some(f => f.rule.toLowerCase().includes('peel'));
+    # Hop 5: Protocol boundaries (mixers/bridges) + reconsolidation into 18 aggregation hubs
+    boundary_specs = [
+        (_addr('boundary-mixer-1'), 'MIXER', 'https://example.invalid/demo-mixer-1'),
+        (_addr('boundary-mixer-2'), 'MIXER', 'https://example.invalid/demo-mixer-2'),
+        (_addr('boundary-bridge-1'), 'BRIDGE', 'https://example.invalid/demo-bridge-1'),
+        (_addr('boundary-bridge-2'), 'BRIDGE', 'https://example.invalid/demo-bridge-2'),
+    ]
+    boundaries = [
+        {'address': addr, 'kind': kind, 'source': src, 'status': 'unresolved'}
+        for addr, kind, src in boundary_specs
+    ]
+    stopped_branches = [
+        {
+            'address': addr,
+            'code': 'protocol_boundary',
+            'explanation': f'Simulated {kind.lower()} boundary; protocol-specific proof required.',
+            'event_id': stage_evidence[5],
+        }
+        for addr, kind, _ in boundary_specs
+    ]
 
-    let type: NodeType = 'INTERMEDIATE';
-    if (lower === originAddr) type = 'FRAUD_ORIGIN';
-    else if (exit) type = 'EXCHANGE_EXIT';
-    else if (boundary) type = 'MIXER';
-    else if (hop === 1 || hasPeel) type = 'PEEL_CHAIN';
+    agg_hubs = [_addr(f'agg-5-{i}') for i in range(18)]
+    agg_totals = [0] * len(agg_hubs)
+    for i, (syb, val) in enumerate(sybil_nodes):
+        if i < 40:
+            b_addr = boundary_specs[i % len(boundary_specs)][0]
+            add_edge(syb, b_addr, val, 5, 2800 + i * 2)
+        else:
+            hub_idx = i % len(agg_hubs)
+            add_edge(syb, agg_hubs[hub_idx], val, 5, 2800 + i * 2)
+            agg_totals[hub_idx] += val
+            if i % 7 == 0:
+                # Repeated counterparty / split movement for realism
+                alt_hub = agg_hubs[(hub_idx + 1) % len(agg_hubs)]
+                add_edge(syb, alt_hub, max(1, val // 10), 5, 2850 + i * 2)
 
-    const attrRaw = (attrByAddr.get(lower) || 0n).toString();
+    # Hop 6: Secondary layering into 360 consolidation wallets
+    consolidation_wallets: list[tuple[str, int]] = []
+    c_idx = 0
+    for h_idx, hub in enumerate(agg_hubs):
+        sub = 20  # 18 * 20 = 360 wallets
+        sub_val = agg_totals[h_idx] // sub
+        for _ in range(sub):
+            cw = _addr(f'cons-6-{c_idx}')
+            c_idx += 1
+            add_edge(hub, cw, sub_val, 6, 6200 + c_idx * 2)
+            consolidation_wallets.append((cw, sub_val))
+
+    # Hop 7-8: Final off-ramp routing into 6 simulated VASP deposit addresses
+    vasp_specs = [
+        (_addr('vasp-exit-1'), 'Simulated Offshore VASP A (Demo)'),
+        (_addr('vasp-exit-2'), 'Simulated Offshore VASP B (Demo)'),
+        (_addr('vasp-exit-3'), 'Simulated OTC Desk C (Demo)'),
+        (_addr('vasp-exit-4'), 'Simulated Exchange Hot Wallet D (Demo)'),
+        (_addr('vasp-exit-5'), 'Simulated P2P Broker E (Demo)'),
+        (_addr('vasp-exit-6'), 'Simulated Custodial Off-Ramp F (Demo)'),
+    ]
+    exits = [
+        {
+            'id': f'DEMO:{chain}:{addr}',
+            'chain': chain,
+            'address': addr,
+            'name': name,
+            'kind': 'EXCHANGE',
+            'source': 'https://example.invalid/demo-vasp-fixture',
+            'verified_at': '2026-01-01',
+            'classification': 'simulated_attribution',
+            'customer_identity': 'simulated / not established',
+            'account_balance': None,
+            'details': {'status': 'demonstration_fixture', 'jurisdiction': 'Simulated'},
+        }
+        for addr, name in vasp_specs
+    ]
+
+    for i, (cw, val) in enumerate(consolidation_wallets):
+        deposit_proxy = _addr(f'deposit-7-{i}')
+        vasp_addr = vasp_specs[i % len(vasp_specs)][0]
+        add_edge(cw, deposit_proxy, val, 7, 7500 + i * 3)
+        add_edge(deposit_proxy, vasp_addr, val, 8, 7600 + i * 3)
+
+    findings = analyze(edges)
+    # Keep findings bounded to top 120 most significant entries so UI & JSON stay snappy
+    if len(findings) > 120:
+        findings = findings[:120]
+
     return {
-      id: addr,
-      address: addr,
-      type,
-      hop_number: hop,
-      attributed_raw: attrRaw,
-      amount: formatUnits(attrRaw, decimals),
-      decimals,
-      asset,
-      evidence_ids: evIds,
-      findings: nodeFindings,
-      exit,
-      boundary,
-      inboundCount: inboundCount.get(lower) || 0,
-      outboundCount: outboundCount.get(lower) || 0,
-    };
-  });
-
-  const hopNumbers = edges.map(e => e.hop_number);
-  const minHop = hopNumbers.length ? Math.min(...hopNumbers) : 0;
-  const maxHop = hopNumbers.length ? Math.max(...hopNumbers) : 0;
-
-  return {nodes: mappedNodes, edges: mappedEdges, minHop, maxHop};
-}
+        'version': VERSION,
+        'mode': 'DEMONSTRATION',
+        'chain': chain,
+        'asset': asset,
+        'principal_raw': str(principal_raw),
+        'decimals': decimals,
+        'incident': {
+            'id': edges[0]['id'],
+            'tx_hash': tx_hash,
+            'from': victim,
+            'to': drainer,
+            'asset': asset,
+            'decimals': decimals,
+            'raw_amount': str(principal_raw),
+            'timestamp': base_ts,
+        },
+        'nodes': sorted(nodes),
+        'edges': edges,
+        'findings': findings,
+        'exits': exits,
+        'boundaries': boundaries,
+        'coverage': 'complete_within_scope',
+        'stopped_branches': stopped_branches,
+        'limitations': [
+            'DEMONSTRATION fixture: simulated 8-hop industrial approval-phishing topology; no real chain evidence or real VASP attribution.'
+        ],
+        'attribution_method': 'tracked_funds_first_upper_bound',
+        'attribution_explanation': (
+            'Simulated multi-stage laundering topology (4,850,000 USDT across 8 hops). '
+            'Every edge is tagged mode=DEMONSTRATION and classification=simulated_transfer.'
+        ),
+        'remaining_attributed_raw': {},
+    }
 ````
 
 ## File: backend/investigation/tests/conftest.py
@@ -1270,491 +1323,6 @@ def test_assignment_review_and_printable_report_are_permissioned_and_escaped():
 """Canonical investigation service. Prototype modules are not public API routes."""
 ````
 
-## File: backend/investigation/api.py
-````python
-import hashlib
-import os
-import secrets
-import time
-import uuid
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field
-from sqlalchemy import select, delete
-from backend.investigation.store import Session, Case, Evidence, Export, Label, AuditEvent, User, LoginSession, LoginAttempt, TraceWork, canonical, digest, audit
-from backend.investigation.auth import current_user, permitted, verify_password, token_digest, password_hash
-from backend.investigation.models import CreateCase, Credentials
-from backend.investigation.engine import VERSION
-
-router = APIRouter(prefix='/api/v1')
-DUMMY_HASH = password_hash('not-a-valid-password')
-
-class RetentionInput(BaseModel):
-    hold: bool
-    reason: str = Field(min_length=15, max_length=2000)
-
-@router.post('/cases/{case_id}/retention')
-def retention(case_id: str, payload: RetentionInput, user=Depends(current_user)):
-    from backend.investigation.store import RetentionControl
-    if user.role != 'ADMIN':
-        raise HTTPException(403, 'Administrator required')
-    with Session() as db:
-        permitted(db, case_id, user)
-        db.merge(RetentionControl(case_id=case_id, hold=int(payload.hold), reason=payload.reason))
-        audit(db, case_id, user.username, 'retention_reviewed', payload.model_dump())
-        db.commit()
-    return payload.model_dump()
-
-class PurgeInput(BaseModel):
-    confirm_case_id: str
-    reason: str = Field(min_length=15, max_length=2000)
-    dry_run: bool = True
-
-@router.post('/cases/{case_id}/purge')
-def purge(case_id: str, payload: PurgeInput, user=Depends(current_user)):
-    from backend.investigation.store import RetentionControl, Watch, Alert, CaseReview
-    if user.role != 'ADMIN' or payload.confirm_case_id != case_id:
-        raise HTTPException(403, 'Administrator and exact case confirmation required')
-    with Session() as db:
-        case=permitted(db, case_id, user)
-        control=db.get(RetentionControl, case_id)
-        if not control or control.hold or case.status in ('queued','running'):
-            raise HTTPException(409, 'Case is held by default or still running; explicit retention review required')
-        counts={table.__tablename__:len(db.scalars(select(table).where(table.case_id==case_id)).all())
-                for table in (Evidence, Export, AuditEvent)}
-        if not payload.dry_run:
-            for table in (Evidence, Export, AuditEvent, RetentionControl, Watch, Alert, CaseReview, TraceWork):
-                db.execute(delete(table).where(table.case_id==case_id))
-            db.delete(case)
-        audit(db, 'system', user.username, 'purge_preview' if payload.dry_run else 'case_purged',
-              {'case_id':case_id,'reason':payload.reason,'counts':counts,'backup_erasure':'separate operator responsibility'})
-        db.commit()
-        return {'dry_run':payload.dry_run,'counts':counts,'backups_deleted':False}
-
-def csrf(token):
-    return hashlib.sha256(('csrf:'+token).encode()).hexdigest()
-
-def public_case(case):
-    from sqlalchemy.orm import object_session
-    db = object_session(case)
-    work = db.get(TraceWork, case.id) if db else None
-    progress = {k: work.payload.get(k) for k in ('phase', 'slices', 'saved_responses', 'updated', 'paused_for_budget', 'retry_at')} if work else None
-    if progress:
-        frontier=work.payload.get('frontier') or {}
-        progress['interrupted_address']=(frontier.get('active_scan') or [None])[0]
-    return {'id': case.id, 'owner': case.owner, 'reference': case.reference, 'mode': case.mode,
-            'request': case.request, 'status': case.status, 'result': case.result, 'error': case.error,
-            'created': case.created, 'attempts': case.attempts, 'progress': progress}
-
-@router.post('/cases/{case_id}/resume')
-def resume(case_id: str, user=Depends(current_user)):
-    from backend.investigation.worker import slice_allowance
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        work = db.get(TraceWork, case_id)
-        if case.status != 'partial' or not work or not work.payload.get('paused_for_budget'):
-            raise HTTPException(409, 'This case has no paused automatic-continuation checkpoint')
-        if work.payload['version'] != VERSION or work.payload['request_sha256'] != digest(case.request):
-            raise HTTPException(409, 'Checkpoint version or request changed; start a new investigation')
-        if len(db.scalars(select(Case).where(Case.owner == case.owner, Case.status.in_(['queued','running']))).all()) >= 3:
-            raise HTTPException(429, 'At most three active cases per user')
-        work.payload = {**work.payload, 'slice_limit': work.payload['slices'] + slice_allowance(),
-                        'paused_for_budget': False, 'phase': 'continuing automatically', 'updated': time.time()}
-        case.status, case.error, case.attempts = 'queued', None, 0
-        audit(db, case_id, user.username, 'continuation_requested', {'run_id':work.payload['run_id'], 'slice_limit':work.payload['slice_limit']})
-        db.commit()
-        return public_case(case)
-
-@router.post('/cases/{case_id}/rerun', status_code=201)
-def rerun(case_id: str, user=Depends(current_user)):
-    with Session() as db:
-        original = permitted(db, case_id, user)
-        if original.status in ('queued','running'):
-            raise HTTPException(409, 'This investigation is already running')
-        if len(db.scalars(select(Case).where(Case.owner == user.username, Case.status.in_(['queued','running']))).all()) >= 3:
-            raise HTTPException(429, 'At most three active cases per user')
-        # Copy the trusted persisted request, never accept a client-supplied
-        # principal cap or protocol proof through this convenience endpoint.
-        request = {**original.request, 'rerun_of': original.id}
-        request.pop('monitor_parent', None)
-        case = Case(id=str(uuid.uuid4()), owner=user.username, reference=original.reference,
-                    mode=original.mode, request=request)
-        db.add(case)
-        audit(db, case.id, user.username, 'fresh_run_requested',
-              {'previous_case_id': original.id, 'previous_result_sha256':digest(original.result), 'request':request})
-        db.commit()
-        return public_case(case)
-
-@router.post('/auth/login')
-def login(credentials: Credentials, request: Request, response: Response):
-    key = digest({'username': credentials.username})
-    ip_key = digest({'ip': request.client.host if request.client else ''})
-    with Session() as db:
-        db.execute(delete(LoginAttempt).where(LoginAttempt.timestamp < time.time()-900))
-        count = len(db.scalars(select(LoginAttempt).where(LoginAttempt.key == key)).all())
-        ip_count = len(db.scalars(select(LoginAttempt).where(LoginAttempt.key == ip_key)).all())
-        if count >= 10 or ip_count >= 30:
-            raise HTTPException(429, 'Too many login attempts; retry in 15 minutes')
-        db.add(LoginAttempt(key=key))
-        db.add(LoginAttempt(key=ip_key))
-        db.commit()
-        user = db.get(User, credentials.username)
-        valid = verify_password(credentials.password, user.password_hash if user else DUMMY_HASH)
-        if not valid or not user or user.disabled:
-            raise HTTPException(401, 'Invalid credentials')
-        token = secrets.token_urlsafe(48)
-        db.add(LoginSession(token_hash=token_digest(token), username=user.username, expires=time.time()+28800))
-        db.execute(delete(LoginSession).where(LoginSession.expires < time.time()))
-        audit(db, 'system', user.username, 'login', {})
-        db.commit()
-        response.set_cookie('tracex_session', token, httponly=True, secure=os.getenv('COOKIE_SECURE', 'true') == 'true',
-                            samesite='strict', max_age=28800, path='/')
-        return {'username': user.username, 'role': user.role, 'csrf': csrf(token)}
-
-@router.get('/auth/me')
-def me(request: Request, user=Depends(current_user)):
-    from backend.investigation.auth import development_access, DEV_CSRF
-    if development_access(request):
-        return {'username': user.username, 'role': user.role, 'csrf': DEV_CSRF, 'development_mode': True}
-    return {'username': user.username, 'role': user.role, 'csrf': csrf(request.cookies['tracex_session'])}
-
-@router.post('/auth/logout')
-def logout(request: Request, response: Response, user=Depends(current_user)):
-    from backend.investigation.auth import development_access
-    if development_access(request):
-        return {'status': 'development_mode', 'detail': 'Disable TRACEX_DEV_AUTH_BYPASS to restore login'}
-    with Session() as db:
-        db.execute(delete(LoginSession).where(LoginSession.token_hash == token_digest(request.cookies['tracex_session'])))
-        audit(db, 'system', user.username, 'logout', {})
-        db.commit()
-    response.delete_cookie('tracex_session', path='/')
-    return {'status': 'logged_out'}
-
-@router.post('/cases', status_code=201)
-def create_case(payload: CreateCase, user=Depends(current_user)):
-    if payload.mode == 'DEMONSTRATION' and payload.chain != 'ETH':
-        raise HTTPException(422, 'The explicit demonstration fixture uses ETH only')
-    with Session() as db:
-        if len(db.scalars(select(Case).where(Case.owner == user.username, Case.status.in_(['queued', 'running']))).all()) >= 3:
-            raise HTTPException(429, 'At most three queued/running investigations per user')
-        case = Case(id=str(uuid.uuid4()), owner=user.username, reference=payload.reference.strip(),
-                    mode=payload.mode, request=payload.model_dump(), status='queued')
-        db.add(case)
-        audit(db, case.id, user.username, 'case_created', {'request': payload.model_dump(), 'software': VERSION})
-        db.commit()
-        return public_case(case)
-
-@router.get('/cases')
-def list_cases(user=Depends(current_user), limit: int = 50):
-    if not 1 <= limit <= 200:
-        raise HTTPException(422, 'Limit must be 1–200')
-    with Session() as db:
-        query = select(Case).order_by(Case.created.desc()).limit(limit)
-        if user.role not in ('ADMIN', 'SUPERVISOR'):
-            query = query.where(Case.owner == user.username)
-        return [public_case(c) for c in db.scalars(query)]
-
-@router.get('/cases/{case_id}')
-def get_case(case_id: str, user=Depends(current_user)):
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        audit(db, case_id, user.username, 'case_viewed', {})
-        db.commit()
-        return public_case(case)
-
-@router.post('/cases/{case_id}/cancel')
-def cancel(case_id: str, user=Depends(current_user)):
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if case.status not in ('queued', 'running'):
-            raise HTTPException(409, 'Case is not running')
-        case.status, case.lease_token = 'cancelled', None
-        audit(db, case_id, user.username, 'cancelled', {})
-        db.commit()
-        return public_case(case)
-
-class Annotation(BaseModel):
-    text: str = Field(min_length=1, max_length=4000)
-    classification: str = Field(pattern='^(observation|inference|exchange_confirmed_identity)$')
-    evidence_ids: list[str] = Field(default_factory=list, max_length=30)
-
-@router.post('/cases/{case_id}/annotations')
-def annotate(case_id: str, payload: Annotation, user=Depends(current_user)):
-    with Session() as db:
-        permitted(db, case_id, user)
-        for eid in payload.evidence_ids:
-            evidence = db.get(Evidence, eid)
-            if not evidence or evidence.case_id != case_id:
-                raise HTTPException(422, 'Evidence must belong to this case')
-        if payload.classification == 'exchange_confirmed_identity':
-            if user.role not in ('ADMIN','SUPERVISOR') or not payload.evidence_ids:
-                raise HTTPException(422, 'Exchange identity confirmation requires supervisor review and supporting evidence')
-            if not any(db.get(Evidence,eid).content.get('kind') == 'exchange_response' for eid in payload.evidence_ids):
-                raise HTTPException(422, 'Attach the exchange response; chain receipts alone do not establish customer identity')
-        audit(db, case_id, user.username, 'annotation', payload.model_dump())
-        db.commit()
-    return {'status': 'recorded'}
-
-@router.get('/cases/{case_id}/audit')
-def audit_events(case_id: str, user=Depends(current_user)):
-    with Session() as db:
-        permitted(db, case_id, user)
-        return [{'id': a.id, 'actor': a.actor, 'action': a.action, 'timestamp': a.timestamp,
-                 'details': a.details, 'sha256': a.content_hash}
-                for a in db.scalars(select(AuditEvent).where(AuditEvent.case_id == case_id).order_by(AuditEvent.timestamp))]
-
-@router.get('/cases/{case_id}/evidence/{evidence_id}')
-def evidence(case_id: str, evidence_id: str, user=Depends(current_user)):
-    with Session() as db:
-        permitted(db, case_id, user)
-        record = db.get(Evidence, evidence_id)
-        if not record or record.case_id != case_id:
-            raise HTTPException(404, 'Evidence not found')
-        audit(db, case_id, user.username, 'evidence_viewed', {'evidence_id': evidence_id})
-        db.commit()
-        return {'id': record.id, 'content': record.content, 'captured': record.captured}
-
-@router.post('/cases/{case_id}/evidence/export')
-def export(case_id: str, user=Depends(current_user)):
-    from backend.investigation.store import CaseReview, Alert, Watch
-    from backend.investigation.discovery import discovery
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if case.status in ('queued', 'running'):
-            raise HTTPException(409, 'Export requires a terminal investigation state')
-        export_id = str(uuid.uuid4())
-        audit(db, case_id, user.username, 'export_created', {'export_id': export_id, 'mode': case.mode})
-        db.flush()
-        evidence_rows = db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.id)).all()
-        audit_rows = db.scalars(select(AuditEvent).where(AuditEvent.case_id == case_id).order_by(AuditEvent.timestamp)).all()
-        for e in evidence_rows:
-            if digest(e.content) != e.id:
-                raise HTTPException(409, 'Preserved evidence integrity mismatch; export refused')
-        for a in audit_rows:
-            expected={'case_id':a.case_id,'actor':a.actor,'action':a.action,'details':a.details,'timestamp':a.timestamp}
-            if digest(expected) != a.content_hash:
-                raise HTTPException(409, 'Audit record integrity mismatch; export refused')
-        files = {'investigation.json': canonical(public_case(case)),
-                 'discovery.json':canonical(discovery(case.result) if case.result else None),
-                 'reviews.json':canonical([{'actor':r.actor,'decision':r.decision,'note':r.note,'result_sha256':r.result_sha256,'created':r.created} for r in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id))]),
-                 'alerts.json':canonical([{'id':a.id,'kind':a.kind,'payload':a.payload,'created':a.created,'acknowledged_by':a.acknowledged_by} for a in db.scalars(select(Alert).where(Alert.case_id==case_id))]),
-                 'evidence.json': canonical([{'id': e.id, 'content': e.content} for e in evidence_rows]),
-                 'audit.json': canonical([{'actor': a.actor, 'action': a.action, 'timestamp': a.timestamp,
-                                          'details': a.details, 'sha256': a.content_hash} for a in audit_rows]),
-                 'readme.txt': f'Mode: {case.mode}\nSoftware: {VERSION}\nIntegrity hashes do not establish truth, ownership, admissibility, or official certification. Attribution is an investigative hypothesis. Legal review pending.\n'}
-        manifest = {'export_id': export_id, 'case_id': case_id, 'mode': case.mode, 'software': VERSION,
-                    'created_at': time.time(), 'files': {name: {'sha256': hashlib.sha256(content.encode()).hexdigest(),
-                    'bytes': len(content.encode())} for name, content in files.items()}}
-        bundle = {'manifest': manifest, 'manifest_sha256': digest(manifest), 'files': files}
-        db.add(Export(id=export_id, case_id=case_id, manifest=manifest, bundle=bundle))
-        db.commit()
-        return bundle
-
-class VerifyPayload(BaseModel):
-    export_id: str
-    files: dict[str, str]
-    manifest: dict
-
-@router.post('/cases/{case_id}/evidence/verify')
-def verify(case_id: str, payload: VerifyPayload, user=Depends(current_user)):
-    with Session() as db:
-        permitted(db, case_id, user)
-        saved = db.get(Export, payload.export_id)
-        if not saved or saved.case_id != case_id:
-            raise HTTPException(404, 'Trusted export manifest not found')
-        expected = saved.manifest['files']
-        errors = []
-        if payload.manifest != saved.manifest:
-            errors.append('Manifest differs from server-retained original')
-        if set(payload.files) != set(expected):
-            errors.append('Missing or unexpected files')
-        for name, definition in expected.items():
-            content = payload.files.get(name)
-            if content is None or len(content.encode()) != definition['bytes'] or hashlib.sha256(content.encode()).hexdigest() != definition['sha256']:
-                errors.append(f'Integrity mismatch: {name}')
-        audit(db, case_id, user.username, 'export_verified', {'export_id': payload.export_id, 'errors': errors})
-        db.commit()
-        return {'valid': not errors, 'errors': errors, 'scope': 'Byte integrity against server-retained manifest, not factual/legal authenticity'}
-
-class Chat(BaseModel):
-    message: str = Field(min_length=1, max_length=2000)
-
-@router.post('/cases/{case_id}/copilot/chat')
-def chat(case_id: str, payload: Chat, user=Depends(current_user)):
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        result = case.result or {}
-        audit(db, case_id, user.username, 'assistant_query', {'message': payload.message, 'software': VERSION})
-        db.commit()
-        return {'mode': case.mode, 'engine': 'deterministic_evidence_summary', 'is_llm': False,
-                'reply': f"Case {case.reference}: {case.status}. {len(result.get('edges', []))} observed/simulated events. This summary does not determine guilt or customer identity.",
-                'findings': result.get('findings', []), 'limitations': result.get('limitations', []),
-                'citations': sorted({e['evidence_id'] for e in result.get('edges', [])})}
-
-class Notice(BaseModel):
-    label_id: str
-
-@router.post('/cases/{case_id}/notice-draft')
-def notice(case_id: str, payload: Notice, user=Depends(current_user)):
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if case.status not in ('partial','completed'):
-            raise HTTPException(409, 'A finished investigation result is required before drafting a request')
-        result = case.result or {}
-        match = next((x for x in result.get('exits', []) if x['id'] == payload.label_id), None)
-        if not match or case.mode != 'INVESTIGATION':
-            raise HTTPException(422, 'A sourced exchange endpoint in an investigation is required')
-        selected = [e for e in result['edges'] if e['to'] == match['address']]
-        draft = {'title': 'Investigative information request — unsigned draft', 'case_reference': case.reference,
-                 'recipient': match['name'], 'address': match['address'], 'source': match['source'],
-                 'compliance_contact':match.get('details',{}).get('compliance_contact'),
-                 'contact_review_status':match.get('details',{}).get('contact_review_status','review_required'),
-                 'contact_instruction':'Reverify contact details and authority before sending; no communication has been sent',
-                 'events': selected, 'request': 'Please review and preserve relevant account and transaction records, subject to applicable authority and procedure.',
-                 'legal_review': 'PENDING', 'legal_basis': None, 'signatory': None,
-                 'bsa_section_63_preparation': {'record_description': 'Attached investigation and original provider records',
-                    'production_method': VERSION, 'device_details': None, 'lawful_control_and_operation': None,
-                    'responsible_person': None, 'expert_part': None, 'hash_report': 'Use server-retained evidence export manifest'},
-                 'disclaimer': 'Not a freeze order, certificate, government communication, or determination of admissibility. Applicable authority and BSA Section 63 certificate schedule must be reviewed and completed by qualified authorized persons.'}
-        audit(db, case_id, user.username, 'notice_draft', draft)
-        db.commit()
-        return draft
-
-from backend.investigation.registry import LabelInput, save_label, ImportInput, ImportApproval, revision
-
-@router.post('/labels')
-def label(payload:LabelInput,user=Depends(current_user)):
-    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
-    with Session() as db:
-        data=save_label(db,payload,user.username)
-        db.commit()
-        return data
-
-@router.post('/registry/imports',status_code=201)
-def stage_registry_import(payload:ImportInput,user=Depends(current_user)):
-    from backend.investigation.store import RegistryImport
-    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
-    with Session() as db:
-        rows=[r.model_dump() for r in payload.records]
-        expected={f"{r.chain}:{r.address}":revision(db.get(Label,f"{r.chain}:{r.address}")) for r in payload.records}
-        data={'records':rows,'expected_revisions':expected,'source_description':payload.source_description}
-        row=RegistryImport(id=str(uuid.uuid4()),owner=user.username,payload=data,sha256=digest(data),expires=time.time()+1800)
-        db.add(row);audit(db,'system',user.username,'registry_import_staged',{'id':row.id,'sha256':row.sha256,'count':len(rows)})
-        db.commit()
-        return {'id':row.id,'records':rows,'updates_existing':[key for key,value in expected.items() if value is not None],
-                'expires':row.expires,'warning':'No labels changed. Review every source and contact before approving. Uploaded claims are not independently verified by TraceX.'}
-
-@router.post('/registry/imports/{import_id}/approve')
-def approve_registry_import(import_id:str,payload:ImportApproval,user=Depends(current_user)):
-    from backend.investigation.store import RegistryImport
-    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
-    with Session() as db:
-        row=db.scalar(select(RegistryImport).where(RegistryImport.id==import_id).with_for_update())
-        if not row:raise HTTPException(404,'Import not found')
-        if row.approved_at:return {'id':row.id,'status':'already_approved'}
-        if row.expires<time.time():raise HTTPException(409,'Import preview expired; upload again for current conflict checks')
-        if digest(row.payload)!=row.sha256:raise HTTPException(409,'Import integrity mismatch')
-        for lid,expected in row.payload['expected_revisions'].items():
-            current=db.scalar(select(Label).where(Label.id==lid).with_for_update())
-            if revision(current)!=expected:raise HTTPException(409,'Registry changed after preview; upload again and review the conflict')
-        # Revalidate expiry/date policy at approval, not only at upload time.
-        try:records=[LabelInput.model_validate(data) for data in row.payload['records']]
-        except ValueError:raise HTTPException(409,'Review dates are no longer valid; stage a corrected import') from None
-        for record in records:save_label(db,record,user.username)
-        row.approved_at=time.time()
-        audit(db,'system',user.username,'registry_import_approved',{'id':row.id,'sha256':row.sha256,'count':len(records),'review_note':payload.review_note})
-        from sqlalchemy.exc import IntegrityError, OperationalError
-        try:db.commit()
-        except (IntegrityError,OperationalError):
-            db.rollback()
-            raise HTTPException(409,'Concurrent registry update; no batch committed. Preview again before approval') from None
-        return {'id':row.id,'status':'approved','count':len(records)}
-
-class EvidenceUpload(BaseModel):
-    filename: str = Field(min_length=1,max_length=200)
-    content: str = Field(max_length=5_000_000)
-    source_description: str = Field(min_length=10,max_length=2000)
-    kind: str = Field(pattern='^(exchange_response|external_document)$')
-
-@router.post('/cases/{case_id}/evidence/attach')
-def attach_evidence(case_id: str, payload: EvidenceUpload, user=Depends(current_user)):
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        content={'case_id':case_id,'mode':case.mode,'submitted_by':user.username,'submitted_at':time.time(),
-                 'authenticity':'unverified_submission','file_sha256':hashlib.sha256(payload.content.encode()).hexdigest(),**payload.model_dump()}
-        eid=digest(content)
-        db.add(Evidence(id=eid,case_id=case_id,content=content))
-        audit(db,case_id,user.username,'external_evidence_attached',{'evidence_id':eid,'filename':payload.filename,'kind':payload.kind})
-        db.commit()
-        return {'evidence_id':eid,'authenticity':'unverified_submission'}
-
-@router.post('/cases/{case_id}/replay')
-def replay_case(case_id: str, user=Depends(current_user)):
-    from backend.investigation.replay import replay
-    from backend.investigation.providers import Unavailable
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if case.mode != 'INVESTIGATION' or not case.result:
-            raise HTTPException(409, 'Replay requires a preserved investigation result')
-        if case.status in ('queued', 'running'):
-            raise HTTPException(409, 'Wait for the background investigation to finish before replay')
-        if case.result.get('version') != VERSION:
-            raise HTTPException(409, 'Replay requires the original software version; this result predates the current tracing method. Preserve it and create a new run for current analysis.')
-        records = [r for r in db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.captured))
-                   if (r.content.get('run_id') == case.result['run_id'] if case.result.get('run_id')
-                       else r.content.get('attempt_id') == case.result.get('attempt_id'))]
-        try:
-            if any(digest(r.content) != r.id for r in records):
-                raise HTTPException(409, 'Preserved evidence integrity mismatch; replay refused')
-            replayed = replay(case.result.get('execution_request', case.request), records, case.result.get('label_snapshot', []))
-        except (Unavailable, ValueError):
-            raise HTTPException(409, 'Recorded evidence is insufficient for offline replay') from None
-        original = {k:v for k,v in case.result.items() if k not in ('attempt_id','label_snapshot','run_id','execution_request')}
-        same = digest(original) == digest(replayed)
-        audit(db, case_id, user.username, 'offline_replay', {'matches':same,'original':digest(original),'replayed':digest(replayed)})
-        db.commit()
-        return {'matches':same,'original_sha256':digest(original),'replayed_sha256':digest(replayed),'network_used':False}
-
-class BridgeLink(BaseModel):
-    destination_case_id: str
-    source_evidence_id: str
-    destination_evidence_id: str
-
-@router.post('/cases/{case_id}/bridge-links')
-def bridge_link(case_id: str, payload: BridgeLink, user=Depends(current_user)):
-    import json
-    from backend.investigation.bridges import cctp_v1_link
-    with Session() as db:
-        source = permitted(db, case_id, user)
-        destination = permitted(db, payload.destination_case_id, user)
-        if source.mode != 'INVESTIGATION' or destination.mode != 'INVESTIGATION':
-            raise HTTPException(422, 'Bridge proof requires investigation evidence')
-        if source.request['chain'] == destination.request['chain']:
-            raise HTTPException(422, 'Different chains required')
-        try:
-            configs=json.loads(os.getenv('CCTP_V1_TRANSMITTERS') or '{}')
-        except ValueError:
-            raise HTTPException(503, 'Invalid bridge registry configuration') from None
-        if not all(c.request['chain'] in configs for c in (source,destination)):
-            raise HTTPException(409, 'Verified CCTP v1 contract/domain registry is not configured')
-        receipts=[]
-        for case,eid in ((source,payload.source_evidence_id),(destination,payload.destination_evidence_id)):
-            record=db.get(Evidence,eid)
-            if record and digest(record.content) != record.id:
-                raise HTTPException(409, 'Preserved evidence integrity mismatch')
-            if not record or record.case_id!=case.id or record.content.get('query',{}).get('payload',{}).get('method')!='eth_getTransactionReceipt':
-                raise HTTPException(422, 'Preserved receipt evidence required for each case')
-            receipt=record.content['response'].get('result',{})
-            if receipt.get('transactionHash') not in {e['tx_hash'] for e in (case.result or {}).get('edges',[])}:
-                raise HTTPException(422, 'Receipt must correspond to a persisted case event')
-            receipts.append(receipt)
-        result=cctp_v1_link(*receipts,configs[source.request['chain']],configs[destination.request['chain']])
-        result['evidence_ids']=[payload.source_evidence_id,payload.destination_evidence_id]
-        audit(db,case_id,user.username,'bridge_link_reviewed',result)
-        audit(db,destination.id,user.username,'bridge_link_reviewed',result)
-        db.commit()
-        return result
-````
-
 ## File: backend/investigation/auth.py
 ````python
 import hashlib
@@ -2288,6 +1856,7 @@ class CreateCase(BaseModel):
     max_pages: int = Field(default=5, ge=1, le=20)
     end_timestamp: int | None = Field(default=None, ge=0)
     include_internal: bool = False
+    demo_preset: Literal['basic', 'top_tier_scam'] | None = None
 
     @model_validator(mode='after')
     def canonical_hash(self):
@@ -2706,16 +2275,20 @@ def run_one():
             raise Unavailable('Checkpoint software or request changed; preserve this case and start a new run')
         if next_frontier is not None and digest(next_frontier) != state.get('frontier_sha256'):
             raise Unavailable('Traversal checkpoint integrity mismatch; continuation refused')
-        provider = DemoProvider(capture) if request['mode'] == 'DEMONSTRATION' else provider_for(request['chain'], capture, request['max_pages'])
-        provider.include_internal = request.get('include_internal', False)
-        provider.confirmations = int(execution_request.get('evm_confirmations', '12'))
-        if not 0 <= provider.confirmations <= 10000:
-            raise ValueError('EVM_CONFIRMATIONS must be between 0 and 10000')
-        provider.end_timestamp = execution_request.get('end_timestamp')
-        provider.progress = progress
-        if request['mode'] != 'DEMONSTRATION':
-            provider.restore(records)
-        result = decorate(trace(execution_request, provider, labels, checkpoint=next_frontier))
+        if request['mode'] == 'DEMONSTRATION' and request.get('demo_preset') == 'top_tier_scam':
+            from backend.investigation.demo_scam_generator import generate_top_tier_scam
+            result = decorate(generate_top_tier_scam(capture, request['tx_hash'], request.get('chain', 'ETH')))
+        else:
+            provider = DemoProvider(capture) if request['mode'] == 'DEMONSTRATION' else provider_for(request['chain'], capture, request['max_pages'])
+            provider.include_internal = request.get('include_internal', False)
+            provider.confirmations = int(execution_request.get('evm_confirmations', '12'))
+            if not 0 <= provider.confirmations <= 10000:
+                raise ValueError('EVM_CONFIRMATIONS must be between 0 and 10000')
+            provider.end_timestamp = execution_request.get('end_timestamp')
+            provider.progress = progress
+            if request['mode'] != 'DEMONSTRATION':
+                provider.restore(records)
+            result = decorate(trace(execution_request, provider, labels, checkpoint=next_frontier))
         next_frontier = None
         status = 'partial' if result['coverage'] == 'partial' else 'completed'
         error = None
@@ -4358,6 +3931,218 @@ server {
         proxy_read_timeout 300s;
     }
     location / { try_files $uri $uri/ /index.html; }
+}
+````
+
+## File: new-ui/src/utils/mapTraceToGraph.ts
+````typescript
+export type NodeType = 'FRAUD_ORIGIN' | 'EXCHANGE_EXIT' | 'MIXER' | 'PEEL_CHAIN' | 'INTERMEDIATE';
+
+export interface TraceEvent {
+  id: string;
+  from: string;
+  to: string;
+  amount: string;
+  raw_amount: string;
+  attributed_raw: string;
+  decimals: number;
+  asset: string;
+  tx_hash: string;
+  hop_number: number;
+  evidence_id: string;
+  timestamp: number;
+  mode: string;
+}
+
+export interface TraceFinding {
+  classification: string;
+  rule: string;
+  explanation: string;
+  evidence_ids: string[];
+}
+
+export interface TraceExit {
+  id: string;
+  name: string;
+  address: string;
+  kind: string;
+  source: string;
+  verified_at: string;
+  customer_identity?: string;
+}
+
+export interface TraceBoundary {
+  address: string;
+  kind: string;
+  source: string;
+  status: string;
+}
+
+export interface TraceResult {
+  nodes: string[];
+  edges: TraceEvent[];
+  findings: TraceFinding[];
+  exits: TraceExit[];
+  boundaries: TraceBoundary[];
+  limitations: string[];
+  attribution_explanation: string;
+  stopped_branches?: any[];
+  label_snapshot?: any[];
+  principal_raw?: string;
+  decimals?: number;
+  asset?: string;
+  incident?: {from?: string; to?: string; asset?: string; decimals?: number};
+  execution_request?: {end_timestamp?: number};
+}
+
+export interface GraphNodeData {
+  id: string;
+  address: string;
+  type: NodeType;
+  hop_number: number;
+  attributed_raw: string;
+  amount: string;
+  decimals: number;
+  asset: string;
+  evidence_ids: string[];
+  findings: TraceFinding[];
+  exit?: TraceExit;
+  boundary?: TraceBoundary;
+  inboundCount: number;
+  outboundCount: number;
+}
+
+export interface GraphEdgeData extends TraceEvent {
+  findings: TraceFinding[];
+}
+
+export interface MappedTraceGraph {
+  nodes: GraphNodeData[];
+  edges: GraphEdgeData[];
+  minHop: number;
+  maxHop: number;
+}
+
+export function formatUnits(raw: string | undefined, decimals = 18): string {
+  if (!raw) return '0';
+  const clean = raw.replace(/^0+/, '') || '0';
+  if (decimals <= 0) return clean;
+  const padded = clean.padStart(decimals + 1, '0');
+  const whole = padded.slice(0, -decimals);
+  const frac = padded.slice(-decimals).replace(/0+$/, '');
+  return frac ? `${whole}.${frac.slice(0, 6)}` : whole;
+}
+
+export function mapTraceToGraph(result?: TraceResult | null): MappedTraceGraph {
+  if (!result || (!result.nodes?.length && !result.edges?.length)) {
+    return {nodes: [], edges: [], minHop: 0, maxHop: 0};
+  }
+
+  const edges = result.edges || [];
+  const findings = result.findings || [];
+  const decimals = result.decimals ?? edges[0]?.decimals ?? 18;
+  const asset = result.asset ?? edges[0]?.asset ?? 'native';
+
+  const originAddr = (result.incident?.from || edges[0]?.from || result.nodes[0] || '').toLowerCase();
+  const exitByAddr = new Map<string, TraceExit>();
+  for (const ex of result.exits || []) {
+    if (ex?.address) exitByAddr.set(ex.address.toLowerCase(), ex);
+  }
+  const boundaryByAddr = new Map<string, TraceBoundary>();
+  for (const b of result.boundaries || []) {
+    if (b?.address) boundaryByAddr.set(b.address.toLowerCase(), b);
+  }
+
+  const hopByAddr = new Map<string, number>();
+  const attrByAddr = new Map<string, bigint>();
+  const inboundCount = new Map<string, number>();
+  const outboundCount = new Map<string, number>();
+  const evidenceByAddr = new Map<string, Set<string>>();
+
+  if (originAddr) {
+    hopByAddr.set(originAddr, 0);
+  }
+
+  for (const e of edges) {
+    const fromL = e.from.toLowerCase();
+    const toL = e.to.toLowerCase();
+
+    if (!hopByAddr.has(fromL)) hopByAddr.set(fromL, e.hop_number);
+    const nextHop = e.hop_number + 1;
+    const prevToHop = hopByAddr.get(toL);
+    if (prevToHop === undefined || nextHop < prevToHop) {
+      hopByAddr.set(toL, nextHop);
+    }
+
+    inboundCount.set(toL, (inboundCount.get(toL) || 0) + 1);
+    outboundCount.set(fromL, (outboundCount.get(fromL) || 0) + 1);
+
+    const attr = BigInt(e.attributed_raw || '0');
+    attrByAddr.set(toL, (attrByAddr.get(toL) || 0n) + attr);
+    if (fromL === originAddr && !attrByAddr.has(originAddr)) {
+      attrByAddr.set(originAddr, BigInt(result.principal_raw || e.attributed_raw || '0'));
+    }
+
+    if (!evidenceByAddr.has(fromL)) evidenceByAddr.set(fromL, new Set());
+    if (!evidenceByAddr.has(toL)) evidenceByAddr.set(toL, new Set());
+    if (e.evidence_id) {
+      evidenceByAddr.get(fromL)!.add(e.evidence_id);
+      evidenceByAddr.get(toL)!.add(e.evidence_id);
+    }
+  }
+
+  const allAddrs = new Set<string>();
+  for (const n of result.nodes || []) allAddrs.add(n);
+  for (const e of edges) {
+    allAddrs.add(e.from);
+    allAddrs.add(e.to);
+  }
+
+  const mappedEdges: GraphEdgeData[] = edges.map(e => ({
+    ...e,
+    findings: findings.filter(f => f.evidence_ids?.includes(e.evidence_id)),
+  }));
+
+  const mappedNodes: GraphNodeData[] = Array.from(allAddrs).map(addr => {
+    const lower = addr.toLowerCase();
+    const hop = hopByAddr.get(lower) ?? 0;
+    const exit = exitByAddr.get(lower);
+    const boundary = boundaryByAddr.get(lower);
+    const evSet = evidenceByAddr.get(lower) || new Set<string>();
+    const evIds = Array.from(evSet);
+    const nodeFindings = findings.filter(f => f.evidence_ids?.some(id => evSet.has(id)));
+    const hasPeel = nodeFindings.some(f => f.rule.toLowerCase().includes('peel'));
+
+    let type: NodeType = 'INTERMEDIATE';
+    if (lower === originAddr) type = 'FRAUD_ORIGIN';
+    else if (exit) type = 'EXCHANGE_EXIT';
+    else if (boundary) type = 'MIXER';
+    else if (hop === 1 || hasPeel) type = 'PEEL_CHAIN';
+
+    const attrRaw = (attrByAddr.get(lower) || 0n).toString();
+    return {
+      id: addr,
+      address: addr,
+      type,
+      hop_number: hop,
+      attributed_raw: attrRaw,
+      amount: formatUnits(attrRaw, decimals),
+      decimals,
+      asset,
+      evidence_ids: evIds,
+      findings: nodeFindings,
+      exit,
+      boundary,
+      inboundCount: inboundCount.get(lower) || 0,
+      outboundCount: outboundCount.get(lower) || 0,
+    };
+  });
+
+  const hopNumbers = edges.map(e => e.hop_number);
+  const minHop = hopNumbers.length ? Math.min(...hopNumbers) : 0;
+  const maxHop = hopNumbers.length ? Math.max(...hopNumbers) : 0;
+
+  return {nodes: mappedNodes, edges: mappedEdges, minHop, maxHop};
 }
 ````
 
@@ -7151,591 +6936,503 @@ websockets==17.4 \
 }
 ````
 
-## File: backend/investigation/providers.py
-````python
-"""Read-only providers. Empty results and unavailable providers never become simulations."""
-import os
-import time
-import base64
-import json
-from urllib.parse import urlsplit
-import requests
-
-TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
-CHAINS = {'ETH': ('1', 'ETH'), 'POLYGON': ('137', 'POL'), 'BSC': ('56', 'BNB')}
-
-class Unavailable(RuntimeError):
-    pass
-
-class BudgetExhausted(Unavailable):
-    """A scheduling boundary, not a terminal investigation failure."""
-
-class RetryableUnavailable(Unavailable):
-    """A transient provider failure; the worker schedules a bounded retry."""
-    def __init__(self, message, retry_after=None):
-        super().__init__(message)
-        self.retry_after = retry_after
-
-def retry_delay(value, now=None):
-    """RFC 9110 Retry-After: decimal seconds or an HTTP date; invalid values ignored."""
-    from email.utils import parsedate_to_datetime
-    if not value:return None
-    try:
-        value=str(value).strip()
-        seconds=int(value) if value.isdigit() else parsedate_to_datetime(value).timestamp()-(time.time() if now is None else now)
-        return max(0,seconds)
-    except (ValueError,TypeError,OverflowError):
-        return None
-
-def reusable_response(content):
-    data = content.get('response')
-    if content.get('status') != 200 or not isinstance(data, dict) or 'error' in data:
-        return False
-    # Etherscan returns errors/rate limits as HTTP 200 with a string result.
-    if data.get('status') == '0' and not isinstance(data.get('result'), list):
-        return False
-    return True
-
-def query_identity(query):
-    # Public TRON paths contain the address being queried. RPC paths may contain
-    # secrets and are intentionally absent; chain/provider scope is per run.
-    from backend.investigation.store import canonical
-    return canonical({k: query.get(k) for k in ('method', 'parameters', 'payload', 'public_path')})
-
-def public_query(method, url, params=None, payload=None):
-    source = urlsplit(url)
-    query = {'method': method, 'provider': source.hostname,
-             'parameters': {k: v for k, v in (params or {}).items() if k.lower() not in ('apikey', 'api_key')},
-             'payload': payload}
-    if source.hostname == 'api.trongrid.io':
-        query['public_path'] = source.path
-    return query
-
-class Provider:
-    def __init__(self, chain, capture, pages=5, deadline=None):
-        self.chain, self.capture, self.pages = chain, capture, pages
-        self.deadline = deadline or time.monotonic() + 180
-        self.reasons = set()
-        self.cache = {}
-        self.responses = {}
-        self.end_timestamp = None
-        self.scan_cursors = {}
-        self.coverage_gaps = []
-
-    def restore(self, records):
-        """Reuse hash-checked evidence from this run, including across worker slices."""
-        from backend.investigation.store import digest
-        for record in records:
-            if digest(record.content) != record.id:
-                raise Unavailable('Preserved provider evidence changed; continuation refused')
-            content = record.content
-            if 'query' in content and reusable_response(content):
-                self.responses.setdefault(query_identity(content['query']), (content['response'], record.id))
-
-    def http(self, method, url, *, params=None, payload=None, headers=None):
-        query = public_query(method, url, params, payload)
-        identity = query_identity(query)
-        if identity in self.responses:
-            return self.responses[identity]
-        if time.monotonic() >= self.deadline:
-            raise BudgetExhausted('Background work slice ended; saved responses will be reused automatically')
-        # Configured RPC paths may contain credentials, so never persist the URL path.
-        try:
-            with requests.request(method, url, params=params, json=payload, headers=headers,
-                                  timeout=min(15, max(1, self.deadline-time.monotonic())),
-                                  allow_redirects=False, stream=True) as response:
-                chunks, size = [], 0
-                for chunk in response.iter_content(65536):
-                    size += len(chunk)
-                    if size > 10_000_000:
-                        raise Unavailable('Provider response exceeds the 10 MB response limit')
-                    if time.monotonic() >= self.deadline:
-                        raise BudgetExhausted('Background work slice ended while receiving a response')
-                    chunks.append(chunk)
-                raw = b''.join(chunks)
-                retry_after=response.headers.get('Retry-After') or response.headers.get('retry-after')
-                try:
-                    data = json.loads(raw)
-                except (ValueError, UnicodeDecodeError):
-                    data = None
-                evidence = self.capture({'query': query, 'status': response.status_code, 'response': data,
-                                         'body_base64': base64.b64encode(raw).decode(),
-                                         'body_scope': 'HTTP entity bytes after transport decompression',
-                                         'content_type': response.headers.get('content-type'),
-                                         'retry_after': str(retry_after)[:128] if retry_after else None,
-                                         'retrieved_at': time.time(), 'mode': 'INVESTIGATION'})
-                if response.status_code in (429, 502, 503, 504):
-                    delay=retry_delay(retry_after)
-                    if delay is not None and delay>86400:
-                        raise Unavailable('Provider requests a wait longer than one day; administrator should review quota/service availability')
-                    raise RetryableUnavailable(f'Provider temporarily unavailable (HTTP {response.status_code}); saved evidence retained',retry_after=delay)
-                if response.status_code in (401,403):
-                    raise Unavailable(f'Provider access denied (HTTP {response.status_code}); administrator must check credentials, plan quota and origin restrictions')
-                if response.status_code != 200 or not isinstance(data, dict):
-                    raise Unavailable(f'Provider returned unusable HTTP {response.status_code} response; evidence {evidence}')
-                if data.get('status') == '0' and isinstance(data.get('result'), str) and any(
-                        text in data['result'].lower() for text in ('rate limit', 'max rate', 'timeout', 'temporarily unavailable')):
-                    raise RetryableUnavailable('Historical index temporarily unavailable or rate limited')
-                if reusable_response({'status':response.status_code,'response':data}):
-                    self.responses[identity] = (data, evidence)
-                return data, evidence
-        except (requests.RequestException, ValueError):
-            if time.monotonic() >= self.deadline:
-                raise BudgetExhausted('Background work slice ended during a provider request') from None
-            raise RetryableUnavailable('Provider request failed; saved evidence retained') from None
-
-    def event(self, tx, index, sender, recipient, raw, decimals, asset, block, timestamp, order, evidence):
-        raw = int(raw)
-        if raw < 0 or not 0 <= decimals <= 255:
-            raise Unavailable('Invalid provider amount or decimals')
-        return {'id': f'{self.chain}:{tx}:{index}', 'chain': self.chain, 'tx_hash': tx,
-                'event_index': index, 'from': sender, 'to': recipient, 'raw_amount': str(raw),
-                'decimals': decimals, 'asset': asset, 'block': block, 'timestamp': timestamp,
-                'order': [block, order, index], 'evidence_id': evidence, 'mode': 'INVESTIGATION',
-                'classification': 'observed_transfer'}
-
-class EVMProvider(Provider):
-    def rpc(self, method, params):
-        key = ('rpc', method, json.dumps(params, sort_keys=True))
-        if key in self.cache:
-            return self.cache[key]
-        endpoint = 'https://recorded.invalid' if getattr(self, 'replay', False) else os.getenv(f'{self.chain}_RPC_URL')
-        if not endpoint:
-            raise Unavailable(f'{self.chain}_RPC_URL is not configured')
-        data, eid = self.http('POST', endpoint, payload={'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
-        if isinstance(data.get('error'),dict):
-            error=data['error'];code=error.get('code');message=str(error.get('message','')).lower()
-            if code==429 or any(s in message for s in ('rate limit','too many requests','compute units per second')):
-                raise RetryableUnavailable(f'RPC {method} rate limited; evidence {eid}')
-            if code==-32603 or any(s in message for s in ('temporarily unavailable','please try again','internal server error')):
-                raise RetryableUnavailable(f'RPC {method} temporarily unavailable; evidence {eid}')
-            if code==-32601:
-                raise Unavailable(f'RPC {method} is unsupported by this provider; administrator must configure the required capability')
-            if any(s in message for s in ('missing trie','historical state','archive')):
-                raise Unavailable(f'RPC {method} requires historical/archive access unavailable from this provider')
-        if 'error' in data or data.get('result') is None:
-            raise Unavailable(f'RPC {method} returned no usable result')
-        self.cache[key] = (data['result'], eid)
-        return self.cache[key]
-
-    def events(self, tx_hash):
-        if tx_hash in self.cache:
-            return self.cache[tx_hash]
-        chain_id, _ = self.rpc('eth_chainId', [])
-        if int(chain_id, 16) != int(CHAINS[self.chain][0]):
-            raise Unavailable('Configured RPC chain ID does not match investigation')
-        tx, _ = self.rpc('eth_getTransactionByHash', [tx_hash])
-        receipt, eid = self.rpc('eth_getTransactionReceipt', [tx_hash])
-        if receipt.get('status') != '0x1':
-            self.cache[tx_hash] = []
-            return []
-        if receipt.get('transactionHash', '').lower() != tx_hash.lower():
-            raise Unavailable('Provider receipt transaction mismatch')
-        block_num = int(receipt['blockNumber'], 16)
-        latest, _ = self.rpc('eth_blockNumber', [])
-        confirmations = getattr(self, 'confirmations', None)
-        if confirmations is None:
-            confirmations = int(os.getenv('EVM_CONFIRMATIONS', '12'))
-        self.snapshot_block = int(latest, 16) - confirmations
-        if int(latest, 16) - block_num < confirmations:
-            raise Unavailable('Transaction has insufficient confirmations')
-        block, _ = self.rpc('eth_getBlockByHash', [receipt['blockHash'], False])
-        timestamp, order = int(block['timestamp'], 16), int(receipt['transactionIndex'], 16)
-        output = []
-        if tx.get('to'):
-            output.append(self.event(tx_hash, -1, tx['from'].lower(), tx['to'].lower(), int(tx['value'], 16),
-                                     18, 'native', block_num, timestamp, order, eid))
-        for log in receipt.get('logs', []):
-            topics = log.get('topics', [])
-            if len(topics) != 3 or topics[0].lower() != TRANSFER or log.get('removed'):
-                continue
-            contract = log['address'].lower()
-            if getattr(self, 'focus_asset', contract) != contract:
-                continue
-            key = ('decimals', contract, receipt['blockNumber'])
-            if key not in self.cache:
-                try:
-                    value, _ = self.rpc('eth_call', [{'to': contract, 'data': '0x313ce567'}, receipt['blockNumber']])
-                except Unavailable as exc:
-                    if getattr(self, 'focus_asset', None) == contract:
-                        raise
-                    self.reasons.add(f'Skipped ERC-20 log for {contract}: {exc}')
-                    continue
-                dec = None
-                if isinstance(value, str):
-                    clean = value.strip()
-                    if clean.startswith(('0x', '0X')) and len(clean) > 2:
-                        try:
-                            parsed = int(clean, 16)
-                            if 0 <= parsed <= 255:
-                                dec = parsed
-                        except ValueError:
-                            dec = None
-                if dec is None:
-                    if getattr(self, 'focus_asset', None) == contract:
-                        raise Unavailable(f'ERC-20 decimal metadata unavailable for {contract}')
-                    self.reasons.add(f'Skipped ERC-20 log for {contract}: decimal metadata unavailable')
-                    continue
-                self.cache[key] = dec
-            output.append(self.event(tx_hash, int(log['logIndex'], 16), '0x'+topics[1][-40:].lower(),
-                                     '0x'+topics[2][-40:].lower(), int(log['data'], 16), self.cache[key],
-                                     contract, block_num, timestamp, order, eid))
-        self.cache[tx_hash] = output
-        if getattr(self,'include_internal',False):
-            try:
-                calls, trace_evidence=self.rpc('debug_traceTransaction',[tx_hash,{'tracer':'callTracer','timeout':'10s'}])
-                from backend.investigation.movements import native_calls
-                for movement in native_calls(calls):
-                    item=self.event(tx_hash,movement['index'],movement['from'],movement['to'],movement['raw_amount'],18,'native',block_num,timestamp,order,trace_evidence)
-                    item['call_path']=movement['call_path'];item['movement_type']='internal_native';output.append(item)
-            except (BudgetExhausted, RetryableUnavailable):
-                self.cache.pop(tx_hash, None)
-                raise
-            except Unavailable as exc:
-                self.reasons.add('Internal transfer tracing unavailable: '+str(exc))
-        return output
-
-    def outgoing(self, address, root):
-        key = 'recorded' if getattr(self, 'replay', False) else os.getenv('ETHERSCAN_API_KEY')
-        if not key:
-            raise Unavailable('ETHERSCAN_API_KEY is required for historical discovery')
-        self.reasons.add('Swaps are not automatically followed; use supported protocol review for a separate capped continuation')
-        if not getattr(self,'include_internal',False):self.reasons.add('Internal native transfers are excluded')
-        action = 'txlist' if root['asset'] == 'native' else 'tokentx'
-        end_block = getattr(self, 'snapshot_block', 999999999)
-        if self.end_timestamp is not None:
-            boundary, _ = self.http('GET', 'https://api.etherscan.io/v2/api', params={
-                'chainid': CHAINS[self.chain][0], 'module': 'block', 'action': 'getblocknobytime',
-                'timestamp': self.end_timestamp, 'closest': 'before', 'apikey': key})
-            if boundary.get('status') != '1' or not str(boundary.get('result', '')).isdigit():
-                raise Unavailable('Historical index could not resolve the investigation end time to a block')
-            end_block = min(end_block, int(boundary['result']))
-        actions = [action]
-        if root['asset']=='native' and getattr(self,'include_internal',False):
-            actions.append('txlistinternal')
-        seen = set()
-        for history_action in actions:
-            cursor_key = address + ':' + history_action
-            cursor = self.scan_cursors.setdefault(cursor_key, {'page':1, 'row':0, 'done':False})
-            if cursor['done']:
-                continue
-            for page in range(cursor['page'], self.pages+1):
-                params = {'chainid':CHAINS[self.chain][0], 'module':'account', 'action':history_action,
-                          'address':address, 'startblock':root['block'], 'endblock':end_block,
-                          'page':page, 'offset':100, 'sort':'asc', 'apikey':key}
-                if history_action=='tokentx':
-                    params['contractaddress']=root['asset']
-                data,_=self.http('GET','https://api.etherscan.io/v2/api',params=params)
-                rows=data.get('result')
-                if data.get('status')=='0' and rows==[]:
-                    cursor['done']=True
-                    break
-                if data.get('status')!='1' or not isinstance(rows,list):
-                    raise Unavailable('Historical index unavailable, unsupported plan, or invalid credentials')
-                for index in range(cursor['row'], len(rows)):
-                    row=rows[index]
-                    after_end=self.end_timestamp is not None and row.get('timeStamp') and int(row['timeStamp'])>self.end_timestamp
-                    if not after_end and row.get('from','').lower()==address:
-                        for item in self.events(row['hash'].lower()):
-                            if item['from']==address and item['asset']==root['asset'] and item['id'] not in seen:
-                                seen.add(item['id'])
-                                yield item
-                    cursor['row']=index+1
-                if len(rows)<100:
-                    cursor['done']=True
-                    break
-                cursor.update(page=page+1,row=0)
-            else:
-                self.reasons.add('Internal transfer history page budget reached' if history_action=='txlistinternal' else 'Historical provider page budget reached')
-                self.coverage_gaps.append({'address':address,'reason':f'{history_action} history page limit reached; later pages were not examined'})
-                cursor['done']=True
-        return
-
-
-def tron_address(hex_address):
-    """Base58Check conversion; case is significant on TRON."""
-    import hashlib
-    alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
-    raw = bytes.fromhex(hex_address)
-    raw += hashlib.sha256(hashlib.sha256(raw).digest()).digest()[:4]
-    value, result = int.from_bytes(raw, 'big'), ''
-    while value:
-        value, mod = divmod(value, 58)
-        result = alphabet[mod] + result
-    return '1' * (len(raw)-len(raw.lstrip(b'\0'))) + result
-
-class TronProvider(Provider):
-    def call(self, path, payload=None, params=None):
-        headers = {'TRON-PRO-API-KEY': os.getenv('TRONGRID_API_KEY', '')}
-        return self.http('POST' if payload is not None else 'GET', 'https://api.trongrid.io'+path,
-                         payload=payload, params=params, headers=headers)
-
-    def events(self, tx_hash):
-        if tx_hash in self.cache:
-            return self.cache[tx_hash]
-        tx, _ = self.call('/walletsolidity/gettransactionbyid', {'value': tx_hash})
-        info, eid = self.call('/walletsolidity/gettransactioninfobyid', {'value': tx_hash})
-        if not tx or not info:
-            raise Unavailable('Confirmed TRON transaction unavailable')
-        if not all(r.get('contractRet') == 'SUCCESS' for r in tx.get('ret', [])) or not tx.get('ret'):
-            self.cache[tx_hash] = []
-            return []
-        block, timestamp = info['blockNumber'], info['blockTimeStamp']//1000
-        # TRON account APIs do not provide transaction order within a block: conservative boundary.
-        self.reasons.add('TRON same-block ordering unresolved; same-block downstream movements are excluded')
-        output = []
-        for contract in tx.get('raw_data', {}).get('contract', []):
-            if contract['type'] == 'TransferContract':
-                v = contract['parameter']['value']
-                output.append(self.event(tx_hash, -1, tron_address(v['owner_address']), tron_address(v['to_address']),
-                                         v['amount'], 6, 'native', block, timestamp, 0, eid))
-        for index, log in enumerate(info.get('log', [])):
-            topics = log.get('topics', [])
-            if len(topics) != 3 or topics[0].lower() != TRANSFER[2:]:
-                continue
-            address = tron_address('41'+log['address'][-40:])
-            if getattr(self, 'focus_asset', address) != address:
-                continue
-            decimals, _ = self.call('/walletsolidity/triggerconstantcontract', {
-                'owner_address': '41'+topics[1][-40:], 'contract_address': '41'+log['address'][-40:],
-                'function_selector': 'decimals()', 'visible': False})
-            values = decimals.get('constant_result', [])
-            if not values:
-                raise Unavailable('TRC-20 decimal metadata unavailable')
-            output.append(self.event(tx_hash, index, tron_address('41'+topics[1][-40:]),
-                                     tron_address('41'+topics[2][-40:]), int(log['data'], 16), int(values[0], 16),
-                                     address, block, timestamp, 0, eid))
-        self.cache[tx_hash] = output
-        return output
-
-    def outgoing(self, address, root):
-        suffix = '/trc20' if root['asset'] != 'native' else ''
-        params = {'only_confirmed': 'true', 'only_from': 'true', 'limit': 200,
-                  'min_timestamp': root['timestamp']*1000, 'order_by': 'block_timestamp,asc'}
-        if self.end_timestamp is not None:
-            params['max_timestamp'] = self.end_timestamp * 1000
-        if suffix:
-            params['contract_address'] = root['asset']
-        cursor=self.scan_cursors.setdefault(address, {'page':0,'row':0,'fingerprint':None,'done':False})
-        if cursor['done']:
-            return
-        seen=set()
-        for page in range(cursor['page'],self.pages):
-            if cursor['fingerprint']:
-                params['fingerprint']=cursor['fingerprint']
-            data,_=self.call(f'/v1/accounts/{address}/transactions{suffix}',params=params.copy())
-            if data.get('success') is not True or not isinstance(data.get('data'),list):
-                raise Unavailable('TRON history index unavailable')
-            rows=data['data']
-            for index in range(cursor['row'],len(rows)):
-                row=rows[index]
-                tx_hash=row.get('transaction_id') or row.get('txID')
-                if not tx_hash:
-                    raise Unavailable('TRON history missing transaction identity')
-                for item in self.events(tx_hash):
-                    if item['from']==address and item['asset']==root['asset'] and item['id'] not in seen:
-                        seen.add(item['id'])
-                        yield item
-                cursor['row']=index+1
-            fingerprint=data.get('meta',{}).get('fingerprint')
-            if not fingerprint or not rows:
-                cursor['done']=True
-                break
-            cursor.update(page=page+1,row=0,fingerprint=fingerprint)
-        else:
-            self.reasons.add('Historical provider page budget reached')
-            self.coverage_gaps.append({'address':address,'reason':'TRON history page limit reached; later pages were not examined'})
-            cursor['done']=True
-        self.reasons.add('Internal TRX transfers and swaps are not followed')
-        return
-
-
-def provider_for(chain, capture, pages=5):
-    return (TronProvider if chain == 'TRON' else EVMProvider)(chain, capture, pages)
-````
-
-## File: backend/investigation/store.py
+## File: backend/investigation/api.py
 ````python
 import hashlib
-import json
 import os
+import secrets
 import time
 import uuid
-from sqlalchemy import Column, String, Integer, Float, JSON, Text, create_engine, event
-from sqlalchemy.orm import declarative_base, sessionmaker
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select, delete
+from backend.investigation.store import Session, Case, Evidence, Export, Label, AuditEvent, User, LoginSession, LoginAttempt, TraceWork, canonical, digest, audit
+from backend.investigation.auth import current_user, permitted, verify_password, token_digest, password_hash
+from backend.investigation.models import CreateCase, Credentials
+from backend.investigation.engine import VERSION
 
-Base = declarative_base()
-_raw_db_url = os.getenv('DATABASE_URL', '').strip()
-if _raw_db_url.startswith('postgres://'):
-    _raw_db_url = 'postgresql://' + _raw_db_url[len('postgres://'):]
-if '://' not in _raw_db_url:
-    _raw_db_url = 'sqlite:////tmp/cryptofraud.db' if os.getenv('VERCEL') else 'sqlite:///./cryptofraud.db'
-DATABASE_URL = _raw_db_url
-engine = create_engine(DATABASE_URL, pool_pre_ping=True,
-                       connect_args={'check_same_thread': False, 'timeout': 30} if DATABASE_URL.startswith('sqlite') else {})
-if DATABASE_URL.startswith('sqlite'):
-    @event.listens_for(engine, 'connect')
-    def sqlite_config(connection, _):
-        connection.execute('PRAGMA journal_mode=WAL')
-        connection.execute('PRAGMA busy_timeout=30000')
-Session = sessionmaker(engine, expire_on_commit=False)
+router = APIRouter(prefix='/api/v1')
+DUMMY_HASH = password_hash('not-a-valid-password')
 
-def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+class RetentionInput(BaseModel):
+    hold: bool
+    reason: str = Field(min_length=15, max_length=2000)
 
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
+@router.post('/cases/{case_id}/retention')
+def retention(case_id: str, payload: RetentionInput, user=Depends(current_user)):
+    from backend.investigation.store import RetentionControl
+    if user.role != 'ADMIN':
+        raise HTTPException(403, 'Administrator required')
+    with Session() as db:
+        permitted(db, case_id, user)
+        db.merge(RetentionControl(case_id=case_id, hold=int(payload.hold), reason=payload.reason))
+        audit(db, case_id, user.username, 'retention_reviewed', payload.model_dump())
+        db.commit()
+    return payload.model_dump()
 
-class User(Base):
-    __tablename__ = 'investigation_users'
-    username = Column(String, primary_key=True)
-    password_hash = Column(String, nullable=False)
-    role = Column(String, nullable=False, default='INVESTIGATOR')
-    disabled = Column(Integer, default=0)
+class PurgeInput(BaseModel):
+    confirm_case_id: str
+    reason: str = Field(min_length=15, max_length=2000)
+    dry_run: bool = True
 
-class LoginSession(Base):
-    __tablename__ = 'investigation_sessions'
-    token_hash = Column(String, primary_key=True)
-    username = Column(String, nullable=False, index=True)
-    expires = Column(Float, nullable=False)
+@router.post('/cases/{case_id}/purge')
+def purge(case_id: str, payload: PurgeInput, user=Depends(current_user)):
+    from backend.investigation.store import RetentionControl, Watch, Alert, CaseReview
+    if user.role != 'ADMIN' or payload.confirm_case_id != case_id:
+        raise HTTPException(403, 'Administrator and exact case confirmation required')
+    with Session() as db:
+        case=permitted(db, case_id, user)
+        control=db.get(RetentionControl, case_id)
+        if not control or control.hold or case.status in ('queued','running'):
+            raise HTTPException(409, 'Case is held by default or still running; explicit retention review required')
+        counts={table.__tablename__:len(db.scalars(select(table).where(table.case_id==case_id)).all())
+                for table in (Evidence, Export, AuditEvent)}
+        if not payload.dry_run:
+            for table in (Evidence, Export, AuditEvent, RetentionControl, Watch, Alert, CaseReview, TraceWork):
+                db.execute(delete(table).where(table.case_id==case_id))
+            db.delete(case)
+        audit(db, 'system', user.username, 'purge_preview' if payload.dry_run else 'case_purged',
+              {'case_id':case_id,'reason':payload.reason,'counts':counts,'backup_erasure':'separate operator responsibility'})
+        db.commit()
+        return {'dry_run':payload.dry_run,'counts':counts,'backups_deleted':False}
 
-class Case(Base):
-    __tablename__ = 'investigation_cases'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    owner = Column(String, nullable=False, index=True)
-    reference = Column(String, nullable=False)
-    mode = Column(String, nullable=False)
-    request = Column(JSON, nullable=False)
-    status = Column(String, nullable=False, default='queued')
-    result = Column(JSON, nullable=True)
-    error = Column(Text, nullable=True)
-    created = Column(Float, default=time.time)
-    lease_until = Column(Float, default=0)
-    lease_token = Column(String, nullable=True)
-    attempts = Column(Integer, default=0)
+def csrf(token):
+    return hashlib.sha256(('csrf:'+token).encode()).hexdigest()
 
-class AuditEvent(Base):
-    __tablename__ = 'investigation_audit'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    case_id = Column(String, index=True, nullable=False)
-    actor = Column(String, nullable=False)
-    action = Column(String, nullable=False)
-    timestamp = Column(Float, default=time.time)
-    details = Column(JSON, nullable=False)
-    content_hash = Column(String, nullable=False)
+def public_case(case):
+    from sqlalchemy.orm import object_session
+    db = object_session(case)
+    work = db.get(TraceWork, case.id) if db else None
+    progress = {k: work.payload.get(k) for k in ('phase', 'slices', 'saved_responses', 'updated', 'paused_for_budget', 'retry_at')} if work else None
+    if progress:
+        frontier=work.payload.get('frontier') or {}
+        progress['interrupted_address']=(frontier.get('active_scan') or [None])[0]
+    return {'id': case.id, 'owner': case.owner, 'reference': case.reference, 'mode': case.mode,
+            'request': case.request, 'status': case.status, 'result': case.result, 'error': case.error,
+            'created': case.created, 'attempts': case.attempts, 'progress': progress}
 
-class Evidence(Base):
-    __tablename__ = 'investigation_evidence'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    content = Column(JSON, nullable=False)
-    captured = Column(Float, default=time.time)
+@router.post('/cases/{case_id}/resume')
+def resume(case_id: str, user=Depends(current_user)):
+    from backend.investigation.worker import slice_allowance
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        work = db.get(TraceWork, case_id)
+        if case.status != 'partial' or not work or not work.payload.get('paused_for_budget'):
+            raise HTTPException(409, 'This case has no paused automatic-continuation checkpoint')
+        if work.payload['version'] != VERSION or work.payload['request_sha256'] != digest(case.request):
+            raise HTTPException(409, 'Checkpoint version or request changed; start a new investigation')
+        if len(db.scalars(select(Case).where(Case.owner == case.owner, Case.status.in_(['queued','running']))).all()) >= 3:
+            raise HTTPException(429, 'At most three active cases per user')
+        work.payload = {**work.payload, 'slice_limit': work.payload['slices'] + slice_allowance(),
+                        'paused_for_budget': False, 'phase': 'continuing automatically', 'updated': time.time()}
+        case.status, case.error, case.attempts = 'queued', None, 0
+        audit(db, case_id, user.username, 'continuation_requested', {'run_id':work.payload['run_id'], 'slice_limit':work.payload['slice_limit']})
+        db.commit()
+        return public_case(case)
 
-class Export(Base):
-    __tablename__ = 'investigation_exports'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    manifest = Column(JSON, nullable=False)
-    bundle = Column(JSON, nullable=False)
+@router.post('/cases/{case_id}/rerun', status_code=201)
+def rerun(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        original = permitted(db, case_id, user)
+        if original.status in ('queued','running'):
+            raise HTTPException(409, 'This investigation is already running')
+        if len(db.scalars(select(Case).where(Case.owner == user.username, Case.status.in_(['queued','running']))).all()) >= 3:
+            raise HTTPException(429, 'At most three active cases per user')
+        # Copy the trusted persisted request, never accept a client-supplied
+        # principal cap or protocol proof through this convenience endpoint.
+        request = {**original.request, 'rerun_of': original.id}
+        request.pop('monitor_parent', None)
+        case = Case(id=str(uuid.uuid4()), owner=user.username, reference=original.reference,
+                    mode=original.mode, request=request)
+        db.add(case)
+        audit(db, case.id, user.username, 'fresh_run_requested',
+              {'previous_case_id': original.id, 'previous_result_sha256':digest(original.result), 'request':request})
+        db.commit()
+        return public_case(case)
 
-class Label(Base):
-    __tablename__ = 'investigation_labels'
-    id = Column(String, primary_key=True)
-    chain = Column(String, nullable=False)
-    address = Column(String, nullable=False)
-    name = Column(String, nullable=False)
-    kind = Column(String, nullable=False)
-    source = Column(String, nullable=False)
-    verified_at = Column(String, nullable=False)
-    details = Column(JSON, nullable=False)
+@router.post('/auth/login')
+def login(credentials: Credentials, request: Request, response: Response):
+    key = digest({'username': credentials.username})
+    ip_key = digest({'ip': request.client.host if request.client else ''})
+    with Session() as db:
+        db.execute(delete(LoginAttempt).where(LoginAttempt.timestamp < time.time()-900))
+        count = len(db.scalars(select(LoginAttempt).where(LoginAttempt.key == key)).all())
+        ip_count = len(db.scalars(select(LoginAttempt).where(LoginAttempt.key == ip_key)).all())
+        if count >= 10 or ip_count >= 30:
+            raise HTTPException(429, 'Too many login attempts; retry in 15 minutes')
+        db.add(LoginAttempt(key=key))
+        db.add(LoginAttempt(key=ip_key))
+        db.commit()
+        user = db.get(User, credentials.username)
+        valid = verify_password(credentials.password, user.password_hash if user else DUMMY_HASH)
+        if not valid or not user or user.disabled:
+            raise HTTPException(401, 'Invalid credentials')
+        token = secrets.token_urlsafe(48)
+        db.add(LoginSession(token_hash=token_digest(token), username=user.username, expires=time.time()+28800))
+        db.execute(delete(LoginSession).where(LoginSession.expires < time.time()))
+        audit(db, 'system', user.username, 'login', {})
+        db.commit()
+        response.set_cookie('tracex_session', token, httponly=True, secure=os.getenv('COOKIE_SECURE', 'true') == 'true',
+                            samesite='strict', max_age=28800, path='/')
+        return {'username': user.username, 'role': user.role, 'csrf': csrf(token)}
 
-class LoginAttempt(Base):
-    __tablename__ = 'investigation_login_attempts'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    key = Column(String, nullable=False, index=True)
-    timestamp = Column(Float, default=time.time)
+@router.get('/auth/me')
+def me(request: Request, user=Depends(current_user)):
+    from backend.investigation.auth import development_access, DEV_CSRF
+    if development_access(request):
+        return {'username': user.username, 'role': user.role, 'csrf': DEV_CSRF, 'development_mode': True}
+    return {'username': user.username, 'role': user.role, 'csrf': csrf(request.cookies['tracex_session'])}
 
-class WorkerHeartbeat(Base):
-    __tablename__ = 'investigation_worker_heartbeat'
-    id = Column(String, primary_key=True)
-    updated = Column(Float, nullable=False)
+@router.post('/auth/logout')
+def logout(request: Request, response: Response, user=Depends(current_user)):
+    from backend.investigation.auth import development_access
+    if development_access(request):
+        return {'status': 'development_mode', 'detail': 'Disable TRACEX_DEV_AUTH_BYPASS to restore login'}
+    with Session() as db:
+        db.execute(delete(LoginSession).where(LoginSession.token_hash == token_digest(request.cookies['tracex_session'])))
+        audit(db, 'system', user.username, 'logout', {})
+        db.commit()
+    response.delete_cookie('tracex_session', path='/')
+    return {'status': 'logged_out'}
 
-class TraceWork(Base):
-    """Additive schema: durable run metadata, independent of worker leases."""
-    __tablename__ = 'investigation_trace_work'
-    case_id = Column(String, primary_key=True)
-    payload = Column(JSON, nullable=False)
+@router.post('/cases', status_code=201)
+def create_case(payload: CreateCase, user=Depends(current_user)):
+    if payload.mode == 'DEMONSTRATION' and payload.chain != 'ETH':
+        raise HTTPException(422, 'The explicit demonstration fixture uses ETH only')
+    with Session() as db:
+        if len(db.scalars(select(Case).where(Case.owner == user.username, Case.status.in_(['queued', 'running']))).all()) >= 3:
+            raise HTTPException(429, 'At most three queued/running investigations per user')
+        case = Case(id=str(uuid.uuid4()), owner=user.username, reference=payload.reference.strip(),
+                    mode=payload.mode, request=payload.model_dump(), status='queued')
+        db.add(case)
+        audit(db, case.id, user.username, 'case_created', {'request': payload.model_dump(), 'software': VERSION})
+        db.commit()
+        return public_case(case)
 
-class RetentionControl(Base):
-    __tablename__ = 'investigation_retention'
-    case_id = Column(String, primary_key=True)
-    hold = Column(Integer, nullable=False, default=1)
-    reason = Column(Text, nullable=False)
+@router.get('/cases')
+def list_cases(user=Depends(current_user), limit: int = 50):
+    if not 1 <= limit <= 200:
+        raise HTTPException(422, 'Limit must be 1–200')
+    with Session() as db:
+        query = select(Case).order_by(Case.created.desc()).limit(limit)
+        if user.role not in ('ADMIN', 'SUPERVISOR'):
+            query = query.where(Case.owner == user.username)
+        return [public_case(c) for c in db.scalars(query)]
 
-def audit(db, case_id, actor, action, details):
-    record = {'case_id': case_id, 'actor': actor, 'action': action, 'details': details, 'timestamp': time.time()}
-    db.add(AuditEvent(**record, content_hash=digest(record)))
+@router.get('/cases/{case_id}')
+def get_case(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        should_run = bool(
+            os.getenv('VERCEL')
+            and case.status == 'queued'
+            and (case.lease_until or 0) <= time.time()
+            and (case.attempts or 0) < 3
+        )
+    if should_run:
+        from backend.investigation.worker import run_one
+        try:
+            run_one()
+        except Exception:
+            pass
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        audit(db, case_id, user.username, 'case_viewed', {})
+        db.commit()
+        return public_case(case)
 
-def initialize():
-    Base.metadata.create_all(engine)
+@router.post('/cases/{case_id}/cancel')
+def cancel(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if case.status not in ('queued', 'running'):
+            raise HTTPException(409, 'Case is not running')
+        case.status, case.lease_token = 'cancelled', None
+        audit(db, case_id, user.username, 'cancelled', {})
+        db.commit()
+        return public_case(case)
 
-class Complaint(Base):
-    __tablename__ = 'investigation_complaints'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    owner = Column(String, nullable=False, index=True)
-    payload = Column(JSON, nullable=False)
-    candidates = Column(JSON, default=list)
-    limitations = Column(JSON, default=list)
-    created = Column(Float, default=time.time)
-    status = Column(String, default='searching')
+class Annotation(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    classification: str = Field(pattern='^(observation|inference|exchange_confirmed_identity)$')
+    evidence_ids: list[str] = Field(default_factory=list, max_length=30)
 
-class LabelVersion(Base):
-    __tablename__ = 'investigation_label_versions'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    label_id = Column(String, nullable=False, index=True)
-    payload = Column(JSON, nullable=False)
-    reviewer = Column(String, nullable=False)
-    created = Column(Float, default=time.time)
-    sha256 = Column(String, nullable=False)
+@router.post('/cases/{case_id}/annotations')
+def annotate(case_id: str, payload: Annotation, user=Depends(current_user)):
+    with Session() as db:
+        permitted(db, case_id, user)
+        for eid in payload.evidence_ids:
+            evidence = db.get(Evidence, eid)
+            if not evidence or evidence.case_id != case_id:
+                raise HTTPException(422, 'Evidence must belong to this case')
+        if payload.classification == 'exchange_confirmed_identity':
+            if user.role not in ('ADMIN','SUPERVISOR') or not payload.evidence_ids:
+                raise HTTPException(422, 'Exchange identity confirmation requires supervisor review and supporting evidence')
+            if not any(db.get(Evidence,eid).content.get('kind') == 'exchange_response' for eid in payload.evidence_ids):
+                raise HTTPException(422, 'Attach the exchange response; chain receipts alone do not establish customer identity')
+        audit(db, case_id, user.username, 'annotation', payload.model_dump())
+        db.commit()
+    return {'status': 'recorded'}
 
-class RegistryImport(Base):
-    __tablename__ = 'investigation_registry_imports'
-    id = Column(String, primary_key=True)
-    owner = Column(String, nullable=False)
-    payload = Column(JSON, nullable=False)
-    sha256 = Column(String, nullable=False)
-    expires = Column(Float, nullable=False)
-    approved_at = Column(Float, nullable=True)
+@router.get('/cases/{case_id}/audit')
+def audit_events(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        permitted(db, case_id, user)
+        return [{'id': a.id, 'actor': a.actor, 'action': a.action, 'timestamp': a.timestamp,
+                 'details': a.details, 'sha256': a.content_hash}
+                for a in db.scalars(select(AuditEvent).where(AuditEvent.case_id == case_id).order_by(AuditEvent.timestamp))]
 
-class Watch(Base):
-    __tablename__ = 'investigation_watches'
-    case_id = Column(String, primary_key=True)
-    owner = Column(String, nullable=False)
-    enabled = Column(Integer, default=1)
-    interval = Column(Integer, default=300)
-    next_run = Column(Float, default=time.time)
-    lease = Column(String, nullable=True)
-    last_case_id = Column(String, nullable=True)
-    state = Column(JSON, default=dict)
+@router.get('/cases/{case_id}/evidence/{evidence_id}')
+def evidence(case_id: str, evidence_id: str, user=Depends(current_user)):
+    with Session() as db:
+        permitted(db, case_id, user)
+        record = db.get(Evidence, evidence_id)
+        if not record or record.case_id != case_id:
+            raise HTTPException(404, 'Evidence not found')
+        audit(db, case_id, user.username, 'evidence_viewed', {'evidence_id': evidence_id})
+        db.commit()
+        return {'id': record.id, 'content': record.content, 'captured': record.captured}
 
-class Alert(Base):
-    __tablename__ = 'investigation_alerts'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    kind = Column(String, nullable=False)
-    payload = Column(JSON, nullable=False)
-    created = Column(Float, default=time.time)
-    acknowledged_by = Column(String, nullable=True)
+@router.post('/cases/{case_id}/evidence/export')
+def export(case_id: str, user=Depends(current_user)):
+    from backend.investigation.store import CaseReview, Alert, Watch
+    from backend.investigation.discovery import discovery
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if case.status in ('queued', 'running'):
+            raise HTTPException(409, 'Export requires a terminal investigation state')
+        export_id = str(uuid.uuid4())
+        audit(db, case_id, user.username, 'export_created', {'export_id': export_id, 'mode': case.mode})
+        db.flush()
+        evidence_rows = db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.id)).all()
+        audit_rows = db.scalars(select(AuditEvent).where(AuditEvent.case_id == case_id).order_by(AuditEvent.timestamp)).all()
+        for e in evidence_rows:
+            if digest(e.content) != e.id:
+                raise HTTPException(409, 'Preserved evidence integrity mismatch; export refused')
+        for a in audit_rows:
+            expected={'case_id':a.case_id,'actor':a.actor,'action':a.action,'details':a.details,'timestamp':a.timestamp}
+            if digest(expected) != a.content_hash:
+                raise HTTPException(409, 'Audit record integrity mismatch; export refused')
+        files = {'investigation.json': canonical(public_case(case)),
+                 'discovery.json':canonical(discovery(case.result) if case.result else None),
+                 'reviews.json':canonical([{'actor':r.actor,'decision':r.decision,'note':r.note,'result_sha256':r.result_sha256,'created':r.created} for r in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id))]),
+                 'alerts.json':canonical([{'id':a.id,'kind':a.kind,'payload':a.payload,'created':a.created,'acknowledged_by':a.acknowledged_by} for a in db.scalars(select(Alert).where(Alert.case_id==case_id))]),
+                 'evidence.json': canonical([{'id': e.id, 'content': e.content} for e in evidence_rows]),
+                 'audit.json': canonical([{'actor': a.actor, 'action': a.action, 'timestamp': a.timestamp,
+                                          'details': a.details, 'sha256': a.content_hash} for a in audit_rows]),
+                 'readme.txt': f'Mode: {case.mode}\nSoftware: {VERSION}\nIntegrity hashes do not establish truth, ownership, admissibility, or official certification. Attribution is an investigative hypothesis. Legal review pending.\n'}
+        manifest = {'export_id': export_id, 'case_id': case_id, 'mode': case.mode, 'software': VERSION,
+                    'created_at': time.time(), 'files': {name: {'sha256': hashlib.sha256(content.encode()).hexdigest(),
+                    'bytes': len(content.encode())} for name, content in files.items()}}
+        bundle = {'manifest': manifest, 'manifest_sha256': digest(manifest), 'files': files}
+        db.add(Export(id=export_id, case_id=case_id, manifest=manifest, bundle=bundle))
+        db.commit()
+        return bundle
 
-class CaseReview(Base):
-    __tablename__ = 'investigation_reviews'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    case_id = Column(String, nullable=False, index=True)
-    actor = Column(String, nullable=False)
-    decision = Column(String, nullable=False)
-    note = Column(Text, nullable=False)
-    result_sha256 = Column(String, nullable=False)
-    created = Column(Float, default=time.time)
+class VerifyPayload(BaseModel):
+    export_id: str
+    files: dict[str, str]
+    manifest: dict
+
+@router.post('/cases/{case_id}/evidence/verify')
+def verify(case_id: str, payload: VerifyPayload, user=Depends(current_user)):
+    with Session() as db:
+        permitted(db, case_id, user)
+        saved = db.get(Export, payload.export_id)
+        if not saved or saved.case_id != case_id:
+            raise HTTPException(404, 'Trusted export manifest not found')
+        expected = saved.manifest['files']
+        errors = []
+        if payload.manifest != saved.manifest:
+            errors.append('Manifest differs from server-retained original')
+        if set(payload.files) != set(expected):
+            errors.append('Missing or unexpected files')
+        for name, definition in expected.items():
+            content = payload.files.get(name)
+            if content is None or len(content.encode()) != definition['bytes'] or hashlib.sha256(content.encode()).hexdigest() != definition['sha256']:
+                errors.append(f'Integrity mismatch: {name}')
+        audit(db, case_id, user.username, 'export_verified', {'export_id': payload.export_id, 'errors': errors})
+        db.commit()
+        return {'valid': not errors, 'errors': errors, 'scope': 'Byte integrity against server-retained manifest, not factual/legal authenticity'}
+
+class Chat(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+@router.post('/cases/{case_id}/copilot/chat')
+def chat(case_id: str, payload: Chat, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        result = case.result or {}
+        audit(db, case_id, user.username, 'assistant_query', {'message': payload.message, 'software': VERSION})
+        db.commit()
+        return {'mode': case.mode, 'engine': 'deterministic_evidence_summary', 'is_llm': False,
+                'reply': f"Case {case.reference}: {case.status}. {len(result.get('edges', []))} observed/simulated events. This summary does not determine guilt or customer identity.",
+                'findings': result.get('findings', []), 'limitations': result.get('limitations', []),
+                'citations': sorted({e['evidence_id'] for e in result.get('edges', [])})}
+
+class Notice(BaseModel):
+    label_id: str
+
+@router.post('/cases/{case_id}/notice-draft')
+def notice(case_id: str, payload: Notice, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if case.status not in ('partial','completed'):
+            raise HTTPException(409, 'A finished investigation result is required before drafting a request')
+        result = case.result or {}
+        match = next((x for x in result.get('exits', []) if x['id'] == payload.label_id), None)
+        if not match or case.mode != 'INVESTIGATION':
+            raise HTTPException(422, 'A sourced exchange endpoint in an investigation is required')
+        selected = [e for e in result['edges'] if e['to'] == match['address']]
+        draft = {'title': 'Investigative information request — unsigned draft', 'case_reference': case.reference,
+                 'recipient': match['name'], 'address': match['address'], 'source': match['source'],
+                 'compliance_contact':match.get('details',{}).get('compliance_contact'),
+                 'contact_review_status':match.get('details',{}).get('contact_review_status','review_required'),
+                 'contact_instruction':'Reverify contact details and authority before sending; no communication has been sent',
+                 'events': selected, 'request': 'Please review and preserve relevant account and transaction records, subject to applicable authority and procedure.',
+                 'legal_review': 'PENDING', 'legal_basis': None, 'signatory': None,
+                 'bsa_section_63_preparation': {'record_description': 'Attached investigation and original provider records',
+                    'production_method': VERSION, 'device_details': None, 'lawful_control_and_operation': None,
+                    'responsible_person': None, 'expert_part': None, 'hash_report': 'Use server-retained evidence export manifest'},
+                 'disclaimer': 'Not a freeze order, certificate, government communication, or determination of admissibility. Applicable authority and BSA Section 63 certificate schedule must be reviewed and completed by qualified authorized persons.'}
+        audit(db, case_id, user.username, 'notice_draft', draft)
+        db.commit()
+        return draft
+
+from backend.investigation.registry import LabelInput, save_label, ImportInput, ImportApproval, revision
+
+@router.post('/labels')
+def label(payload:LabelInput,user=Depends(current_user)):
+    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
+    with Session() as db:
+        data=save_label(db,payload,user.username)
+        db.commit()
+        return data
+
+@router.post('/registry/imports',status_code=201)
+def stage_registry_import(payload:ImportInput,user=Depends(current_user)):
+    from backend.investigation.store import RegistryImport
+    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
+    with Session() as db:
+        rows=[r.model_dump() for r in payload.records]
+        expected={f"{r.chain}:{r.address}":revision(db.get(Label,f"{r.chain}:{r.address}")) for r in payload.records}
+        data={'records':rows,'expected_revisions':expected,'source_description':payload.source_description}
+        row=RegistryImport(id=str(uuid.uuid4()),owner=user.username,payload=data,sha256=digest(data),expires=time.time()+1800)
+        db.add(row);audit(db,'system',user.username,'registry_import_staged',{'id':row.id,'sha256':row.sha256,'count':len(rows)})
+        db.commit()
+        return {'id':row.id,'records':rows,'updates_existing':[key for key,value in expected.items() if value is not None],
+                'expires':row.expires,'warning':'No labels changed. Review every source and contact before approving. Uploaded claims are not independently verified by TraceX.'}
+
+@router.post('/registry/imports/{import_id}/approve')
+def approve_registry_import(import_id:str,payload:ImportApproval,user=Depends(current_user)):
+    from backend.investigation.store import RegistryImport
+    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
+    with Session() as db:
+        row=db.scalar(select(RegistryImport).where(RegistryImport.id==import_id).with_for_update())
+        if not row:raise HTTPException(404,'Import not found')
+        if row.approved_at:return {'id':row.id,'status':'already_approved'}
+        if row.expires<time.time():raise HTTPException(409,'Import preview expired; upload again for current conflict checks')
+        if digest(row.payload)!=row.sha256:raise HTTPException(409,'Import integrity mismatch')
+        for lid,expected in row.payload['expected_revisions'].items():
+            current=db.scalar(select(Label).where(Label.id==lid).with_for_update())
+            if revision(current)!=expected:raise HTTPException(409,'Registry changed after preview; upload again and review the conflict')
+        # Revalidate expiry/date policy at approval, not only at upload time.
+        try:records=[LabelInput.model_validate(data) for data in row.payload['records']]
+        except ValueError:raise HTTPException(409,'Review dates are no longer valid; stage a corrected import') from None
+        for record in records:save_label(db,record,user.username)
+        row.approved_at=time.time()
+        audit(db,'system',user.username,'registry_import_approved',{'id':row.id,'sha256':row.sha256,'count':len(records),'review_note':payload.review_note})
+        from sqlalchemy.exc import IntegrityError, OperationalError
+        try:db.commit()
+        except (IntegrityError,OperationalError):
+            db.rollback()
+            raise HTTPException(409,'Concurrent registry update; no batch committed. Preview again before approval') from None
+        return {'id':row.id,'status':'approved','count':len(records)}
+
+class EvidenceUpload(BaseModel):
+    filename: str = Field(min_length=1,max_length=200)
+    content: str = Field(max_length=5_000_000)
+    source_description: str = Field(min_length=10,max_length=2000)
+    kind: str = Field(pattern='^(exchange_response|external_document)$')
+
+@router.post('/cases/{case_id}/evidence/attach')
+def attach_evidence(case_id: str, payload: EvidenceUpload, user=Depends(current_user)):
+    with Session() as db:
+        case=permitted(db,case_id,user)
+        content={'case_id':case_id,'mode':case.mode,'submitted_by':user.username,'submitted_at':time.time(),
+                 'authenticity':'unverified_submission','file_sha256':hashlib.sha256(payload.content.encode()).hexdigest(),**payload.model_dump()}
+        eid=digest(content)
+        db.add(Evidence(id=eid,case_id=case_id,content=content))
+        audit(db,case_id,user.username,'external_evidence_attached',{'evidence_id':eid,'filename':payload.filename,'kind':payload.kind})
+        db.commit()
+        return {'evidence_id':eid,'authenticity':'unverified_submission'}
+
+@router.post('/cases/{case_id}/replay')
+def replay_case(case_id: str, user=Depends(current_user)):
+    from backend.investigation.replay import replay
+    from backend.investigation.providers import Unavailable
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if case.mode != 'INVESTIGATION' or not case.result:
+            raise HTTPException(409, 'Replay requires a preserved investigation result')
+        if case.status in ('queued', 'running'):
+            raise HTTPException(409, 'Wait for the background investigation to finish before replay')
+        if case.result.get('version') != VERSION:
+            raise HTTPException(409, 'Replay requires the original software version; this result predates the current tracing method. Preserve it and create a new run for current analysis.')
+        records = [r for r in db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.captured))
+                   if (r.content.get('run_id') == case.result['run_id'] if case.result.get('run_id')
+                       else r.content.get('attempt_id') == case.result.get('attempt_id'))]
+        try:
+            if any(digest(r.content) != r.id for r in records):
+                raise HTTPException(409, 'Preserved evidence integrity mismatch; replay refused')
+            replayed = replay(case.result.get('execution_request', case.request), records, case.result.get('label_snapshot', []))
+        except (Unavailable, ValueError):
+            raise HTTPException(409, 'Recorded evidence is insufficient for offline replay') from None
+        original = {k:v for k,v in case.result.items() if k not in ('attempt_id','label_snapshot','run_id','execution_request')}
+        same = digest(original) == digest(replayed)
+        audit(db, case_id, user.username, 'offline_replay', {'matches':same,'original':digest(original),'replayed':digest(replayed)})
+        db.commit()
+        return {'matches':same,'original_sha256':digest(original),'replayed_sha256':digest(replayed),'network_used':False}
+
+class BridgeLink(BaseModel):
+    destination_case_id: str
+    source_evidence_id: str
+    destination_evidence_id: str
+
+@router.post('/cases/{case_id}/bridge-links')
+def bridge_link(case_id: str, payload: BridgeLink, user=Depends(current_user)):
+    import json
+    from backend.investigation.bridges import cctp_v1_link
+    with Session() as db:
+        source = permitted(db, case_id, user)
+        destination = permitted(db, payload.destination_case_id, user)
+        if source.mode != 'INVESTIGATION' or destination.mode != 'INVESTIGATION':
+            raise HTTPException(422, 'Bridge proof requires investigation evidence')
+        if source.request['chain'] == destination.request['chain']:
+            raise HTTPException(422, 'Different chains required')
+        try:
+            configs=json.loads(os.getenv('CCTP_V1_TRANSMITTERS') or '{}')
+        except ValueError:
+            raise HTTPException(503, 'Invalid bridge registry configuration') from None
+        if not all(c.request['chain'] in configs for c in (source,destination)):
+            raise HTTPException(409, 'Verified CCTP v1 contract/domain registry is not configured')
+        receipts=[]
+        for case,eid in ((source,payload.source_evidence_id),(destination,payload.destination_evidence_id)):
+            record=db.get(Evidence,eid)
+            if record and digest(record.content) != record.id:
+                raise HTTPException(409, 'Preserved evidence integrity mismatch')
+            if not record or record.case_id!=case.id or record.content.get('query',{}).get('payload',{}).get('method')!='eth_getTransactionReceipt':
+                raise HTTPException(422, 'Preserved receipt evidence required for each case')
+            receipt=record.content['response'].get('result',{})
+            if receipt.get('transactionHash') not in {e['tx_hash'] for e in (case.result or {}).get('edges',[])}:
+                raise HTTPException(422, 'Receipt must correspond to a persisted case event')
+            receipts.append(receipt)
+        result=cctp_v1_link(*receipts,configs[source.request['chain']],configs[destination.request['chain']])
+        result['evidence_ids']=[payload.source_evidence_id,payload.destination_evidence_id]
+        audit(db,case_id,user.username,'bridge_link_reviewed',result)
+        audit(db,destination.id,user.username,'bridge_link_reviewed',result)
+        db.commit()
+        return result
 ````
 
 ## File: backend/investigation/workflow.py
@@ -9672,6 +9369,1491 @@ EXPOSE 8000
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
 ````
 
+## File: new-ui/src/WorkflowPanels.tsx
+````typescript
+import {useEffect, useState} from 'react';
+
+type Api = (path: string, body?: unknown) => Promise<any>;
+type Props = {api: Api; onError: (s: string) => void};
+const chains = ['ETH', 'POLYGON', 'BSC', 'TRON'];
+const trimmed = (f: FormData, key: string) => String(f.get(key) || '').trim();
+const stamp = (v: FormDataEntryValue | null) => Math.floor(new Date(String(v)).getTime() / 1000);
+
+export function ComplaintIntake({
+  api,
+  onError,
+  onCreated,
+}: {
+  api: Api;
+  onError: (s: string) => void;
+  onCreated: (id: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState<any>(null);
+  const [saved, setSaved] = useState<any[]>([]);
+  const [hasTransaction, setHasTransaction] = useState(false);
+  const [assetMode, setAssetMode] = useState('any');
+
+  return (
+    <section>
+      <h2>Start from a complaint</h2>
+      <p>Find transfers involving the reported wallet, then confirm the correct payment. No event index needed.</p>
+      <div className="btn-row">
+        <button
+          className={!hasTransaction ? 'primary' : ''}
+          disabled={busy}
+          aria-pressed={!hasTransaction}
+          onClick={() => {
+            setHasTransaction(false);
+            setSearch(null);
+          }}
+        >
+          Wallet address
+        </button>
+        <button
+          className={hasTransaction ? 'primary' : ''}
+          disabled={busy}
+          aria-pressed={hasTransaction}
+          onClick={() => {
+            setHasTransaction(true);
+            setSearch(null);
+          }}
+        >
+          Transaction hash
+        </button>
+      </div>
+
+      {hasTransaction ? (
+        <form
+          onSubmit={async e => {
+            e.preventDefault();
+            setBusy(true);
+            setSearch(null);
+            const f = new FormData(e.currentTarget);
+            try {
+              setSearch(
+                await api('/complaints/from-transaction', {
+                  reference: trimmed(f, 'reference'),
+                  chain: f.get('chain'),
+                  tx_hash: trimmed(f, 'tx'),
+                }),
+              );
+            } catch (e: any) {
+              onError(e.message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <p className="muted">
+            Paste the transaction hash. TraceX reads the recorded transfers, amounts, token contracts, and time for you.
+          </p>
+          <label>
+            Complaint reference
+            <input name="reference" required maxLength={160} />
+          </label>
+          <label>
+            Blockchain
+            <select name="chain">
+              {chains.map(c => (
+                <option key={c}>{c}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Transaction hash
+            <input name="tx" required />
+          </label>
+          <div className="btn-row">
+            <button className="primary" disabled={busy}>
+              {busy ? 'Reading transaction evidence…' : 'Find transfers in this transaction'}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <form
+          onSubmit={async e => {
+            e.preventDefault();
+            setBusy(true);
+            setSearch(null);
+            const f = new FormData(e.currentTarget);
+            try {
+              setSearch(
+                await api('/complaints', {
+                  reference: trimmed(f, 'reference'),
+                  wallet: trimmed(f, 'wallet'),
+                  chain: f.get('chain'),
+                  incident_timestamp: stamp(f.get('time')),
+                  window_hours: Number(f.get('window')),
+                  asset: assetMode === 'contract' ? trimmed(f, 'asset') : assetMode,
+                  amount: trimmed(f, 'amount') || null,
+                  tx_hash: trimmed(f, 'tx') || null,
+                  direction: f.get('direction'),
+                }),
+              );
+            } catch (e: any) {
+              onError(e.message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <label>
+            Complaint reference
+            <input name="reference" maxLength={160} required />
+          </label>
+          <label>
+            Blockchain
+            <select name="chain">
+              {chains.map(c => (
+                <option key={c}>{c}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Reported wallet address
+            <input name="wallet" required />
+          </label>
+          <label>
+            Approximate incident time (local)
+            <input name="time" type="datetime-local" required />
+          </label>
+          <label>
+            Search hours before and after
+            <input name="window" type="number" min={1} max={168} defaultValue={24} required />
+          </label>
+          <label>
+            Asset information
+            <select value={assetMode} onChange={e => setAssetMode(e.target.value)}>
+              <option value="any">Discover supported assets from transfers</option>
+              <option value="native">Native coin only (ETH / BNB / POL / TRX)</option>
+              <option value="contract">I know the token contract</option>
+            </select>
+          </label>
+          {assetMode === 'contract' && (
+            <label>
+              Token contract
+              <input name="asset" required />
+            </label>
+          )}
+          <small>
+            Discovery examines supported native and token transfers within provider limits. Candidates are ordered by amount agreement and closeness to the reported time; this is not a fraud score.
+          </small>
+          <label>
+            Reported amount (optional)
+            <input name="amount" inputMode="decimal" pattern="[0-9]+(\.[0-9]+)?" />
+          </label>
+          <label>
+            Transaction reference (optional)
+            <input name="tx" />
+          </label>
+          <label>
+            Wallet&apos;s role
+            <select name="direction">
+              <option value="received">Received the reported payment</option>
+              <option value="sent">Sent the reported payment</option>
+              <option value="either">Either direction</option>
+            </select>
+          </label>
+          <div className="btn-row">
+            <button className="primary" disabled={busy}>
+              {busy ? 'Looking up preserved transfer records…' : 'Find candidate transfers'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="btn-row">
+        <button
+          onClick={async () => {
+            try {
+              setSaved(await api('/complaints'));
+            } catch (e: any) {
+              onError(e.message);
+            }
+          }}
+        >
+          Load saved complaint searches
+        </button>
+        {saved.map(c => (
+          <button key={c.id} onClick={() => setSearch(c)}>
+            {c.payload.reference} · {c.status}
+          </button>
+        ))}
+      </div>
+
+      {search && (
+        <section>
+          <h3>Choose the incident transfer</h3>
+          <p>
+            {search.status} · {search.candidates.length} candidates. Amount mismatches remain visible for review.
+          </p>
+          {search.limitations.map((x: string) => (
+            <p className="warning" key={x}>
+              {x}
+            </p>
+          ))}
+          {search.candidates.map((c: any) => (
+            <article key={c.id}>
+              <strong>
+                {c.amount} · {c.asset}
+              </strong>
+              <p>{new Date(c.timestamp * 1000).toLocaleString()}</p>
+              {c.seconds_from_reported_time !== undefined && (
+                <small>{c.seconds_from_reported_time} seconds from reported time</small>
+              )}
+              <p className="address">
+                {c.from} → {c.to}
+              </p>
+              <small>
+                Reported amount: {c.reported_amount_matches === null ? 'not specified' : c.reported_amount_matches ? 'exact match' : 'different'}
+              </small>
+              <div className="btn-row">
+                <button
+                  className="primary"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const result = await api(`/complaints/${search.id}/confirm`, {
+                        candidate_id: c.id,
+                        max_hops: 5,
+                        max_nodes: 100,
+                      });
+                      onCreated(result.id);
+                    } catch (e: any) {
+                      onError(e.message);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Confirm this transfer and trace
+                </button>
+              </div>
+            </article>
+          ))}
+        </section>
+      )}
+    </section>
+  );
+}
+
+export function RegistryPanel({api, onError, role}: Props & {role: string}) {
+  const [rows, setRows] = useState<any[]>([]);
+  const [history, setHistory] = useState<any>(null);
+  const [editing, setEditing] = useState<any>(null);
+  const [preview, setPreview] = useState<any>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function refresh() {
+    setRows(await api('/registry'));
+  }
+
+  return (
+    <details className="registry-panel">
+      <summary>Reviewed VASP / address registry</summary>
+      <p className="muted">
+        Only sourced, human-reviewed attribution is used. Historical versions remain available; registry inclusion does not identify customers.
+      </p>
+      <div className="btn-row">
+        <button onClick={() => refresh().catch(e => onError(e.message))}>Load registry</button>
+        {role === 'ADMIN' && <button onClick={() => setEditing({})}>Add reviewed address</button>}
+      </div>
+
+      {rows.map(r => (
+        <article key={r.id}>
+          <strong>
+            {r.name} · {r.chain} · {r.eligibility || r.details.status || 'legacy'}
+          </strong>
+          <p className="address">{r.address}</p>
+          <p>
+            <a href={r.source} target="_blank" rel="noreferrer">
+              Attribution source
+            </a>
+          </p>
+          <p>
+            Verified: {r.verified_at} · review due: {r.details.review_due_at || 'not set'} · contact: {r.contact_review_status} · {r.details.jurisdiction}
+          </p>
+          <div className="btn-row">
+            <button
+              onClick={async () => {
+                try {
+                  setHistory(await api('/registry/history?label_id=' + encodeURIComponent(r.id)));
+                } catch (e: any) {
+                  onError(e.message);
+                }
+              }}
+            >
+              Version history
+            </button>
+            {role === 'ADMIN' && <button onClick={() => setEditing({...r, ...r.details})}>Edit / revoke</button>}
+          </div>
+        </article>
+      ))}
+
+      {role === 'ADMIN' && editing && (
+        <form
+          key={editing.id || 'new'}
+          onSubmit={async e => {
+            e.preventDefault();
+            setBusy(true);
+            try {
+              await api('/labels', Object.fromEntries(new FormData(e.currentTarget)));
+              setEditing(null);
+              await refresh();
+            } catch (e: any) {
+              onError(e.message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <label>
+            Chain
+            <select name="chain" defaultValue={editing.chain || 'ETH'}>
+              {chains.map(c => (
+                <option key={c}>{c}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Kind
+            <select name="kind" defaultValue={editing.kind || 'EXCHANGE'}>
+              <option>EXCHANGE</option>
+              <option>BRIDGE</option>
+              <option>MIXER</option>
+            </select>
+          </label>
+          {['address', 'name', 'source', 'jurisdiction', 'compliance_contact', 'contact_source'].map(n => (
+            <label key={n}>
+              {n.replaceAll('_', ' ')}
+              <input name={n} defaultValue={editing[n] || ''} required type={n.includes('source') ? 'url' : 'text'} />
+            </label>
+          ))}
+          {['verified_at', 'contact_verified_at', 'review_due_at'].map(n => (
+            <label key={n}>
+              {n.replaceAll('_', ' ')}
+              <input name={n} type="date" defaultValue={editing[n] || ''} required />
+            </label>
+          ))}
+          <label>
+            Confidence basis
+            <textarea name="confidence_basis" defaultValue={editing.confidence_basis || ''} minLength={10} required />
+          </label>
+          <label>
+            Supporting evidence / source excerpt and acquisition details
+            <textarea name="supporting_evidence" minLength={20} defaultValue={editing.supporting_evidence || ''} required />
+          </label>
+          <label>
+            Registry status
+            <select name="status" defaultValue={editing.status || 'active'}>
+              <option value="active">Active — reviewed</option>
+              <option value="revoked">Revoked — exclude from new traces</option>
+            </select>
+          </label>
+          <div className="btn-row">
+            <button className="primary" disabled={busy}>
+              Save reviewed version
+            </button>
+            <button type="button" onClick={() => setEditing(null)}>
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
+      {role === 'ADMIN' && (
+        <details>
+          <summary>Import reviewed attribution records</summary>
+          <p className="muted">
+            Upload a JSON array using the same fields as the editor. A preview changes no labels. Review every source and contact before approving; TraceX does not authenticate uploaded claims.
+          </p>
+          <form
+            onSubmit={async e => {
+              e.preventDefault();
+              setBusy(true);
+              setPreview(null);
+              try {
+                const f = new FormData(e.currentTarget);
+                const file = f.get('file') as File;
+                if (file.size > 2_000_000) throw new Error('Import exceeds 2 MB');
+                const records = JSON.parse(await file.text());
+                setPreview(await api('/registry/imports', {records, source_description: f.get('source')}));
+              } catch (e: any) {
+                onError(e.message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <label>
+              JSON records
+              <input name="file" type="file" accept="application/json" required />
+            </label>
+            <label>
+              Source and acquisition details
+              <textarea name="source" minLength={20} required />
+            </label>
+            <div className="btn-row">
+              <button disabled={busy}>Preview import</button>
+            </div>
+          </form>
+          {preview && (
+            <article>
+              <p>{preview.warning}</p>
+              <p>
+                {preview.records.length} records; {preview.updates_existing.length} existing addresses will receive a new reviewed version.
+              </p>
+              <details>
+                <summary>Inspect every proposed record</summary>
+                <pre>{JSON.stringify(preview.records, null, 2)}</pre>
+              </details>
+              <form
+                onSubmit={async e => {
+                  e.preventDefault();
+                  setBusy(true);
+                  try {
+                    const f = new FormData(e.currentTarget);
+                    await api(`/registry/imports/${preview.id}/approve`, {review_note: f.get('note')});
+                    setPreview(null);
+                    await refresh();
+                  } catch (e: any) {
+                    onError(e.message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <label>
+                  Review findings and verification performed
+                  <textarea name="note" minLength={20} required />
+                </label>
+                <div className="btn-row">
+                  <button className="primary" disabled={busy}>
+                    Approve reviewed import
+                  </button>
+                </div>
+              </form>
+            </article>
+          )}
+        </details>
+      )}
+      {history && <pre>{JSON.stringify(history, null, 2)}</pre>}
+    </details>
+  );
+}
+
+export function CaseWorkflow({
+  api,
+  onError,
+  caseId,
+  status,
+  mode,
+  role,
+  onCreated,
+}: Props & {caseId: string; status: string; mode: string; role: string; onCreated: (id: string) => void}) {
+  const [protocols, setProtocols] = useState<any>(null);
+  const [discovery, setDiscovery] = useState<any>(null);
+  const [workflow, setWorkflow] = useState<any>(null);
+  const [alerts, setAlerts] = useState<any[]>([]);
+  const [purgePreview, setPurgePreview] = useState<any>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    async function load() {
+      try {
+        const [w, a] = await Promise.all([api(`/cases/${caseId}/workflow`), api(`/cases/${caseId}/alerts`)]);
+        if (alive) {
+          setWorkflow(w);
+          setAlerts(a);
+        }
+      } catch (e: any) {
+        if (alive) onError(e.message);
+      }
+    }
+    load();
+    const timer = setInterval(load, 10000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [caseId]);
+
+  useEffect(() => {
+    let alive = true;
+    setDiscovery(null);
+    if (['partial', 'completed'].includes(status)) {
+      api(`/cases/${caseId}/discovery`)
+        .then(d => {
+          if (alive) setDiscovery(d);
+        })
+        .catch(e => {
+          if (alive) onError(e.message);
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [caseId, status]);
+
+  useEffect(() => {
+    let alive = true;
+    setProtocols(null);
+    if (mode === 'INVESTIGATION' && ['partial', 'completed'].includes(status)) {
+      api(`/cases/${caseId}/protocol-candidates`)
+        .then(value => {
+          if (alive) setProtocols(value);
+        })
+        .catch(e => {
+          if (alive) onError(e.message);
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [caseId, status, mode]);
+
+  async function act(path: string, payload: unknown) {
+    setBusy(true);
+    try {
+      const value = await api(`/cases/${caseId}` + path, payload);
+      setWorkflow(await api(`/cases/${caseId}/workflow`));
+      return value;
+    } catch (e: any) {
+      onError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="case-workflow">
+      <h3>VASP discovery and next steps</h3>
+      {discovery ? (
+        <>
+          <p>{discovery.definition}</p>
+          <p className="warning">{discovery.warning}</p>
+          {discovery.endpoints.length === 0 && <p>No reviewed VASP endpoint established in this scope.</p>}
+          {discovery.endpoints.map((x: any) => (
+            <article key={x.id}>
+              <strong>
+                {x.name} · {x.amount} {x.asset}
+              </strong>
+              <p>
+                Nearest reached path: {x.minimum_hops} downstream steps. Attribution version: {x.details.version_id || 'legacy snapshot'}.
+              </p>
+              {x.paths.map((p: any, i: number) => (
+                <p className="address" key={i}>
+                  {p.addresses.join(' → ')}
+                  <br />
+                  {p.amount} · evidence: {p.evidence_ids.join(', ')}
+                </p>
+              ))}
+            </article>
+          ))}
+          <ul>
+            {discovery.recommendations.map((r: any, i: number) => (
+              <li key={i}>{r.text}</li>
+            ))}
+          </ul>
+          <div className="btn-row">
+            <a target="_blank" rel="noreferrer" href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${caseId}/report`}>
+              Open printable investigation report
+            </a>
+            <a target="_blank" rel="noreferrer" href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${caseId}/report.pdf`}>
+              Download static PDF report (pending legal review)
+            </a>
+          </div>
+        </>
+      ) : (
+        <p className="muted">Discovery results appear when tracing finishes.</p>
+      )}
+
+      {mode === 'INVESTIGATION' && (
+        <>
+          <h3>Monitor this incident</h3>
+          <p>
+            Confirmed-data polling preserves each follow-up as a separate case. Notifications appear here; no external messages are sent. Existing hop/page limits still apply.
+          </p>
+          <p className="muted">{workflow?.watch?.enabled ? 'Monitoring enabled' : 'Monitoring paused / not enabled'}</p>
+          <form
+            onSubmit={async e => {
+              e.preventDefault();
+              const f = new FormData(e.currentTarget);
+              await act('/watch', {enabled: true, interval: Number(f.get('interval'))});
+            }}
+          >
+            <label>
+              Check interval (seconds)
+              <input name="interval" type="number" min={60} max={86400} defaultValue={300} />
+            </label>
+            <div className="btn-row">
+              <button disabled={busy || !discovery}>Enable monitoring</button>
+              <button
+                type="button"
+                disabled={busy || !workflow?.watch}
+                onClick={() => act('/watch', {enabled: false, interval: workflow?.watch?.interval || 300})}
+              >
+                Pause monitoring
+              </button>
+              {workflow?.watch?.last_case_id && (
+                <button type="button" onClick={() => onCreated(workflow.watch.last_case_id)}>
+                  Open latest monitoring run
+                </button>
+              )}
+            </div>
+          </form>
+
+          {alerts.map(a => (
+            <article key={a.id}>
+              <strong>{a.kind.replaceAll('_', ' ')}</strong>
+              <p>{new Date(a.created * 1000).toLocaleString()}</p>
+              <pre>{JSON.stringify(a.payload, null, 2)}</pre>
+              {a.acknowledged_by ? (
+                <small>Acknowledged by {a.acknowledged_by}</small>
+              ) : (
+                <button
+                  onClick={async () => {
+                    await act(`/alerts/${a.id}/acknowledge`, {});
+                    setAlerts(await api(`/cases/${caseId}/alerts`));
+                  }}
+                >
+                  Acknowledge
+                </button>
+              )}
+            </article>
+          ))}
+
+          {protocols && (
+            <section>
+              <h3>Detected supported protocol continuations</h3>
+              <p>{protocols.scope}</p>
+              {protocols.candidates.length === 0 && (
+                <p>No supported crossing established from the available evidence and protocol registry.</p>
+              )}
+              {protocols.candidates.map((p: any, i: number) => (
+                <article key={i}>
+                  <strong>{p.proof.protocol}</strong>
+                  <p>Output asset: {p.proof.asset}</p>
+                  <p>Attributed output cap (base units): {p.proof.root_attributed_raw}</p>
+                  <p>{p.proof.method}</p>
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={async () => {
+                      const next = await act(
+                        p.kind === 'swap' ? '/continue-swap' : '/continue-bridge',
+                        p.kind === 'swap'
+                          ? {event_id: p.event_id}
+                          : {
+                              destination_case_id: p.destination_case_id,
+                              source_evidence_id: p.source_evidence_id,
+                              destination_evidence_id: p.destination_evidence_id,
+                            },
+                      );
+                      if (next) onCreated(next.id);
+                    }}
+                  >
+                    Continue with verified protocol evidence
+                  </button>
+                </article>
+              ))}
+              {protocols.unresolved.map((p: any, i: number) => (
+                <p className="warning" key={i}>
+                  {p.reason} · {p.event_id}
+                </p>
+              ))}
+              {protocols.limitations.map((p: string) => (
+                <p key={p}>{p}</p>
+              ))}
+              <p className="muted">{protocols.warning}</p>
+            </section>
+          )}
+
+          <details>
+            <summary>Advanced protocol proof references (continue case)</summary>
+            <p className="muted">
+              Requires preserved evidence and an operator-reviewed protocol registry. Ambiguous or unsupported movements are rejected. Continuations retain separate asset accounting.
+            </p>
+            <form
+              onSubmit={async e => {
+                e.preventDefault();
+                const f = new FormData(e.currentTarget);
+                const value = await act('/continue-swap', {event_id: f.get('event_id')});
+                if (value) onCreated(value.id);
+              }}
+            >
+              <label>
+                Input transfer event ID from evidence ledger
+                <input name="event_id" required />
+              </label>
+              <div className="btn-row">
+                <button disabled={busy}>Verify direct v2 swap and continue</button>
+              </div>
+            </form>
+            <form
+              onSubmit={async e => {
+                e.preventDefault();
+                const value = await act('/continue-bridge', Object.fromEntries(new FormData(e.currentTarget)));
+                if (value) onCreated(value.id);
+              }}
+            >
+              {['destination_case_id', 'source_evidence_id', 'destination_evidence_id'].map(n => (
+                <label key={n}>
+                  {n.replaceAll('_', ' ')}
+                  <input name={n} required />
+                </label>
+              ))}
+              <div className="btn-row">
+                <button disabled={busy}>Verify CCTP v1 burn/mint and continue</button>
+              </div>
+            </form>
+          </details>
+        </>
+      )}
+
+      {['ADMIN', 'SUPERVISOR'].includes(role) && (
+        <details>
+          <summary>Supervisor review and assignment</summary>
+          <form
+            onSubmit={async e => {
+              e.preventDefault();
+              await act('/assign', Object.fromEntries(new FormData(e.currentTarget)));
+            }}
+          >
+            <label>
+              Assign to provisioned username
+              <input name="username" required />
+            </label>
+            <label>
+              Reason
+              <textarea name="reason" minLength={10} required />
+            </label>
+            <div className="btn-row">
+              <button disabled={busy}>Assign case</button>
+            </div>
+          </form>
+          <form
+            onSubmit={async e => {
+              e.preventDefault();
+              await act('/review', Object.fromEntries(new FormData(e.currentTarget)));
+            }}
+          >
+            <label>
+              Decision
+              <select name="decision">
+                <option value="approved_for_followup">Approved for follow-up</option>
+                <option value="changes_requested">Changes requested</option>
+                <option value="inconclusive">Inconclusive</option>
+              </select>
+            </label>
+            <label>
+              Review note
+              <textarea name="note" minLength={10} required />
+            </label>
+            <div className="btn-row">
+              <button disabled={busy || !discovery}>Record review of this result</button>
+            </div>
+          </form>
+          {workflow?.reviews.map((r: any, i: number) => (
+            <p key={i}>
+              {r.actor}: {r.decision} — {r.note}
+            </p>
+          ))}
+        </details>
+      )}
+
+      {role === 'ADMIN' && (
+        <details>
+          <summary>Admin retention and purge controls</summary>
+          <p className="muted">
+            Cases are held by default. Release retention hold before previewing or purging a completed case.
+          </p>
+          <form
+            onSubmit={async e => {
+              e.preventDefault();
+              const f = new FormData(e.currentTarget);
+              await act('/retention', {hold: f.get('hold') === 'true', reason: f.get('reason')});
+            }}
+          >
+            <label>
+              Retention hold
+              <select name="hold" defaultValue="true">
+                <option value="true">Hold — prevent purge</option>
+                <option value="false">Release — eligible for purge</option>
+              </select>
+            </label>
+            <label>
+              Retention decision reason
+              <textarea name="reason" minLength={15} required />
+            </label>
+            <div className="btn-row">
+              <button disabled={busy}>Update retention hold</button>
+            </div>
+          </form>
+          <form
+            onSubmit={async e => {
+              e.preventDefault();
+              const f = new FormData(e.currentTarget);
+              const res = await act('/purge', {
+                confirm_case_id: f.get('confirm_case_id'),
+                reason: f.get('reason'),
+                dry_run: f.get('dry_run') === 'true',
+              });
+              if (res) setPurgePreview(res);
+            }}
+          >
+            <label>
+              Confirm case ID ({caseId})
+              <input name="confirm_case_id" required />
+            </label>
+            <label>
+              Purge mode
+              <select name="dry_run" defaultValue="true">
+                <option value="true">Dry run preview (safe)</option>
+                <option value="false">Permanent delete</option>
+              </select>
+            </label>
+            <label>
+              Purge reason
+              <textarea name="reason" minLength={15} required />
+            </label>
+            <div className="btn-row">
+              <button disabled={busy}>Run purge check</button>
+            </div>
+          </form>
+          {purgePreview && <pre>{JSON.stringify(purgePreview, null, 2)}</pre>}
+        </details>
+      )}
+    </section>
+  );
+}
+````
+
+## File: new-ui/.env.example
+````
+# TraceX Frontend — Environment Variables
+# Copy this to .env.local for local dev, or set these in Vercel dashboard
+
+# Render backend URL (no trailing slash)
+VITE_API_URL=https://tracex-backend-h8f4.onrender.com
+VITE_WS_URL=wss://tracex-backend-h8f4.onrender.com
+````
+
+## File: new-ui/index.html
+````html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TraceX — Investigation workspace</title>
+  <meta name="description" content="Evidence-linked cryptocurrency investigation prototype. Independent validation and legal review pending." />
+</head>
+<body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>
+</html>
+````
+
+## File: new-ui/vite.config.ts
+````typescript
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import path from 'path';
+import {defineConfig} from 'vite';
+
+export default defineConfig(() => {
+  return {
+    plugins: [react(), tailwindcss()],
+    resolve: {
+      alias: {
+        '@': path.resolve(__dirname, '.'),
+      },
+    },
+    server: {
+      host: '127.0.0.1',
+      port: 3000,
+      proxy: {
+        '/api': 'http://127.0.0.1:8000',
+        '/ws': {target: 'ws://127.0.0.1:8000', ws: true},
+      },
+      // HMR is disabled in AI Studio via DISABLE_HMR env var.
+      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
+      hmr: process.env.DISABLE_HMR !== 'true',
+      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
+      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+  };
+});
+````
+
+## File: scripts/seed_exchanges.py
+````python
+"""Retired: labels require authenticated human review and supporting provenance."""
+if __name__ == '__main__':
+    raise SystemExit('Automatic label seeding is disabled. Use the ADMIN-only POST /api/v1/labels endpoint. Existing legacy data can be quarantined with scripts/quarantine_legacy_labels.py.')
+````
+
+## File: .env.example
+````
+# Private configuration. Never commit your populated .env.
+DATABASE_URL=sqlite:///./cryptofraud.db
+# Set false ONLY for loopback HTTP development. Keep true behind production TLS.
+COOKIE_SECURE=false
+# Optional loopback-only development login bypass; never enable for deployment.
+TRACEX_DEV_AUTH_BYPASS=false
+ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
+POSTGRES_PASSWORD=
+ETH_RPC_URL=
+POLYGON_RPC_URL=
+BSC_RPC_URL=
+ETHERSCAN_API_KEY=
+TRONGRID_API_KEY=
+EVM_CONFIRMATIONS=12
+# Automatic 180-second work slices before a one-click resource-budget pause.
+# Range 1-100. Saved evidence is reused; this does not change tracing depth.
+TRACEX_MAX_WORK_SLICES=20
+# Operator-reviewed CCTP v1 contract/domain registry; empty means unresolved.
+CCTP_V1_TRANSMITTERS={}
+
+# Reviewed direct Uniswap v2 pool registry; empty rejects swap continuation.
+V2_POOL_REGISTRY={}
+````
+
+## File: backend/investigation/application.py
+````python
+import asyncio
+import hmac
+import os
+import time
+from contextlib import asynccontextmanager
+from dotenv import load_dotenv
+load_dotenv()
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from backend.investigation.store import initialize, engine, Session, WorkerHeartbeat
+from backend.investigation.api import router, csrf, public_case
+from backend.investigation.auth import identify, permitted, current_user, development_access, DEV_CSRF
+
+ORIGINS = [x.strip() for x in os.getenv('ALLOWED_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',') if x.strip()]
+for _v_host in (os.getenv('VERCEL_URL', ''), os.getenv('VERCEL_PROJECT_PRODUCTION_URL', ''), os.getenv('VERCEL_BRANCH_URL', '')):
+    if _v_host.strip() and f'https://{_v_host.strip()}' not in ORIGINS:
+        ORIGINS.append(f'https://{_v_host.strip()}')
+if '*' in ORIGINS:
+    raise RuntimeError('Explicit ALLOWED_ORIGINS required')
+
+@asynccontextmanager
+async def lifespan(app):
+    initialize()
+    admin_user = os.getenv('TRACEX_BOOTSTRAP_ADMIN_USER', '').strip()
+    admin_pass = os.getenv('TRACEX_BOOTSTRAP_ADMIN_PASSWORD', '')
+    if admin_user and len(admin_pass) >= 14:
+        from backend.investigation.store import User, audit
+        from backend.investigation.auth import password_hash
+        with Session() as db:
+            if not db.get(User, admin_user):
+                db.add(User(username=admin_user, password_hash=password_hash(admin_pass), role='ADMIN', disabled=0))
+                audit(db, 'system', 'bootstrap', 'user_provisioned', {'username': admin_user, 'role': 'ADMIN'})
+                db.commit()
+    yield
+
+app = FastAPI(title='TraceX investigation service', version='3.2', lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_credentials=True,
+                   allow_methods=['GET', 'POST'], allow_headers=['Content-Type', 'X-CSRF-Token'])
+
+@app.middleware('http')
+async def security(request: Request, call_next):
+    try:
+        length = int(request.headers.get('content-length', '0'))
+    except ValueError:
+        return JSONResponse({'detail': 'Invalid content length'}, status_code=400)
+    if length > 20_000_000:
+        return JSONResponse({'detail': 'Request exceeds size limit'}, status_code=413)
+    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        origin = request.headers.get('origin')
+        if origin and origin not in ORIGINS:
+            return JSONResponse({'detail': 'Origin not permitted'}, status_code=403)
+        if request.url.path != '/api/v1/auth/login':
+            token = request.cookies.get('tracex_session', '')
+            expected = DEV_CSRF if development_access(request) else csrf(token) if token else None
+            if not expected or not hmac.compare_digest(request.headers.get('x-csrf-token', ''), expected):
+                return JSONResponse({'detail': 'CSRF verification failed'}, status_code=403)
+    response = await call_next(request)
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['Referrer-Policy'] = 'no-referrer'
+    return response
+
+app.include_router(router)
+from backend.investigation.workflow import router as workflow_router
+app.include_router(workflow_router)
+
+@app.get('/api/health')
+def health():
+    try:
+        with engine.connect() as connection:
+            connection.execute(text('SELECT 1'))
+        return {'status': 'ok', 'database': 'ready', 'version': '3.0'}
+    except Exception:
+        return JSONResponse({'status': 'unavailable', 'database': 'unavailable'}, status_code=503)
+
+@app.websocket('/ws/trace/{case_id}')
+async def trace_socket(ws: WebSocket, case_id: str):
+    if ws.headers.get('origin') not in ORIGINS:
+        await ws.close(code=4403)
+        return
+    try:
+        user = await asyncio.to_thread(current_user, ws)
+        def snapshot():
+            with Session() as db:
+                return public_case(permitted(db, case_id, user))
+        await asyncio.to_thread(snapshot)
+        await ws.accept()
+        while True:
+            user = await asyncio.to_thread(current_user, ws)
+            data = await asyncio.to_thread(snapshot)
+            await ws.send_json(data)
+            if data['status'] not in ('queued', 'running'):
+                await ws.close(code=1000)
+                break
+            await asyncio.sleep(2)
+    except HTTPException:
+        await ws.close(code=4401)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+
+@app.get('/api/readiness')
+def readiness():
+    try:
+        with Session() as db:
+            heartbeat=db.get(WorkerHeartbeat,'worker')
+            ready=heartbeat is not None and time.time()-heartbeat.updated < 240
+        return JSONResponse({'status':'ready' if ready else 'unavailable','worker':'active' if ready else 'missing_or_stale'},status_code=200 if ready else 503)
+    except Exception:
+        return JSONResponse({'status':'unavailable','database':'unavailable'},status_code=503)
+````
+
+## File: backend/investigation/providers.py
+````python
+"""Read-only providers. Empty results and unavailable providers never become simulations."""
+import os
+import time
+import base64
+import json
+from urllib.parse import urlsplit
+import requests
+
+TRANSFER = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
+CHAINS = {'ETH': ('1', 'ETH'), 'POLYGON': ('137', 'POL'), 'BSC': ('56', 'BNB')}
+
+class Unavailable(RuntimeError):
+    pass
+
+class BudgetExhausted(Unavailable):
+    """A scheduling boundary, not a terminal investigation failure."""
+
+class RetryableUnavailable(Unavailable):
+    """A transient provider failure; the worker schedules a bounded retry."""
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+def retry_delay(value, now=None):
+    """RFC 9110 Retry-After: decimal seconds or an HTTP date; invalid values ignored."""
+    from email.utils import parsedate_to_datetime
+    if not value:return None
+    try:
+        value=str(value).strip()
+        seconds=int(value) if value.isdigit() else parsedate_to_datetime(value).timestamp()-(time.time() if now is None else now)
+        return max(0,seconds)
+    except (ValueError,TypeError,OverflowError):
+        return None
+
+def reusable_response(content):
+    data = content.get('response')
+    if content.get('status') != 200 or not isinstance(data, dict) or 'error' in data:
+        return False
+    # Etherscan returns errors/rate limits as HTTP 200 with a string result.
+    if data.get('status') == '0' and not isinstance(data.get('result'), list):
+        return False
+    return True
+
+def query_identity(query):
+    # Public TRON paths contain the address being queried. RPC paths may contain
+    # secrets and are intentionally absent; chain/provider scope is per run.
+    from backend.investigation.store import canonical
+    return canonical({k: query.get(k) for k in ('method', 'parameters', 'payload', 'public_path')})
+
+def public_query(method, url, params=None, payload=None):
+    source = urlsplit(url)
+    query = {'method': method, 'provider': source.hostname,
+             'parameters': {k: v for k, v in (params or {}).items() if k.lower() not in ('apikey', 'api_key')},
+             'payload': payload}
+    if source.hostname == 'api.trongrid.io':
+        query['public_path'] = source.path
+    return query
+
+class Provider:
+    def __init__(self, chain, capture, pages=5, deadline=None):
+        self.chain, self.capture, self.pages = chain, capture, pages
+        slice_secs = int(os.getenv('TRACEX_SLICE_SECONDS', '20' if os.getenv('VERCEL') else '180'))
+        self.deadline = deadline or time.monotonic() + slice_secs
+        self.reasons = set()
+        self.cache = {}
+        self.responses = {}
+        self.end_timestamp = None
+        self.scan_cursors = {}
+        self.coverage_gaps = []
+
+    def restore(self, records):
+        """Reuse hash-checked evidence from this run, including across worker slices."""
+        from backend.investigation.store import digest
+        for record in records:
+            if digest(record.content) != record.id:
+                raise Unavailable('Preserved provider evidence changed; continuation refused')
+            content = record.content
+            if 'query' in content and reusable_response(content):
+                self.responses.setdefault(query_identity(content['query']), (content['response'], record.id))
+
+    def http(self, method, url, *, params=None, payload=None, headers=None):
+        query = public_query(method, url, params, payload)
+        identity = query_identity(query)
+        if identity in self.responses:
+            return self.responses[identity]
+        if time.monotonic() >= self.deadline:
+            raise BudgetExhausted('Background work slice ended; saved responses will be reused automatically')
+        # Configured RPC paths may contain credentials, so never persist the URL path.
+        try:
+            with requests.request(method, url, params=params, json=payload, headers=headers,
+                                  timeout=min(15, max(1, self.deadline-time.monotonic())),
+                                  allow_redirects=False, stream=True) as response:
+                chunks, size = [], 0
+                for chunk in response.iter_content(65536):
+                    size += len(chunk)
+                    if size > 10_000_000:
+                        raise Unavailable('Provider response exceeds the 10 MB response limit')
+                    if time.monotonic() >= self.deadline:
+                        raise BudgetExhausted('Background work slice ended while receiving a response')
+                    chunks.append(chunk)
+                raw = b''.join(chunks)
+                retry_after=response.headers.get('Retry-After') or response.headers.get('retry-after')
+                try:
+                    data = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    data = None
+                evidence = self.capture({'query': query, 'status': response.status_code, 'response': data,
+                                         'body_base64': base64.b64encode(raw).decode(),
+                                         'body_scope': 'HTTP entity bytes after transport decompression',
+                                         'content_type': response.headers.get('content-type'),
+                                         'retry_after': str(retry_after)[:128] if retry_after else None,
+                                         'retrieved_at': time.time(), 'mode': 'INVESTIGATION'})
+                if response.status_code in (429, 502, 503, 504):
+                    delay=retry_delay(retry_after)
+                    if delay is not None and delay>86400:
+                        raise Unavailable('Provider requests a wait longer than one day; administrator should review quota/service availability')
+                    raise RetryableUnavailable(f'Provider temporarily unavailable (HTTP {response.status_code}); saved evidence retained',retry_after=delay)
+                if response.status_code in (401,403):
+                    raise Unavailable(f'Provider access denied (HTTP {response.status_code}); administrator must check credentials, plan quota and origin restrictions')
+                if response.status_code != 200 or not isinstance(data, dict):
+                    raise Unavailable(f'Provider returned unusable HTTP {response.status_code} response; evidence {evidence}')
+                if data.get('status') == '0' and isinstance(data.get('result'), str) and any(
+                        text in data['result'].lower() for text in ('rate limit', 'max rate', 'timeout', 'temporarily unavailable')):
+                    raise RetryableUnavailable('Historical index temporarily unavailable or rate limited')
+                if reusable_response({'status':response.status_code,'response':data}):
+                    self.responses[identity] = (data, evidence)
+                return data, evidence
+        except (requests.RequestException, ValueError):
+            if time.monotonic() >= self.deadline:
+                raise BudgetExhausted('Background work slice ended during a provider request') from None
+            raise RetryableUnavailable('Provider request failed; saved evidence retained') from None
+
+    def event(self, tx, index, sender, recipient, raw, decimals, asset, block, timestamp, order, evidence):
+        raw = int(raw)
+        if raw < 0 or not 0 <= decimals <= 255:
+            raise Unavailable('Invalid provider amount or decimals')
+        return {'id': f'{self.chain}:{tx}:{index}', 'chain': self.chain, 'tx_hash': tx,
+                'event_index': index, 'from': sender, 'to': recipient, 'raw_amount': str(raw),
+                'decimals': decimals, 'asset': asset, 'block': block, 'timestamp': timestamp,
+                'order': [block, order, index], 'evidence_id': evidence, 'mode': 'INVESTIGATION',
+                'classification': 'observed_transfer'}
+
+class EVMProvider(Provider):
+    def rpc(self, method, params):
+        key = ('rpc', method, json.dumps(params, sort_keys=True))
+        if key in self.cache:
+            return self.cache[key]
+        endpoint = 'https://recorded.invalid' if getattr(self, 'replay', False) else os.getenv(f'{self.chain}_RPC_URL')
+        if not endpoint:
+            raise Unavailable(f'{self.chain}_RPC_URL is not configured')
+        data, eid = self.http('POST', endpoint, payload={'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
+        if isinstance(data.get('error'),dict):
+            error=data['error'];code=error.get('code');message=str(error.get('message','')).lower()
+            if code==429 or any(s in message for s in ('rate limit','too many requests','compute units per second')):
+                raise RetryableUnavailable(f'RPC {method} rate limited; evidence {eid}')
+            if code==-32603 or any(s in message for s in ('temporarily unavailable','please try again','internal server error')):
+                raise RetryableUnavailable(f'RPC {method} temporarily unavailable; evidence {eid}')
+            if code==-32601:
+                raise Unavailable(f'RPC {method} is unsupported by this provider; administrator must configure the required capability')
+            if any(s in message for s in ('missing trie','historical state','archive')):
+                raise Unavailable(f'RPC {method} requires historical/archive access unavailable from this provider')
+        if 'error' in data or data.get('result') is None:
+            raise Unavailable(f'RPC {method} returned no usable result')
+        self.cache[key] = (data['result'], eid)
+        return self.cache[key]
+
+    def events(self, tx_hash):
+        if tx_hash in self.cache:
+            return self.cache[tx_hash]
+        chain_id, _ = self.rpc('eth_chainId', [])
+        if int(chain_id, 16) != int(CHAINS[self.chain][0]):
+            raise Unavailable('Configured RPC chain ID does not match investigation')
+        tx, _ = self.rpc('eth_getTransactionByHash', [tx_hash])
+        receipt, eid = self.rpc('eth_getTransactionReceipt', [tx_hash])
+        if receipt.get('status') != '0x1':
+            self.cache[tx_hash] = []
+            return []
+        if receipt.get('transactionHash', '').lower() != tx_hash.lower():
+            raise Unavailable('Provider receipt transaction mismatch')
+        block_num = int(receipt['blockNumber'], 16)
+        latest, _ = self.rpc('eth_blockNumber', [])
+        confirmations = getattr(self, 'confirmations', None)
+        if confirmations is None:
+            confirmations = int(os.getenv('EVM_CONFIRMATIONS', '12'))
+        self.snapshot_block = int(latest, 16) - confirmations
+        if int(latest, 16) - block_num < confirmations:
+            raise Unavailable('Transaction has insufficient confirmations')
+        block, _ = self.rpc('eth_getBlockByHash', [receipt['blockHash'], False])
+        timestamp, order = int(block['timestamp'], 16), int(receipt['transactionIndex'], 16)
+        output = []
+        if tx.get('to'):
+            output.append(self.event(tx_hash, -1, tx['from'].lower(), tx['to'].lower(), int(tx['value'], 16),
+                                     18, 'native', block_num, timestamp, order, eid))
+        for log in receipt.get('logs', []):
+            topics = log.get('topics', [])
+            if len(topics) != 3 or topics[0].lower() != TRANSFER or log.get('removed'):
+                continue
+            contract = log['address'].lower()
+            if getattr(self, 'focus_asset', contract) != contract:
+                continue
+            key = ('decimals', contract, receipt['blockNumber'])
+            if key not in self.cache:
+                try:
+                    value, _ = self.rpc('eth_call', [{'to': contract, 'data': '0x313ce567'}, receipt['blockNumber']])
+                except Unavailable as exc:
+                    if getattr(self, 'focus_asset', None) == contract:
+                        raise
+                    self.reasons.add(f'Skipped ERC-20 log for {contract}: {exc}')
+                    continue
+                dec = None
+                if isinstance(value, str):
+                    clean = value.strip()
+                    if clean.startswith(('0x', '0X')) and len(clean) > 2:
+                        try:
+                            parsed = int(clean, 16)
+                            if 0 <= parsed <= 255:
+                                dec = parsed
+                        except ValueError:
+                            dec = None
+                if dec is None:
+                    if getattr(self, 'focus_asset', None) == contract:
+                        raise Unavailable(f'ERC-20 decimal metadata unavailable for {contract}')
+                    self.reasons.add(f'Skipped ERC-20 log for {contract}: decimal metadata unavailable')
+                    continue
+                self.cache[key] = dec
+            output.append(self.event(tx_hash, int(log['logIndex'], 16), '0x'+topics[1][-40:].lower(),
+                                     '0x'+topics[2][-40:].lower(), int(log['data'], 16), self.cache[key],
+                                     contract, block_num, timestamp, order, eid))
+        self.cache[tx_hash] = output
+        if getattr(self,'include_internal',False):
+            try:
+                calls, trace_evidence=self.rpc('debug_traceTransaction',[tx_hash,{'tracer':'callTracer','timeout':'10s'}])
+                from backend.investigation.movements import native_calls
+                for movement in native_calls(calls):
+                    item=self.event(tx_hash,movement['index'],movement['from'],movement['to'],movement['raw_amount'],18,'native',block_num,timestamp,order,trace_evidence)
+                    item['call_path']=movement['call_path'];item['movement_type']='internal_native';output.append(item)
+            except (BudgetExhausted, RetryableUnavailable):
+                self.cache.pop(tx_hash, None)
+                raise
+            except Unavailable as exc:
+                self.reasons.add('Internal transfer tracing unavailable: '+str(exc))
+        return output
+
+    def outgoing(self, address, root):
+        key = 'recorded' if getattr(self, 'replay', False) else os.getenv('ETHERSCAN_API_KEY')
+        if not key:
+            raise Unavailable('ETHERSCAN_API_KEY is required for historical discovery')
+        self.reasons.add('Swaps are not automatically followed; use supported protocol review for a separate capped continuation')
+        if not getattr(self,'include_internal',False):self.reasons.add('Internal native transfers are excluded')
+        action = 'txlist' if root['asset'] == 'native' else 'tokentx'
+        end_block = getattr(self, 'snapshot_block', 999999999)
+        if self.end_timestamp is not None:
+            boundary, _ = self.http('GET', 'https://api.etherscan.io/v2/api', params={
+                'chainid': CHAINS[self.chain][0], 'module': 'block', 'action': 'getblocknobytime',
+                'timestamp': self.end_timestamp, 'closest': 'before', 'apikey': key})
+            if boundary.get('status') != '1' or not str(boundary.get('result', '')).isdigit():
+                raise Unavailable('Historical index could not resolve the investigation end time to a block')
+            end_block = min(end_block, int(boundary['result']))
+        actions = [action]
+        if root['asset']=='native' and getattr(self,'include_internal',False):
+            actions.append('txlistinternal')
+        seen = set()
+        for history_action in actions:
+            cursor_key = address + ':' + history_action
+            cursor = self.scan_cursors.setdefault(cursor_key, {'page':1, 'row':0, 'done':False})
+            if cursor['done']:
+                continue
+            for page in range(cursor['page'], self.pages+1):
+                params = {'chainid':CHAINS[self.chain][0], 'module':'account', 'action':history_action,
+                          'address':address, 'startblock':root['block'], 'endblock':end_block,
+                          'page':page, 'offset':100, 'sort':'asc', 'apikey':key}
+                if history_action=='tokentx':
+                    params['contractaddress']=root['asset']
+                data,_=self.http('GET','https://api.etherscan.io/v2/api',params=params)
+                rows=data.get('result')
+                if data.get('status')=='0' and rows==[]:
+                    cursor['done']=True
+                    break
+                if data.get('status')!='1' or not isinstance(rows,list):
+                    raise Unavailable('Historical index unavailable, unsupported plan, or invalid credentials')
+                for index in range(cursor['row'], len(rows)):
+                    row=rows[index]
+                    after_end=self.end_timestamp is not None and row.get('timeStamp') and int(row['timeStamp'])>self.end_timestamp
+                    if not after_end and row.get('from','').lower()==address:
+                        for item in self.events(row['hash'].lower()):
+                            if item['from']==address and item['asset']==root['asset'] and item['id'] not in seen:
+                                seen.add(item['id'])
+                                yield item
+                    cursor['row']=index+1
+                if len(rows)<100:
+                    cursor['done']=True
+                    break
+                cursor.update(page=page+1,row=0)
+            else:
+                self.reasons.add('Internal transfer history page budget reached' if history_action=='txlistinternal' else 'Historical provider page budget reached')
+                self.coverage_gaps.append({'address':address,'reason':f'{history_action} history page limit reached; later pages were not examined'})
+                cursor['done']=True
+        return
+
+
+def tron_address(hex_address):
+    """Base58Check conversion; case is significant on TRON."""
+    import hashlib
+    alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
+    raw = bytes.fromhex(hex_address)
+    raw += hashlib.sha256(hashlib.sha256(raw).digest()).digest()[:4]
+    value, result = int.from_bytes(raw, 'big'), ''
+    while value:
+        value, mod = divmod(value, 58)
+        result = alphabet[mod] + result
+    return '1' * (len(raw)-len(raw.lstrip(b'\0'))) + result
+
+class TronProvider(Provider):
+    def call(self, path, payload=None, params=None):
+        headers = {'TRON-PRO-API-KEY': os.getenv('TRONGRID_API_KEY', '')}
+        return self.http('POST' if payload is not None else 'GET', 'https://api.trongrid.io'+path,
+                         payload=payload, params=params, headers=headers)
+
+    def events(self, tx_hash):
+        if tx_hash in self.cache:
+            return self.cache[tx_hash]
+        tx, _ = self.call('/walletsolidity/gettransactionbyid', {'value': tx_hash})
+        info, eid = self.call('/walletsolidity/gettransactioninfobyid', {'value': tx_hash})
+        if not tx or not info:
+            raise Unavailable('Confirmed TRON transaction unavailable')
+        if not all(r.get('contractRet') == 'SUCCESS' for r in tx.get('ret', [])) or not tx.get('ret'):
+            self.cache[tx_hash] = []
+            return []
+        block, timestamp = info['blockNumber'], info['blockTimeStamp']//1000
+        # TRON account APIs do not provide transaction order within a block: conservative boundary.
+        self.reasons.add('TRON same-block ordering unresolved; same-block downstream movements are excluded')
+        output = []
+        for contract in tx.get('raw_data', {}).get('contract', []):
+            if contract['type'] == 'TransferContract':
+                v = contract['parameter']['value']
+                output.append(self.event(tx_hash, -1, tron_address(v['owner_address']), tron_address(v['to_address']),
+                                         v['amount'], 6, 'native', block, timestamp, 0, eid))
+        for index, log in enumerate(info.get('log', [])):
+            topics = log.get('topics', [])
+            if len(topics) != 3 or topics[0].lower() != TRANSFER[2:]:
+                continue
+            address = tron_address('41'+log['address'][-40:])
+            if getattr(self, 'focus_asset', address) != address:
+                continue
+            decimals, _ = self.call('/walletsolidity/triggerconstantcontract', {
+                'owner_address': '41'+topics[1][-40:], 'contract_address': '41'+log['address'][-40:],
+                'function_selector': 'decimals()', 'visible': False})
+            values = decimals.get('constant_result', [])
+            if not values:
+                raise Unavailable('TRC-20 decimal metadata unavailable')
+            output.append(self.event(tx_hash, index, tron_address('41'+topics[1][-40:]),
+                                     tron_address('41'+topics[2][-40:]), int(log['data'], 16), int(values[0], 16),
+                                     address, block, timestamp, 0, eid))
+        self.cache[tx_hash] = output
+        return output
+
+    def outgoing(self, address, root):
+        suffix = '/trc20' if root['asset'] != 'native' else ''
+        params = {'only_confirmed': 'true', 'only_from': 'true', 'limit': 200,
+                  'min_timestamp': root['timestamp']*1000, 'order_by': 'block_timestamp,asc'}
+        if self.end_timestamp is not None:
+            params['max_timestamp'] = self.end_timestamp * 1000
+        if suffix:
+            params['contract_address'] = root['asset']
+        cursor=self.scan_cursors.setdefault(address, {'page':0,'row':0,'fingerprint':None,'done':False})
+        if cursor['done']:
+            return
+        seen=set()
+        for page in range(cursor['page'],self.pages):
+            if cursor['fingerprint']:
+                params['fingerprint']=cursor['fingerprint']
+            data,_=self.call(f'/v1/accounts/{address}/transactions{suffix}',params=params.copy())
+            if data.get('success') is not True or not isinstance(data.get('data'),list):
+                raise Unavailable('TRON history index unavailable')
+            rows=data['data']
+            for index in range(cursor['row'],len(rows)):
+                row=rows[index]
+                tx_hash=row.get('transaction_id') or row.get('txID')
+                if not tx_hash:
+                    raise Unavailable('TRON history missing transaction identity')
+                for item in self.events(tx_hash):
+                    if item['from']==address and item['asset']==root['asset'] and item['id'] not in seen:
+                        seen.add(item['id'])
+                        yield item
+                cursor['row']=index+1
+            fingerprint=data.get('meta',{}).get('fingerprint')
+            if not fingerprint or not rows:
+                cursor['done']=True
+                break
+            cursor.update(page=page+1,row=0,fingerprint=fingerprint)
+        else:
+            self.reasons.add('Historical provider page budget reached')
+            self.coverage_gaps.append({'address':address,'reason':'TRON history page limit reached; later pages were not examined'})
+            cursor['done']=True
+        self.reasons.add('Internal TRX transfers and swaps are not followed')
+        return
+
+
+def provider_for(chain, capture, pages=5):
+    return (TronProvider if chain == 'TRON' else EVMProvider)(chain, capture, pages)
+````
+
+## File: docker/Dockerfile.frontend
+````
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY new-ui/package.json new-ui/package-lock.json ./
+RUN npm ci
+COPY new-ui ./
+RUN npm run build
+FROM nginx:alpine
+COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+````
+
 ## File: new-ui/src/components/studio/ForensicCanvas3D.tsx
 ````typescript
 import React, {Suspense} from 'react';
@@ -9748,8 +10930,8 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
 ````typescript
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import * as THREE from 'three';
-import {useThree} from '@react-three/fiber';
-import {Html, Line, OrbitControls} from '@react-three/drei';
+import {ThreeEvent, useThree} from '@react-three/fiber';
+import {Html, OrbitControls} from '@react-three/drei';
 import type {OrbitControls as OrbitControlsImpl} from 'three-stdlib';
 import {GraphEdgeData, GraphNodeData, NodeType} from '../../utils/mapTraceToGraph';
 
@@ -9776,6 +10958,92 @@ export const NODE_COLORS: Record<NodeType, string> = {
   INTERMEDIATE: '#79a6bf',
 };
 
+const NODE_TYPES: NodeType[] = ['FRAUD_ORIGIN', 'EXCHANGE_EXIT', 'MIXER', 'PEEL_CHAIN', 'INTERMEDIATE'];
+const GOLDEN_ANGLE = 2.399963229728653;
+
+interface PositionedNode {
+  node: GraphNodeData;
+  position: [number, number, number];
+}
+
+function InstancedNodeGroup({
+  items,
+  colorHex,
+  focusedNodeIds,
+  selectedNodeId,
+  onSelectNode,
+  onHoverNode,
+}: {
+  items: PositionedNode[];
+  colorHex: string;
+  focusedNodeIds: Set<string> | null;
+  selectedNodeId: string | null;
+  onSelectNode: (node: GraphNodeData) => void;
+  onHoverNode: (node: GraphNodeData | null) => void;
+}) {
+  const meshRef = useRef<THREE.InstancedMesh | null>(null);
+
+  useEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh || items.length === 0) return;
+    const dummy = new THREE.Object3D();
+    const baseColor = new THREE.Color(colorHex);
+    const dimColor = new THREE.Color('#2a2d36');
+    const selectedColor = new THREE.Color('#ede8de');
+
+    items.forEach(({node, position}, idx) => {
+      const lower = node.address.toLowerCase();
+      const isSelected = selectedNodeId?.toLowerCase() === lower;
+      const isFocused = focusedNodeIds === null || focusedNodeIds.has(lower);
+      const radius =
+        node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT'
+          ? 0.72
+          : node.type === 'MIXER'
+          ? 0.56
+          : items.length > 200
+          ? 0.28
+          : 0.44;
+      dummy.position.set(position[0], position[1], position[2]);
+      dummy.scale.setScalar(isSelected ? radius * 1.35 : radius);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(idx, dummy.matrix);
+      mesh.setColorAt(idx, isSelected ? selectedColor : isFocused ? baseColor : dimColor);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.computeBoundingSphere();
+  }, [items, colorHex, focusedNodeIds, selectedNodeId]);
+
+  if (items.length === 0) return null;
+
+  return (
+    <instancedMesh
+      ref={meshRef}
+      args={[undefined, undefined, items.length]}
+      onClick={(e: ThreeEvent<MouseEvent>) => {
+        e.stopPropagation();
+        if (e.instanceId !== undefined && items[e.instanceId]) {
+          onSelectNode(items[e.instanceId].node);
+        }
+      }}
+      onPointerMove={(e: ThreeEvent<PointerEvent>) => {
+        e.stopPropagation();
+        if (e.instanceId !== undefined && items[e.instanceId]) {
+          onHoverNode(items[e.instanceId].node);
+          document.body.style.cursor = 'pointer';
+        }
+      }}
+      onPointerOut={() => {
+        onHoverNode(null);
+        document.body.style.cursor = 'auto';
+      }}
+    >
+      <sphereGeometry args={[1, 14, 14]} />
+      <meshStandardMaterial roughness={0.35} metalness={0.15} />
+    </instancedMesh>
+  );
+}
+
 export const Scene3D: React.FC<Scene3DProps> = ({
   nodes,
   edges,
@@ -9790,18 +11058,18 @@ export const Scene3D: React.FC<Scene3DProps> = ({
 }) => {
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const {camera} = useThree();
-  const [hoveredNode, setHoveredNode] = useState<string | null>(null);
-  const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
+  const [hoveredNode, setHoveredNode] = useState<GraphNodeData | null>(null);
 
   useEffect(() => {
-    camera.position.set(0, 10, 34);
+    const camZ = nodes.length > 400 ? 68 : 34;
+    camera.position.set(0, 12, camZ);
     if (controlsRef.current) {
       controlsRef.current.target.set(0, 0, 0);
       controlsRef.current.update();
     }
-  }, [resetViewTrigger, camera]);
+  }, [resetViewTrigger, camera, nodes.length]);
 
-  const {positionedNodes, visibleEdges, posMap} = useMemo(() => {
+  const {groupedByType, visibleEdges, posMap, labelNodes} = useMemo(() => {
     const filteredEdges = edges.filter(e => e.hop_number <= visibleHop);
     const activeAddrs = new Set<string>();
     for (const e of filteredEdges) {
@@ -9817,7 +11085,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
 
     const byHop = new Map<number, GraphNodeData[]>();
     let maxH = 0;
-    for (const n of visibleNodes.slice(0, 140)) {
+    for (const n of visibleNodes) {
       if (n.hop_number > maxH) maxH = n.hop_number;
       const list = byHop.get(n.hop_number) || [];
       list.push(n);
@@ -9825,30 +11093,110 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     }
 
     const pos = new Map<string, [number, number, number]>();
-    const positioned: Array<{node: GraphNodeData; position: [number, number, number]}> = [];
+    const grouped: Record<NodeType, PositionedNode[]> = {
+      FRAUD_ORIGIN: [],
+      EXCHANGE_EXIT: [],
+      MIXER: [],
+      PEEL_CHAIN: [],
+      INTERMEDIATE: [],
+    };
+    const labels: PositionedNode[] = [];
+    const hopSpacing = maxH > 5 ? 9.5 : 8.5;
 
     for (const [h, group] of byHop.entries()) {
-      const x = (h - maxH / 2) * 8.5;
+      const x = (h - maxH / 2) * hopSpacing;
       const count = group.length;
+      const spreadScale = count > 200 ? 0.85 : 1.35;
       group.forEach((node, idx) => {
-        const angle = (idx / Math.max(count, 1)) * Math.PI * 2;
-        const radius = count <= 1 ? 0 : Math.min(9, 2.5 + count * 0.45);
-        const y = count <= 1 ? 0 : Math.sin(angle) * radius;
-        const z = count <= 1 ? 0 : Math.cos(angle) * radius;
+        const r = count <= 1 ? 0 : (1.8 + Math.sqrt(idx + 1) * spreadScale);
+        const theta = idx * GOLDEN_ANGLE;
+        const y = count <= 1 ? 0 : Math.sin(theta) * r;
+        const z = count <= 1 ? 0 : Math.cos(theta) * r;
         const p: [number, number, number] = [x, y, z];
         pos.set(node.address.toLowerCase(), p);
-        positioned.push({node, position: p});
+        const item = {node, position: p};
+        grouped[node.type].push(item);
+        if (node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT') {
+          labels.push(item);
+        }
       });
     }
 
-    return {
-      positionedNodes: positioned,
-      visibleEdges: filteredEdges.filter(
-        e => pos.has(e.from.toLowerCase()) && pos.has(e.to.toLowerCase()),
-      ),
-      posMap: pos,
-    };
+    const keptEdges = filteredEdges.filter(
+      e => pos.has(e.from.toLowerCase()) && pos.has(e.to.toLowerCase()),
+    );
+
+    return {groupedByType: grouped, visibleEdges: keptEdges, posMap: pos, labelNodes: labels};
   }, [nodes, edges, hiddenNodeTypes, visibleHop]);
+
+  const edgeGeometry = useMemo(() => {
+    const geom = new THREE.BufferGeometry();
+    const count = visibleEdges.length;
+    if (count === 0) {
+      geom.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+      geom.setAttribute('color', new THREE.Float32BufferAttribute([], 3));
+      return geom;
+    }
+    const positions = new Float32Array(count * 6);
+    const colors = new Float32Array(count * 6);
+    const cStart = new THREE.Color('#d1b782');
+    const cMid = new THREE.Color('#648da3');
+    const cEnd = new THREE.Color('#4cc38a');
+    const cSel = new THREE.Color('#ede8de');
+    const maxHop = Math.max(1, visibleHop);
+
+    visibleEdges.forEach((edge, i) => {
+      const a = posMap.get(edge.from.toLowerCase())!;
+      const b = posMap.get(edge.to.toLowerCase())!;
+      const off = i * 6;
+      positions[off] = a[0];
+      positions[off + 1] = a[1];
+      positions[off + 2] = a[2];
+      positions[off + 3] = b[0];
+      positions[off + 4] = b[1];
+      positions[off + 5] = b[2];
+
+      const isSel = selectedEdgeId === edge.id;
+      const t = Math.min(1, Math.max(0, edge.hop_number / maxHop));
+      const col = isSel
+        ? cSel
+        : t < 0.5
+        ? cStart.clone().lerp(cMid, t * 2)
+        : cMid.clone().lerp(cEnd, (t - 0.5) * 2);
+
+      colors[off] = col.r;
+      colors[off + 1] = col.g;
+      colors[off + 2] = col.b;
+      colors[off + 3] = col.r;
+      colors[off + 4] = col.g;
+      colors[off + 5] = col.b;
+    });
+
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geom.computeBoundingSphere();
+    return geom;
+  }, [visibleEdges, posMap, visibleHop, selectedEdgeId]);
+
+  const activeHighlight = useMemo(() => {
+    const out: PositionedNode[] = [...labelNodes];
+    const seen = new Set(out.map(x => x.node.address.toLowerCase()));
+    if (hoveredNode) {
+      const p = posMap.get(hoveredNode.address.toLowerCase());
+      if (p && !seen.has(hoveredNode.address.toLowerCase())) {
+        out.push({node: hoveredNode, position: p});
+        seen.add(hoveredNode.address.toLowerCase());
+      }
+    }
+    if (selectedNodeId) {
+      const p = posMap.get(selectedNodeId.toLowerCase());
+      const found = nodes.find(n => n.address.toLowerCase() === selectedNodeId.toLowerCase());
+      if (p && found && !seen.has(selectedNodeId.toLowerCase())) {
+        out.push({node: found, position: p});
+      }
+    }
+    return out;
+  }, [labelNodes, hoveredNode, selectedNodeId, posMap, nodes]);
 
   return (
     <>
@@ -9856,136 +11204,68 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         ref={controlsRef}
         enableDamping
         dampingFactor={0.08}
-        minDistance={8}
-        maxDistance={95}
+        minDistance={6}
+        maxDistance={180}
       />
 
-      {visibleEdges.map((edge, idx) => {
-        const a = posMap.get(edge.from.toLowerCase());
-        const b = posMap.get(edge.to.toLowerCase());
-        if (!a || !b) return null;
-        const p0 = new THREE.Vector3(...a);
-        const p2 = new THREE.Vector3(...b);
-        const mid = p0.clone().add(p2).multiplyScalar(0.5);
-        mid.y += 1.2 + (idx % 3) * 0.5;
-        const curve = new THREE.QuadraticBezierCurve3(p0, mid, p2);
-        const points = curve.getPoints(18).map(v => [v.x, v.y, v.z] as [number, number, number]);
-        const isSelected = selectedEdgeId === edge.id;
-        const isHovered = hoveredEdge === edge.id;
-        const dimmed =
-          focusedNodeIds !== null &&
-          !focusedNodeIds.has(edge.from.toLowerCase()) &&
-          !focusedNodeIds.has(edge.to.toLowerCase());
+      {visibleEdges.length > 0 && (
+        <lineSegments
+          geometry={edgeGeometry}
+          onClick={(e: ThreeEvent<MouseEvent>) => {
+            e.stopPropagation();
+            if (e.index !== undefined) {
+              const edgeIdx = Math.floor(e.index / 2);
+              if (visibleEdges[edgeIdx]) onSelectEdge(visibleEdges[edgeIdx]);
+            }
+          }}
+        >
+          <lineBasicMaterial
+            vertexColors
+            transparent
+            opacity={focusedNodeIds ? 0.3 : nodes.length > 400 ? 0.35 : 0.72}
+          />
+        </lineSegments>
+      )}
 
-        return (
-          <group key={edge.id}>
-            <Line
-              points={points}
-              color={isSelected ? '#d1b782' : isHovered ? '#ede8de' : '#648da3'}
-              lineWidth={isSelected || isHovered ? 2.5 : 1.25}
-              transparent
-              opacity={dimmed ? 0.18 : isSelected || isHovered ? 1 : 0.72}
-            />
-            <mesh
-              position={[mid.x, mid.y, mid.z]}
-              onClick={e => {
-                e.stopPropagation();
-                onSelectEdge(edge);
-              }}
-              onPointerOver={e => {
-                e.stopPropagation();
-                setHoveredEdge(edge.id);
-                document.body.style.cursor = 'pointer';
-              }}
-              onPointerOut={() => {
-                setHoveredEdge(null);
-                document.body.style.cursor = 'auto';
-              }}
-            >
-              <sphereGeometry args={[0.35, 10, 10]} />
-              <meshBasicMaterial
-                color={isSelected ? '#d1b782' : '#79a6bf'}
-                transparent
-                opacity={dimmed ? 0.1 : isSelected || isHovered ? 0.95 : 0.35}
-              />
-            </mesh>
-          </group>
-        );
-      })}
+      {NODE_TYPES.map(type => (
+        <InstancedNodeGroup
+          key={type}
+          items={groupedByType[type]}
+          colorHex={NODE_COLORS[type]}
+          focusedNodeIds={focusedNodeIds}
+          selectedNodeId={selectedNodeId}
+          onSelectNode={onSelectNode}
+          onHoverNode={setHoveredNode}
+        />
+      ))}
 
-      {positionedNodes.map(({node, position}) => {
-        const lower = node.address.toLowerCase();
-        const isSelected = selectedNodeId?.toLowerCase() === lower;
-        const isHovered = hoveredNode === lower;
-        const isFocused = focusedNodeIds?.has(lower) ?? false;
-        const dimmed = focusedNodeIds !== null && !isFocused && !isSelected;
-        const color = NODE_COLORS[node.type];
-        const radius = node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT' ? 0.72 : 0.52;
-        const showLabel =
-          isSelected ||
-          isHovered ||
-          isFocused ||
-          node.type === 'FRAUD_ORIGIN' ||
-          node.type === 'EXCHANGE_EXIT';
-
+      {activeHighlight.slice(0, 24).map(({node, position}) => {
+        const isSelected = selectedNodeId?.toLowerCase() === node.address.toLowerCase();
         return (
           <group key={node.id} position={position}>
-            <mesh
-              onClick={e => {
-                e.stopPropagation();
-                onSelectNode(node);
-              }}
-              onPointerOver={e => {
-                e.stopPropagation();
-                setHoveredNode(lower);
-                document.body.style.cursor = 'pointer';
-              }}
-              onPointerOut={() => {
-                setHoveredNode(null);
-                document.body.style.cursor = 'auto';
-              }}
-            >
-              <sphereGeometry args={[radius, 24, 24]} />
-              <meshStandardMaterial
-                color={isSelected ? '#ede8de' : color}
-                roughness={0.35}
-                metalness={0.15}
-                transparent={dimmed}
-                opacity={dimmed ? 0.25 : 1}
-              />
-            </mesh>
-
-            {(isSelected || isHovered || isFocused) && (
+            {isSelected && (
               <mesh rotation={[Math.PI / 2, 0, 0]}>
-                <ringGeometry args={[radius + 0.16, radius + 0.28, 32]} />
-                <meshBasicMaterial color={isFocused ? '#ede8de' : '#d1b782'} side={THREE.DoubleSide} />
+                <ringGeometry args={[0.9, 1.15, 32]} />
+                <meshBasicMaterial color="#d1b782" side={THREE.DoubleSide} />
               </mesh>
             )}
-
-            {showLabel && (
-              <Html
-                position={[0, radius + 0.55, 0]}
-                center
-                distanceFactor={24}
-                style={{pointerEvents: 'none'}}
+            <Html position={[0, 1.0, 0]} center distanceFactor={28} style={{pointerEvents: 'none'}}>
+              <div
+                style={{
+                  background: 'rgba(17, 19, 24, 0.94)',
+                  border: `1px solid ${isSelected ? '#d1b782' : 'rgba(237,232,222,0.2)'}`,
+                  borderRadius: '4px',
+                  padding: '2px 6px',
+                  color: '#ede8de',
+                  fontSize: '11px',
+                  fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+                  whiteSpace: 'nowrap',
+                }}
               >
-                <div
-                  style={{
-                    background: 'rgba(17, 19, 24, 0.94)',
-                    border: `1px solid ${isSelected ? '#d1b782' : 'rgba(237,232,222,0.2)'}`,
-                    borderRadius: '4px',
-                    padding: '2px 6px',
-                    color: '#ede8de',
-                    fontSize: '11px',
-                    fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {node.exit ? `${node.exit.name} · ` : node.boundary ? `${node.boundary.kind} · ` : ''}
-                  {short(node.address)}
-                </div>
-              </Html>
-            )}
+                {node.exit ? `${node.exit.name} · ` : node.boundary ? `${node.boundary.kind} · ` : ''}
+                {short(node.address)}
+              </div>
+            </Html>
           </group>
         );
       })}
@@ -11126,6 +12406,36 @@ export default function InvestigationApp() {
                 Close
               </button>
             </div>
+            <div className="btn-row">
+              <button
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  setError('');
+                  try {
+                    const c = await call('/cases', {
+                      reference: 'DEMO-TOP-TIER-SCAM-2000',
+                      mode: 'DEMONSTRATION',
+                      chain: 'ETH',
+                      tx_hash: '0x' + 'a'.repeat(64),
+                      event_index: 0,
+                      max_hops: 8,
+                      max_nodes: 1000,
+                      max_pages: 5,
+                      demo_preset: 'top_tier_scam',
+                    });
+                    await refresh();
+                    created(c.id);
+                  } catch (e: any) {
+                    setError(e.message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Load Top-Tier Scam Simulation (2,000+ Wallets)
+              </button>
+            </div>
             <ComplaintIntake api={call} onError={setError} onCreated={created} />
             <details>
               <summary>Advanced transaction input / demonstration</summary>
@@ -12020,1092 +13330,202 @@ function EvidenceInspection({detail}: {detail: any}) {
 }
 ````
 
-## File: new-ui/src/WorkflowPanels.tsx
-````typescript
-import {useEffect, useState} from 'react';
-
-type Api = (path: string, body?: unknown) => Promise<any>;
-type Props = {api: Api; onError: (s: string) => void};
-const chains = ['ETH', 'POLYGON', 'BSC', 'TRON'];
-const trimmed = (f: FormData, key: string) => String(f.get(key) || '').trim();
-const stamp = (v: FormDataEntryValue | null) => Math.floor(new Date(String(v)).getTime() / 1000);
-
-export function ComplaintIntake({
-  api,
-  onError,
-  onCreated,
-}: {
-  api: Api;
-  onError: (s: string) => void;
-  onCreated: (id: string) => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [search, setSearch] = useState<any>(null);
-  const [saved, setSaved] = useState<any[]>([]);
-  const [hasTransaction, setHasTransaction] = useState(false);
-  const [assetMode, setAssetMode] = useState('any');
-
-  return (
-    <section>
-      <h2>Start from a complaint</h2>
-      <p>Find transfers involving the reported wallet, then confirm the correct payment. No event index needed.</p>
-      <div className="btn-row">
-        <button
-          className={!hasTransaction ? 'primary' : ''}
-          disabled={busy}
-          aria-pressed={!hasTransaction}
-          onClick={() => {
-            setHasTransaction(false);
-            setSearch(null);
-          }}
-        >
-          Wallet address
-        </button>
-        <button
-          className={hasTransaction ? 'primary' : ''}
-          disabled={busy}
-          aria-pressed={hasTransaction}
-          onClick={() => {
-            setHasTransaction(true);
-            setSearch(null);
-          }}
-        >
-          Transaction hash
-        </button>
-      </div>
-
-      {hasTransaction ? (
-        <form
-          onSubmit={async e => {
-            e.preventDefault();
-            setBusy(true);
-            setSearch(null);
-            const f = new FormData(e.currentTarget);
-            try {
-              setSearch(
-                await api('/complaints/from-transaction', {
-                  reference: trimmed(f, 'reference'),
-                  chain: f.get('chain'),
-                  tx_hash: trimmed(f, 'tx'),
-                }),
-              );
-            } catch (e: any) {
-              onError(e.message);
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          <p className="muted">
-            Paste the transaction hash. TraceX reads the recorded transfers, amounts, token contracts, and time for you.
-          </p>
-          <label>
-            Complaint reference
-            <input name="reference" required maxLength={160} />
-          </label>
-          <label>
-            Blockchain
-            <select name="chain">
-              {chains.map(c => (
-                <option key={c}>{c}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Transaction hash
-            <input name="tx" required />
-          </label>
-          <div className="btn-row">
-            <button className="primary" disabled={busy}>
-              {busy ? 'Reading transaction evidence…' : 'Find transfers in this transaction'}
-            </button>
-          </div>
-        </form>
-      ) : (
-        <form
-          onSubmit={async e => {
-            e.preventDefault();
-            setBusy(true);
-            setSearch(null);
-            const f = new FormData(e.currentTarget);
-            try {
-              setSearch(
-                await api('/complaints', {
-                  reference: trimmed(f, 'reference'),
-                  wallet: trimmed(f, 'wallet'),
-                  chain: f.get('chain'),
-                  incident_timestamp: stamp(f.get('time')),
-                  window_hours: Number(f.get('window')),
-                  asset: assetMode === 'contract' ? trimmed(f, 'asset') : assetMode,
-                  amount: trimmed(f, 'amount') || null,
-                  tx_hash: trimmed(f, 'tx') || null,
-                  direction: f.get('direction'),
-                }),
-              );
-            } catch (e: any) {
-              onError(e.message);
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          <label>
-            Complaint reference
-            <input name="reference" maxLength={160} required />
-          </label>
-          <label>
-            Blockchain
-            <select name="chain">
-              {chains.map(c => (
-                <option key={c}>{c}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Reported wallet address
-            <input name="wallet" required />
-          </label>
-          <label>
-            Approximate incident time (local)
-            <input name="time" type="datetime-local" required />
-          </label>
-          <label>
-            Search hours before and after
-            <input name="window" type="number" min={1} max={168} defaultValue={24} required />
-          </label>
-          <label>
-            Asset information
-            <select value={assetMode} onChange={e => setAssetMode(e.target.value)}>
-              <option value="any">Discover supported assets from transfers</option>
-              <option value="native">Native coin only (ETH / BNB / POL / TRX)</option>
-              <option value="contract">I know the token contract</option>
-            </select>
-          </label>
-          {assetMode === 'contract' && (
-            <label>
-              Token contract
-              <input name="asset" required />
-            </label>
-          )}
-          <small>
-            Discovery examines supported native and token transfers within provider limits. Candidates are ordered by amount agreement and closeness to the reported time; this is not a fraud score.
-          </small>
-          <label>
-            Reported amount (optional)
-            <input name="amount" inputMode="decimal" pattern="[0-9]+(\.[0-9]+)?" />
-          </label>
-          <label>
-            Transaction reference (optional)
-            <input name="tx" />
-          </label>
-          <label>
-            Wallet&apos;s role
-            <select name="direction">
-              <option value="received">Received the reported payment</option>
-              <option value="sent">Sent the reported payment</option>
-              <option value="either">Either direction</option>
-            </select>
-          </label>
-          <div className="btn-row">
-            <button className="primary" disabled={busy}>
-              {busy ? 'Looking up preserved transfer records…' : 'Find candidate transfers'}
-            </button>
-          </div>
-        </form>
-      )}
-
-      <div className="btn-row">
-        <button
-          onClick={async () => {
-            try {
-              setSaved(await api('/complaints'));
-            } catch (e: any) {
-              onError(e.message);
-            }
-          }}
-        >
-          Load saved complaint searches
-        </button>
-        {saved.map(c => (
-          <button key={c.id} onClick={() => setSearch(c)}>
-            {c.payload.reference} · {c.status}
-          </button>
-        ))}
-      </div>
-
-      {search && (
-        <section>
-          <h3>Choose the incident transfer</h3>
-          <p>
-            {search.status} · {search.candidates.length} candidates. Amount mismatches remain visible for review.
-          </p>
-          {search.limitations.map((x: string) => (
-            <p className="warning" key={x}>
-              {x}
-            </p>
-          ))}
-          {search.candidates.map((c: any) => (
-            <article key={c.id}>
-              <strong>
-                {c.amount} · {c.asset}
-              </strong>
-              <p>{new Date(c.timestamp * 1000).toLocaleString()}</p>
-              {c.seconds_from_reported_time !== undefined && (
-                <small>{c.seconds_from_reported_time} seconds from reported time</small>
-              )}
-              <p className="address">
-                {c.from} → {c.to}
-              </p>
-              <small>
-                Reported amount: {c.reported_amount_matches === null ? 'not specified' : c.reported_amount_matches ? 'exact match' : 'different'}
-              </small>
-              <div className="btn-row">
-                <button
-                  className="primary"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      const result = await api(`/complaints/${search.id}/confirm`, {
-                        candidate_id: c.id,
-                        max_hops: 5,
-                        max_nodes: 100,
-                      });
-                      onCreated(result.id);
-                    } catch (e: any) {
-                      onError(e.message);
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  Confirm this transfer and trace
-                </button>
-              </div>
-            </article>
-          ))}
-        </section>
-      )}
-    </section>
-  );
-}
-
-export function RegistryPanel({api, onError, role}: Props & {role: string}) {
-  const [rows, setRows] = useState<any[]>([]);
-  const [history, setHistory] = useState<any>(null);
-  const [editing, setEditing] = useState<any>(null);
-  const [preview, setPreview] = useState<any>(null);
-  const [busy, setBusy] = useState(false);
-
-  async function refresh() {
-    setRows(await api('/registry'));
-  }
-
-  return (
-    <details className="registry-panel">
-      <summary>Reviewed VASP / address registry</summary>
-      <p className="muted">
-        Only sourced, human-reviewed attribution is used. Historical versions remain available; registry inclusion does not identify customers.
-      </p>
-      <div className="btn-row">
-        <button onClick={() => refresh().catch(e => onError(e.message))}>Load registry</button>
-        {role === 'ADMIN' && <button onClick={() => setEditing({})}>Add reviewed address</button>}
-      </div>
-
-      {rows.map(r => (
-        <article key={r.id}>
-          <strong>
-            {r.name} · {r.chain} · {r.eligibility || r.details.status || 'legacy'}
-          </strong>
-          <p className="address">{r.address}</p>
-          <p>
-            <a href={r.source} target="_blank" rel="noreferrer">
-              Attribution source
-            </a>
-          </p>
-          <p>
-            Verified: {r.verified_at} · review due: {r.details.review_due_at || 'not set'} · contact: {r.contact_review_status} · {r.details.jurisdiction}
-          </p>
-          <div className="btn-row">
-            <button
-              onClick={async () => {
-                try {
-                  setHistory(await api('/registry/history?label_id=' + encodeURIComponent(r.id)));
-                } catch (e: any) {
-                  onError(e.message);
-                }
-              }}
-            >
-              Version history
-            </button>
-            {role === 'ADMIN' && <button onClick={() => setEditing({...r, ...r.details})}>Edit / revoke</button>}
-          </div>
-        </article>
-      ))}
-
-      {role === 'ADMIN' && editing && (
-        <form
-          key={editing.id || 'new'}
-          onSubmit={async e => {
-            e.preventDefault();
-            setBusy(true);
-            try {
-              await api('/labels', Object.fromEntries(new FormData(e.currentTarget)));
-              setEditing(null);
-              await refresh();
-            } catch (e: any) {
-              onError(e.message);
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          <label>
-            Chain
-            <select name="chain" defaultValue={editing.chain || 'ETH'}>
-              {chains.map(c => (
-                <option key={c}>{c}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Kind
-            <select name="kind" defaultValue={editing.kind || 'EXCHANGE'}>
-              <option>EXCHANGE</option>
-              <option>BRIDGE</option>
-              <option>MIXER</option>
-            </select>
-          </label>
-          {['address', 'name', 'source', 'jurisdiction', 'compliance_contact', 'contact_source'].map(n => (
-            <label key={n}>
-              {n.replaceAll('_', ' ')}
-              <input name={n} defaultValue={editing[n] || ''} required type={n.includes('source') ? 'url' : 'text'} />
-            </label>
-          ))}
-          {['verified_at', 'contact_verified_at', 'review_due_at'].map(n => (
-            <label key={n}>
-              {n.replaceAll('_', ' ')}
-              <input name={n} type="date" defaultValue={editing[n] || ''} required />
-            </label>
-          ))}
-          <label>
-            Confidence basis
-            <textarea name="confidence_basis" defaultValue={editing.confidence_basis || ''} minLength={10} required />
-          </label>
-          <label>
-            Supporting evidence / source excerpt and acquisition details
-            <textarea name="supporting_evidence" minLength={20} defaultValue={editing.supporting_evidence || ''} required />
-          </label>
-          <label>
-            Registry status
-            <select name="status" defaultValue={editing.status || 'active'}>
-              <option value="active">Active — reviewed</option>
-              <option value="revoked">Revoked — exclude from new traces</option>
-            </select>
-          </label>
-          <div className="btn-row">
-            <button className="primary" disabled={busy}>
-              Save reviewed version
-            </button>
-            <button type="button" onClick={() => setEditing(null)}>
-              Cancel
-            </button>
-          </div>
-        </form>
-      )}
-
-      {role === 'ADMIN' && (
-        <details>
-          <summary>Import reviewed attribution records</summary>
-          <p className="muted">
-            Upload a JSON array using the same fields as the editor. A preview changes no labels. Review every source and contact before approving; TraceX does not authenticate uploaded claims.
-          </p>
-          <form
-            onSubmit={async e => {
-              e.preventDefault();
-              setBusy(true);
-              setPreview(null);
-              try {
-                const f = new FormData(e.currentTarget);
-                const file = f.get('file') as File;
-                if (file.size > 2_000_000) throw new Error('Import exceeds 2 MB');
-                const records = JSON.parse(await file.text());
-                setPreview(await api('/registry/imports', {records, source_description: f.get('source')}));
-              } catch (e: any) {
-                onError(e.message);
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            <label>
-              JSON records
-              <input name="file" type="file" accept="application/json" required />
-            </label>
-            <label>
-              Source and acquisition details
-              <textarea name="source" minLength={20} required />
-            </label>
-            <div className="btn-row">
-              <button disabled={busy}>Preview import</button>
-            </div>
-          </form>
-          {preview && (
-            <article>
-              <p>{preview.warning}</p>
-              <p>
-                {preview.records.length} records; {preview.updates_existing.length} existing addresses will receive a new reviewed version.
-              </p>
-              <details>
-                <summary>Inspect every proposed record</summary>
-                <pre>{JSON.stringify(preview.records, null, 2)}</pre>
-              </details>
-              <form
-                onSubmit={async e => {
-                  e.preventDefault();
-                  setBusy(true);
-                  try {
-                    const f = new FormData(e.currentTarget);
-                    await api(`/registry/imports/${preview.id}/approve`, {review_note: f.get('note')});
-                    setPreview(null);
-                    await refresh();
-                  } catch (e: any) {
-                    onError(e.message);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                <label>
-                  Review findings and verification performed
-                  <textarea name="note" minLength={20} required />
-                </label>
-                <div className="btn-row">
-                  <button className="primary" disabled={busy}>
-                    Approve reviewed import
-                  </button>
-                </div>
-              </form>
-            </article>
-          )}
-        </details>
-      )}
-      {history && <pre>{JSON.stringify(history, null, 2)}</pre>}
-    </details>
-  );
-}
-
-export function CaseWorkflow({
-  api,
-  onError,
-  caseId,
-  status,
-  mode,
-  role,
-  onCreated,
-}: Props & {caseId: string; status: string; mode: string; role: string; onCreated: (id: string) => void}) {
-  const [protocols, setProtocols] = useState<any>(null);
-  const [discovery, setDiscovery] = useState<any>(null);
-  const [workflow, setWorkflow] = useState<any>(null);
-  const [alerts, setAlerts] = useState<any[]>([]);
-  const [purgePreview, setPurgePreview] = useState<any>(null);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    let alive = true;
-    async function load() {
-      try {
-        const [w, a] = await Promise.all([api(`/cases/${caseId}/workflow`), api(`/cases/${caseId}/alerts`)]);
-        if (alive) {
-          setWorkflow(w);
-          setAlerts(a);
-        }
-      } catch (e: any) {
-        if (alive) onError(e.message);
-      }
-    }
-    load();
-    const timer = setInterval(load, 10000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [caseId]);
-
-  useEffect(() => {
-    let alive = true;
-    setDiscovery(null);
-    if (['partial', 'completed'].includes(status)) {
-      api(`/cases/${caseId}/discovery`)
-        .then(d => {
-          if (alive) setDiscovery(d);
-        })
-        .catch(e => {
-          if (alive) onError(e.message);
-        });
-    }
-    return () => {
-      alive = false;
-    };
-  }, [caseId, status]);
-
-  useEffect(() => {
-    let alive = true;
-    setProtocols(null);
-    if (mode === 'INVESTIGATION' && ['partial', 'completed'].includes(status)) {
-      api(`/cases/${caseId}/protocol-candidates`)
-        .then(value => {
-          if (alive) setProtocols(value);
-        })
-        .catch(e => {
-          if (alive) onError(e.message);
-        });
-    }
-    return () => {
-      alive = false;
-    };
-  }, [caseId, status, mode]);
-
-  async function act(path: string, payload: unknown) {
-    setBusy(true);
-    try {
-      const value = await api(`/cases/${caseId}` + path, payload);
-      setWorkflow(await api(`/cases/${caseId}/workflow`));
-      return value;
-    } catch (e: any) {
-      onError(e.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section className="case-workflow">
-      <h3>VASP discovery and next steps</h3>
-      {discovery ? (
-        <>
-          <p>{discovery.definition}</p>
-          <p className="warning">{discovery.warning}</p>
-          {discovery.endpoints.length === 0 && <p>No reviewed VASP endpoint established in this scope.</p>}
-          {discovery.endpoints.map((x: any) => (
-            <article key={x.id}>
-              <strong>
-                {x.name} · {x.amount} {x.asset}
-              </strong>
-              <p>
-                Nearest reached path: {x.minimum_hops} downstream steps. Attribution version: {x.details.version_id || 'legacy snapshot'}.
-              </p>
-              {x.paths.map((p: any, i: number) => (
-                <p className="address" key={i}>
-                  {p.addresses.join(' → ')}
-                  <br />
-                  {p.amount} · evidence: {p.evidence_ids.join(', ')}
-                </p>
-              ))}
-            </article>
-          ))}
-          <ul>
-            {discovery.recommendations.map((r: any, i: number) => (
-              <li key={i}>{r.text}</li>
-            ))}
-          </ul>
-          <div className="btn-row">
-            <a target="_blank" rel="noreferrer" href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${caseId}/report`}>
-              Open printable investigation report
-            </a>
-            <a target="_blank" rel="noreferrer" href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${caseId}/report.pdf`}>
-              Download static PDF report (pending legal review)
-            </a>
-          </div>
-        </>
-      ) : (
-        <p className="muted">Discovery results appear when tracing finishes.</p>
-      )}
-
-      {mode === 'INVESTIGATION' && (
-        <>
-          <h3>Monitor this incident</h3>
-          <p>
-            Confirmed-data polling preserves each follow-up as a separate case. Notifications appear here; no external messages are sent. Existing hop/page limits still apply.
-          </p>
-          <p className="muted">{workflow?.watch?.enabled ? 'Monitoring enabled' : 'Monitoring paused / not enabled'}</p>
-          <form
-            onSubmit={async e => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              await act('/watch', {enabled: true, interval: Number(f.get('interval'))});
-            }}
-          >
-            <label>
-              Check interval (seconds)
-              <input name="interval" type="number" min={60} max={86400} defaultValue={300} />
-            </label>
-            <div className="btn-row">
-              <button disabled={busy || !discovery}>Enable monitoring</button>
-              <button
-                type="button"
-                disabled={busy || !workflow?.watch}
-                onClick={() => act('/watch', {enabled: false, interval: workflow?.watch?.interval || 300})}
-              >
-                Pause monitoring
-              </button>
-              {workflow?.watch?.last_case_id && (
-                <button type="button" onClick={() => onCreated(workflow.watch.last_case_id)}>
-                  Open latest monitoring run
-                </button>
-              )}
-            </div>
-          </form>
-
-          {alerts.map(a => (
-            <article key={a.id}>
-              <strong>{a.kind.replaceAll('_', ' ')}</strong>
-              <p>{new Date(a.created * 1000).toLocaleString()}</p>
-              <pre>{JSON.stringify(a.payload, null, 2)}</pre>
-              {a.acknowledged_by ? (
-                <small>Acknowledged by {a.acknowledged_by}</small>
-              ) : (
-                <button
-                  onClick={async () => {
-                    await act(`/alerts/${a.id}/acknowledge`, {});
-                    setAlerts(await api(`/cases/${caseId}/alerts`));
-                  }}
-                >
-                  Acknowledge
-                </button>
-              )}
-            </article>
-          ))}
-
-          {protocols && (
-            <section>
-              <h3>Detected supported protocol continuations</h3>
-              <p>{protocols.scope}</p>
-              {protocols.candidates.length === 0 && (
-                <p>No supported crossing established from the available evidence and protocol registry.</p>
-              )}
-              {protocols.candidates.map((p: any, i: number) => (
-                <article key={i}>
-                  <strong>{p.proof.protocol}</strong>
-                  <p>Output asset: {p.proof.asset}</p>
-                  <p>Attributed output cap (base units): {p.proof.root_attributed_raw}</p>
-                  <p>{p.proof.method}</p>
-                  <button
-                    className="primary"
-                    disabled={busy}
-                    onClick={async () => {
-                      const next = await act(
-                        p.kind === 'swap' ? '/continue-swap' : '/continue-bridge',
-                        p.kind === 'swap'
-                          ? {event_id: p.event_id}
-                          : {
-                              destination_case_id: p.destination_case_id,
-                              source_evidence_id: p.source_evidence_id,
-                              destination_evidence_id: p.destination_evidence_id,
-                            },
-                      );
-                      if (next) onCreated(next.id);
-                    }}
-                  >
-                    Continue with verified protocol evidence
-                  </button>
-                </article>
-              ))}
-              {protocols.unresolved.map((p: any, i: number) => (
-                <p className="warning" key={i}>
-                  {p.reason} · {p.event_id}
-                </p>
-              ))}
-              {protocols.limitations.map((p: string) => (
-                <p key={p}>{p}</p>
-              ))}
-              <p className="muted">{protocols.warning}</p>
-            </section>
-          )}
-
-          <details>
-            <summary>Advanced protocol proof references (continue case)</summary>
-            <p className="muted">
-              Requires preserved evidence and an operator-reviewed protocol registry. Ambiguous or unsupported movements are rejected. Continuations retain separate asset accounting.
-            </p>
-            <form
-              onSubmit={async e => {
-                e.preventDefault();
-                const f = new FormData(e.currentTarget);
-                const value = await act('/continue-swap', {event_id: f.get('event_id')});
-                if (value) onCreated(value.id);
-              }}
-            >
-              <label>
-                Input transfer event ID from evidence ledger
-                <input name="event_id" required />
-              </label>
-              <div className="btn-row">
-                <button disabled={busy}>Verify direct v2 swap and continue</button>
-              </div>
-            </form>
-            <form
-              onSubmit={async e => {
-                e.preventDefault();
-                const value = await act('/continue-bridge', Object.fromEntries(new FormData(e.currentTarget)));
-                if (value) onCreated(value.id);
-              }}
-            >
-              {['destination_case_id', 'source_evidence_id', 'destination_evidence_id'].map(n => (
-                <label key={n}>
-                  {n.replaceAll('_', ' ')}
-                  <input name={n} required />
-                </label>
-              ))}
-              <div className="btn-row">
-                <button disabled={busy}>Verify CCTP v1 burn/mint and continue</button>
-              </div>
-            </form>
-          </details>
-        </>
-      )}
-
-      {['ADMIN', 'SUPERVISOR'].includes(role) && (
-        <details>
-          <summary>Supervisor review and assignment</summary>
-          <form
-            onSubmit={async e => {
-              e.preventDefault();
-              await act('/assign', Object.fromEntries(new FormData(e.currentTarget)));
-            }}
-          >
-            <label>
-              Assign to provisioned username
-              <input name="username" required />
-            </label>
-            <label>
-              Reason
-              <textarea name="reason" minLength={10} required />
-            </label>
-            <div className="btn-row">
-              <button disabled={busy}>Assign case</button>
-            </div>
-          </form>
-          <form
-            onSubmit={async e => {
-              e.preventDefault();
-              await act('/review', Object.fromEntries(new FormData(e.currentTarget)));
-            }}
-          >
-            <label>
-              Decision
-              <select name="decision">
-                <option value="approved_for_followup">Approved for follow-up</option>
-                <option value="changes_requested">Changes requested</option>
-                <option value="inconclusive">Inconclusive</option>
-              </select>
-            </label>
-            <label>
-              Review note
-              <textarea name="note" minLength={10} required />
-            </label>
-            <div className="btn-row">
-              <button disabled={busy || !discovery}>Record review of this result</button>
-            </div>
-          </form>
-          {workflow?.reviews.map((r: any, i: number) => (
-            <p key={i}>
-              {r.actor}: {r.decision} — {r.note}
-            </p>
-          ))}
-        </details>
-      )}
-
-      {role === 'ADMIN' && (
-        <details>
-          <summary>Admin retention and purge controls</summary>
-          <p className="muted">
-            Cases are held by default. Release retention hold before previewing or purging a completed case.
-          </p>
-          <form
-            onSubmit={async e => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              await act('/retention', {hold: f.get('hold') === 'true', reason: f.get('reason')});
-            }}
-          >
-            <label>
-              Retention hold
-              <select name="hold" defaultValue="true">
-                <option value="true">Hold — prevent purge</option>
-                <option value="false">Release — eligible for purge</option>
-              </select>
-            </label>
-            <label>
-              Retention decision reason
-              <textarea name="reason" minLength={15} required />
-            </label>
-            <div className="btn-row">
-              <button disabled={busy}>Update retention hold</button>
-            </div>
-          </form>
-          <form
-            onSubmit={async e => {
-              e.preventDefault();
-              const f = new FormData(e.currentTarget);
-              const res = await act('/purge', {
-                confirm_case_id: f.get('confirm_case_id'),
-                reason: f.get('reason'),
-                dry_run: f.get('dry_run') === 'true',
-              });
-              if (res) setPurgePreview(res);
-            }}
-          >
-            <label>
-              Confirm case ID ({caseId})
-              <input name="confirm_case_id" required />
-            </label>
-            <label>
-              Purge mode
-              <select name="dry_run" defaultValue="true">
-                <option value="true">Dry run preview (safe)</option>
-                <option value="false">Permanent delete</option>
-              </select>
-            </label>
-            <label>
-              Purge reason
-              <textarea name="reason" minLength={15} required />
-            </label>
-            <div className="btn-row">
-              <button disabled={busy}>Run purge check</button>
-            </div>
-          </form>
-          {purgePreview && <pre>{JSON.stringify(purgePreview, null, 2)}</pre>}
-        </details>
-      )}
-    </section>
-  );
-}
-````
-
-## File: new-ui/.env.example
-````
-# TraceX Frontend — Environment Variables
-# Copy this to .env.local for local dev, or set these in Vercel dashboard
-
-# Render backend URL (no trailing slash)
-VITE_API_URL=https://tracex-backend-h8f4.onrender.com
-VITE_WS_URL=wss://tracex-backend-h8f4.onrender.com
-````
-
-## File: new-ui/index.html
-````html
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TraceX — Investigation workspace</title>
-  <meta name="description" content="Evidence-linked cryptocurrency investigation prototype. Independent validation and legal review pending." />
-</head>
-<body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>
-</html>
-````
-
-## File: new-ui/vite.config.ts
-````typescript
-import tailwindcss from '@tailwindcss/vite';
-import react from '@vitejs/plugin-react';
-import path from 'path';
-import {defineConfig} from 'vite';
-
-export default defineConfig(() => {
-  return {
-    plugins: [react(), tailwindcss()],
-    resolve: {
-      alias: {
-        '@': path.resolve(__dirname, '.'),
-      },
-    },
-    server: {
-      host: '127.0.0.1',
-      port: 3000,
-      proxy: {
-        '/api': 'http://127.0.0.1:8000',
-        '/ws': {target: 'ws://127.0.0.1:8000', ws: true},
-      },
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
-    },
-  };
-});
-````
-
-## File: scripts/seed_exchanges.py
-````python
-"""Retired: labels require authenticated human review and supporting provenance."""
-if __name__ == '__main__':
-    raise SystemExit('Automatic label seeding is disabled. Use the ADMIN-only POST /api/v1/labels endpoint. Existing legacy data can be quarantined with scripts/quarantine_legacy_labels.py.')
-````
-
-## File: .env.example
-````
-# Private configuration. Never commit your populated .env.
-DATABASE_URL=sqlite:///./cryptofraud.db
-# Set false ONLY for loopback HTTP development. Keep true behind production TLS.
-COOKIE_SECURE=false
-# Optional loopback-only development login bypass; never enable for deployment.
-TRACEX_DEV_AUTH_BYPASS=false
-ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
-POSTGRES_PASSWORD=
-ETH_RPC_URL=
-POLYGON_RPC_URL=
-BSC_RPC_URL=
-ETHERSCAN_API_KEY=
-TRONGRID_API_KEY=
-EVM_CONFIRMATIONS=12
-# Automatic 180-second work slices before a one-click resource-budget pause.
-# Range 1-100. Saved evidence is reused; this does not change tracing depth.
-TRACEX_MAX_WORK_SLICES=20
-# Operator-reviewed CCTP v1 contract/domain registry; empty means unresolved.
-CCTP_V1_TRANSMITTERS={}
-
-# Reviewed direct Uniswap v2 pool registry; empty rejects swap continuation.
-V2_POOL_REGISTRY={}
-````
-
-## File: backend/investigation/application.py
-````python
-import asyncio
-import hmac
-import os
-import time
-from contextlib import asynccontextmanager
-from dotenv import load_dotenv
-load_dotenv()
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from sqlalchemy import text
-from backend.investigation.store import initialize, engine, Session, WorkerHeartbeat
-from backend.investigation.api import router, csrf, public_case
-from backend.investigation.auth import identify, permitted, current_user, development_access, DEV_CSRF
-
-ORIGINS = [x.strip() for x in os.getenv('ALLOWED_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',') if x.strip()]
-for _v_host in (os.getenv('VERCEL_URL', ''), os.getenv('VERCEL_PROJECT_PRODUCTION_URL', ''), os.getenv('VERCEL_BRANCH_URL', '')):
-    if _v_host.strip() and f'https://{_v_host.strip()}' not in ORIGINS:
-        ORIGINS.append(f'https://{_v_host.strip()}')
-if '*' in ORIGINS:
-    raise RuntimeError('Explicit ALLOWED_ORIGINS required')
-
-@asynccontextmanager
-async def lifespan(app):
-    initialize()
-    admin_user = os.getenv('TRACEX_BOOTSTRAP_ADMIN_USER', '').strip()
-    admin_pass = os.getenv('TRACEX_BOOTSTRAP_ADMIN_PASSWORD', '')
-    if admin_user and len(admin_pass) >= 14:
-        from backend.investigation.store import User, audit
-        from backend.investigation.auth import password_hash
-        with Session() as db:
-            if not db.get(User, admin_user):
-                db.add(User(username=admin_user, password_hash=password_hash(admin_pass), role='ADMIN', disabled=0))
-                audit(db, 'system', 'bootstrap', 'user_provisioned', {'username': admin_user, 'role': 'ADMIN'})
-                db.commit()
-    yield
-
-app = FastAPI(title='TraceX investigation service', version='3.2', lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=ORIGINS, allow_credentials=True,
-                   allow_methods=['GET', 'POST'], allow_headers=['Content-Type', 'X-CSRF-Token'])
-
-@app.middleware('http')
-async def security(request: Request, call_next):
-    try:
-        length = int(request.headers.get('content-length', '0'))
-    except ValueError:
-        return JSONResponse({'detail': 'Invalid content length'}, status_code=400)
-    if length > 20_000_000:
-        return JSONResponse({'detail': 'Request exceeds size limit'}, status_code=413)
-    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
-        origin = request.headers.get('origin')
-        if origin and origin not in ORIGINS:
-            return JSONResponse({'detail': 'Origin not permitted'}, status_code=403)
-        if request.url.path != '/api/v1/auth/login':
-            token = request.cookies.get('tracex_session', '')
-            expected = DEV_CSRF if development_access(request) else csrf(token) if token else None
-            if not expected or not hmac.compare_digest(request.headers.get('x-csrf-token', ''), expected):
-                return JSONResponse({'detail': 'CSRF verification failed'}, status_code=403)
-    response = await call_next(request)
-    response.headers['Cache-Control'] = 'no-store'
-    response.headers['X-Content-Type-Options'] = 'nosniff'
-    response.headers['Referrer-Policy'] = 'no-referrer'
-    return response
-
-app.include_router(router)
-from backend.investigation.workflow import router as workflow_router
-app.include_router(workflow_router)
-
-@app.get('/api/health')
-def health():
-    try:
-        with engine.connect() as connection:
-            connection.execute(text('SELECT 1'))
-        return {'status': 'ok', 'database': 'ready', 'version': '3.0'}
-    except Exception:
-        return JSONResponse({'status': 'unavailable', 'database': 'unavailable'}, status_code=503)
-
-@app.websocket('/ws/trace/{case_id}')
-async def trace_socket(ws: WebSocket, case_id: str):
-    if ws.headers.get('origin') not in ORIGINS:
-        await ws.close(code=4403)
-        return
-    try:
-        user = await asyncio.to_thread(current_user, ws)
-        def snapshot():
-            with Session() as db:
-                return public_case(permitted(db, case_id, user))
-        await asyncio.to_thread(snapshot)
-        await ws.accept()
-        while True:
-            user = await asyncio.to_thread(current_user, ws)
-            data = await asyncio.to_thread(snapshot)
-            await ws.send_json(data)
-            if data['status'] not in ('queued', 'running'):
-                await ws.close(code=1000)
-                break
-            await asyncio.sleep(2)
-    except HTTPException:
-        await ws.close(code=4401)
-    except (WebSocketDisconnect, RuntimeError):
-        pass
-
-@app.get('/api/readiness')
-def readiness():
-    try:
-        with Session() as db:
-            heartbeat=db.get(WorkerHeartbeat,'worker')
-            ready=heartbeat is not None and time.time()-heartbeat.updated < 240
-        return JSONResponse({'status':'ready' if ready else 'unavailable','worker':'active' if ready else 'missing_or_stale'},status_code=200 if ready else 503)
-    except Exception:
-        return JSONResponse({'status':'unavailable','database':'unavailable'},status_code=503)
-````
-
-## File: docker/Dockerfile.frontend
-````
-FROM node:22-alpine AS build
-WORKDIR /app
-COPY new-ui/package.json new-ui/package-lock.json ./
-RUN npm ci
-COPY new-ui ./
-RUN npm run build
-FROM nginx:alpine
-COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
-EXPOSE 80
-````
-
 ## File: docker-compose.yml
 ````yaml
 include:
   - path: ./docker/compose.investigation.yml
     project_directory: ./docker
+````
+
+## File: backend/investigation/store.py
+````python
+import hashlib
+import json
+import os
+import time
+import uuid
+from sqlalchemy import Column, String, Integer, Float, JSON, Text, create_engine, event
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+Base = declarative_base()
+_raw_db_url = next(
+    (os.getenv(k, '').strip() for k in ('DATABASE_URL', 'TRACEX_DATABASE_URL', 'TRACEX_POSTGRES_URL', 'POSTGRES_URL') if '://' in os.getenv(k, '')),
+    '',
+)
+if _raw_db_url.startswith('postgres://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgres://'):]
+elif _raw_db_url.startswith('postgresql+psycopg://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql+psycopg://'):]
+elif _raw_db_url.startswith('postgresql://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql://'):]
+if '://' not in _raw_db_url:
+    _raw_db_url = 'sqlite:////tmp/cryptofraud.db' if os.getenv('VERCEL') else 'sqlite:///./cryptofraud.db'
+DATABASE_URL = _raw_db_url
+engine = create_engine(DATABASE_URL, pool_pre_ping=True,
+                       connect_args={'check_same_thread': False, 'timeout': 30} if DATABASE_URL.startswith('sqlite') else {})
+if DATABASE_URL.startswith('sqlite'):
+    @event.listens_for(engine, 'connect')
+    def sqlite_config(connection, _):
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('PRAGMA busy_timeout=30000')
+Session = sessionmaker(engine, expire_on_commit=False)
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+class User(Base):
+    __tablename__ = 'investigation_users'
+    username = Column(String, primary_key=True)
+    password_hash = Column(String, nullable=False)
+    role = Column(String, nullable=False, default='INVESTIGATOR')
+    disabled = Column(Integer, default=0)
+
+class LoginSession(Base):
+    __tablename__ = 'investigation_sessions'
+    token_hash = Column(String, primary_key=True)
+    username = Column(String, nullable=False, index=True)
+    expires = Column(Float, nullable=False)
+
+class Case(Base):
+    __tablename__ = 'investigation_cases'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner = Column(String, nullable=False, index=True)
+    reference = Column(String, nullable=False)
+    mode = Column(String, nullable=False)
+    request = Column(JSON, nullable=False)
+    status = Column(String, nullable=False, default='queued')
+    result = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+    created = Column(Float, default=time.time)
+    lease_until = Column(Float, default=0)
+    lease_token = Column(String, nullable=True)
+    attempts = Column(Integer, default=0)
+
+class AuditEvent(Base):
+    __tablename__ = 'investigation_audit'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String, index=True, nullable=False)
+    actor = Column(String, nullable=False)
+    action = Column(String, nullable=False)
+    timestamp = Column(Float, default=time.time)
+    details = Column(JSON, nullable=False)
+    content_hash = Column(String, nullable=False)
+
+class Evidence(Base):
+    __tablename__ = 'investigation_evidence'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    content = Column(JSON, nullable=False)
+    captured = Column(Float, default=time.time)
+
+class Export(Base):
+    __tablename__ = 'investigation_exports'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    manifest = Column(JSON, nullable=False)
+    bundle = Column(JSON, nullable=False)
+
+class Label(Base):
+    __tablename__ = 'investigation_labels'
+    id = Column(String, primary_key=True)
+    chain = Column(String, nullable=False)
+    address = Column(String, nullable=False)
+    name = Column(String, nullable=False)
+    kind = Column(String, nullable=False)
+    source = Column(String, nullable=False)
+    verified_at = Column(String, nullable=False)
+    details = Column(JSON, nullable=False)
+
+class LoginAttempt(Base):
+    __tablename__ = 'investigation_login_attempts'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    key = Column(String, nullable=False, index=True)
+    timestamp = Column(Float, default=time.time)
+
+class WorkerHeartbeat(Base):
+    __tablename__ = 'investigation_worker_heartbeat'
+    id = Column(String, primary_key=True)
+    updated = Column(Float, nullable=False)
+
+class TraceWork(Base):
+    """Additive schema: durable run metadata, independent of worker leases."""
+    __tablename__ = 'investigation_trace_work'
+    case_id = Column(String, primary_key=True)
+    payload = Column(JSON, nullable=False)
+
+class RetentionControl(Base):
+    __tablename__ = 'investigation_retention'
+    case_id = Column(String, primary_key=True)
+    hold = Column(Integer, nullable=False, default=1)
+    reason = Column(Text, nullable=False)
+
+def audit(db, case_id, actor, action, details):
+    record = {'case_id': case_id, 'actor': actor, 'action': action, 'details': details, 'timestamp': time.time()}
+    db.add(AuditEvent(**record, content_hash=digest(record)))
+
+def initialize():
+    Base.metadata.create_all(engine)
+
+class Complaint(Base):
+    __tablename__ = 'investigation_complaints'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner = Column(String, nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    candidates = Column(JSON, default=list)
+    limitations = Column(JSON, default=list)
+    created = Column(Float, default=time.time)
+    status = Column(String, default='searching')
+
+class LabelVersion(Base):
+    __tablename__ = 'investigation_label_versions'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    label_id = Column(String, nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    reviewer = Column(String, nullable=False)
+    created = Column(Float, default=time.time)
+    sha256 = Column(String, nullable=False)
+
+class RegistryImport(Base):
+    __tablename__ = 'investigation_registry_imports'
+    id = Column(String, primary_key=True)
+    owner = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    sha256 = Column(String, nullable=False)
+    expires = Column(Float, nullable=False)
+    approved_at = Column(Float, nullable=True)
+
+class Watch(Base):
+    __tablename__ = 'investigation_watches'
+    case_id = Column(String, primary_key=True)
+    owner = Column(String, nullable=False)
+    enabled = Column(Integer, default=1)
+    interval = Column(Integer, default=300)
+    next_run = Column(Float, default=time.time)
+    lease = Column(String, nullable=True)
+    last_case_id = Column(String, nullable=True)
+    state = Column(JSON, default=dict)
+
+class Alert(Base):
+    __tablename__ = 'investigation_alerts'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    kind = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    created = Column(Float, default=time.time)
+    acknowledged_by = Column(String, nullable=True)
+
+class CaseReview(Base):
+    __tablename__ = 'investigation_reviews'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String, nullable=False, index=True)
+    actor = Column(String, nullable=False)
+    decision = Column(String, nullable=False)
+    note = Column(Text, nullable=False)
+    result_sha256 = Column(String, nullable=False)
+    created = Column(Float, default=time.time)
 ````
 
 ## File: new-ui/package.json

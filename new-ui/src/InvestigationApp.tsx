@@ -358,6 +358,36 @@ export default function InvestigationApp() {
                 Close
               </button>
             </div>
+            <div className="btn-row">
+              <button
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  setError('');
+                  try {
+                    const c = await call('/cases', {
+                      reference: 'DEMO-TOP-TIER-SCAM-2000',
+                      mode: 'DEMONSTRATION',
+                      chain: 'ETH',
+                      tx_hash: '0x' + 'a'.repeat(64),
+                      event_index: 0,
+                      max_hops: 8,
+                      max_nodes: 1000,
+                      max_pages: 5,
+                      demo_preset: 'top_tier_scam',
+                    });
+                    await refresh();
+                    created(c.id);
+                  } catch (e: any) {
+                    setError(e.message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Load Top-Tier Scam Simulation (2,000+ Wallets)
+              </button>
+            </div>
             <ComplaintIntake api={call} onError={setError} onCreated={created} />
             <details>
               <summary>Advanced transaction input / demonstration</summary>

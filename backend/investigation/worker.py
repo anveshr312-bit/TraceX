@@ -116,16 +116,20 @@ def run_one():
             raise Unavailable('Checkpoint software or request changed; preserve this case and start a new run')
         if next_frontier is not None and digest(next_frontier) != state.get('frontier_sha256'):
             raise Unavailable('Traversal checkpoint integrity mismatch; continuation refused')
-        provider = DemoProvider(capture) if request['mode'] == 'DEMONSTRATION' else provider_for(request['chain'], capture, request['max_pages'])
-        provider.include_internal = request.get('include_internal', False)
-        provider.confirmations = int(execution_request.get('evm_confirmations', '12'))
-        if not 0 <= provider.confirmations <= 10000:
-            raise ValueError('EVM_CONFIRMATIONS must be between 0 and 10000')
-        provider.end_timestamp = execution_request.get('end_timestamp')
-        provider.progress = progress
-        if request['mode'] != 'DEMONSTRATION':
-            provider.restore(records)
-        result = decorate(trace(execution_request, provider, labels, checkpoint=next_frontier))
+        if request['mode'] == 'DEMONSTRATION' and request.get('demo_preset') == 'top_tier_scam':
+            from backend.investigation.demo_scam_generator import generate_top_tier_scam
+            result = decorate(generate_top_tier_scam(capture, request['tx_hash'], request.get('chain', 'ETH')))
+        else:
+            provider = DemoProvider(capture) if request['mode'] == 'DEMONSTRATION' else provider_for(request['chain'], capture, request['max_pages'])
+            provider.include_internal = request.get('include_internal', False)
+            provider.confirmations = int(execution_request.get('evm_confirmations', '12'))
+            if not 0 <= provider.confirmations <= 10000:
+                raise ValueError('EVM_CONFIRMATIONS must be between 0 and 10000')
+            provider.end_timestamp = execution_request.get('end_timestamp')
+            provider.progress = progress
+            if request['mode'] != 'DEMONSTRATION':
+                provider.restore(records)
+            result = decorate(trace(execution_request, provider, labels, checkpoint=next_frontier))
         next_frontier = None
         status = 'partial' if result['coverage'] == 'partial' else 'completed'
         error = None

@@ -12,6 +12,7 @@ class CreateCase(BaseModel):
     max_pages: int = Field(default=5, ge=1, le=20)
     end_timestamp: int | None = Field(default=None, ge=0)
     include_internal: bool = False
+    demo_preset: Literal['basic', 'top_tier_scam'] | None = None
 
     @model_validator(mode='after')
     def canonical_hash(self):

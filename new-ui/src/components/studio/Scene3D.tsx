@@ -1,7 +1,7 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import * as THREE from 'three';
-import {useThree} from '@react-three/fiber';
-import {Html, Line, OrbitControls} from '@react-three/drei';
+import {ThreeEvent, useThree} from '@react-three/fiber';
+import {Html, OrbitControls} from '@react-three/drei';
 import type {OrbitControls as OrbitControlsImpl} from 'three-stdlib';
 import {GraphEdgeData, GraphNodeData, NodeType} from '../../utils/mapTraceToGraph';
 
@@ -28,6 +28,92 @@ export const NODE_COLORS: Record<NodeType, string> = {
   INTERMEDIATE: '#79a6bf',
 };
 
+const NODE_TYPES: NodeType[] = ['FRAUD_ORIGIN', 'EXCHANGE_EXIT', 'MIXER', 'PEEL_CHAIN', 'INTERMEDIATE'];
+const GOLDEN_ANGLE = 2.399963229728653;
+
+interface PositionedNode {
+  node: GraphNodeData;
+  position: [number, number, number];
+}
+
+function InstancedNodeGroup({
+  items,
+  colorHex,
+  focusedNodeIds,
+  selectedNodeId,
+  onSelectNode,
+  onHoverNode,
+}: {
+  items: PositionedNode[];
+  colorHex: string;
+  focusedNodeIds: Set<string> | null;
+  selectedNodeId: string | null;
+  onSelectNode: (node: GraphNodeData) => void;
+  onHoverNode: (node: GraphNodeData | null) => void;
+}) {
+  const meshRef = useRef<THREE.InstancedMesh | null>(null);
+
+  useEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh || items.length === 0) return;
+    const dummy = new THREE.Object3D();
+    const baseColor = new THREE.Color(colorHex);
+    const dimColor = new THREE.Color('#2a2d36');
+    const selectedColor = new THREE.Color('#ede8de');
+
+    items.forEach(({node, position}, idx) => {
+      const lower = node.address.toLowerCase();
+      const isSelected = selectedNodeId?.toLowerCase() === lower;
+      const isFocused = focusedNodeIds === null || focusedNodeIds.has(lower);
+      const radius =
+        node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT'
+          ? 0.72
+          : node.type === 'MIXER'
+          ? 0.56
+          : items.length > 200
+          ? 0.28
+          : 0.44;
+      dummy.position.set(position[0], position[1], position[2]);
+      dummy.scale.setScalar(isSelected ? radius * 1.35 : radius);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(idx, dummy.matrix);
+      mesh.setColorAt(idx, isSelected ? selectedColor : isFocused ? baseColor : dimColor);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.computeBoundingSphere();
+  }, [items, colorHex, focusedNodeIds, selectedNodeId]);
+
+  if (items.length === 0) return null;
+
+  return (
+    <instancedMesh
+      ref={meshRef}
+      args={[undefined, undefined, items.length]}
+      onClick={(e: ThreeEvent<MouseEvent>) => {
+        e.stopPropagation();
+        if (e.instanceId !== undefined && items[e.instanceId]) {
+          onSelectNode(items[e.instanceId].node);
+        }
+      }}
+      onPointerMove={(e: ThreeEvent<PointerEvent>) => {
+        e.stopPropagation();
+        if (e.instanceId !== undefined && items[e.instanceId]) {
+          onHoverNode(items[e.instanceId].node);
+          document.body.style.cursor = 'pointer';
+        }
+      }}
+      onPointerOut={() => {
+        onHoverNode(null);
+        document.body.style.cursor = 'auto';
+      }}
+    >
+      <sphereGeometry args={[1, 14, 14]} />
+      <meshStandardMaterial roughness={0.35} metalness={0.15} />
+    </instancedMesh>
+  );
+}
+
 export const Scene3D: React.FC<Scene3DProps> = ({
   nodes,
   edges,
@@ -42,18 +128,18 @@ export const Scene3D: React.FC<Scene3DProps> = ({
 }) => {
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const {camera} = useThree();
-  const [hoveredNode, setHoveredNode] = useState<string | null>(null);
-  const [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
+  const [hoveredNode, setHoveredNode] = useState<GraphNodeData | null>(null);
 
   useEffect(() => {
-    camera.position.set(0, 10, 34);
+    const camZ = nodes.length > 400 ? 68 : 34;
+    camera.position.set(0, 12, camZ);
     if (controlsRef.current) {
       controlsRef.current.target.set(0, 0, 0);
       controlsRef.current.update();
     }
-  }, [resetViewTrigger, camera]);
+  }, [resetViewTrigger, camera, nodes.length]);
 
-  const {positionedNodes, visibleEdges, posMap} = useMemo(() => {
+  const {groupedByType, visibleEdges, posMap, labelNodes} = useMemo(() => {
     const filteredEdges = edges.filter(e => e.hop_number <= visibleHop);
     const activeAddrs = new Set<string>();
     for (const e of filteredEdges) {
@@ -69,7 +155,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
 
     const byHop = new Map<number, GraphNodeData[]>();
     let maxH = 0;
-    for (const n of visibleNodes.slice(0, 140)) {
+    for (const n of visibleNodes) {
       if (n.hop_number > maxH) maxH = n.hop_number;
       const list = byHop.get(n.hop_number) || [];
       list.push(n);
@@ -77,30 +163,110 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     }
 
     const pos = new Map<string, [number, number, number]>();
-    const positioned: Array<{node: GraphNodeData; position: [number, number, number]}> = [];
+    const grouped: Record<NodeType, PositionedNode[]> = {
+      FRAUD_ORIGIN: [],
+      EXCHANGE_EXIT: [],
+      MIXER: [],
+      PEEL_CHAIN: [],
+      INTERMEDIATE: [],
+    };
+    const labels: PositionedNode[] = [];
+    const hopSpacing = maxH > 5 ? 9.5 : 8.5;
 
     for (const [h, group] of byHop.entries()) {
-      const x = (h - maxH / 2) * 8.5;
+      const x = (h - maxH / 2) * hopSpacing;
       const count = group.length;
+      const spreadScale = count > 200 ? 0.85 : 1.35;
       group.forEach((node, idx) => {
-        const angle = (idx / Math.max(count, 1)) * Math.PI * 2;
-        const radius = count <= 1 ? 0 : Math.min(9, 2.5 + count * 0.45);
-        const y = count <= 1 ? 0 : Math.sin(angle) * radius;
-        const z = count <= 1 ? 0 : Math.cos(angle) * radius;
+        const r = count <= 1 ? 0 : (1.8 + Math.sqrt(idx + 1) * spreadScale);
+        const theta = idx * GOLDEN_ANGLE;
+        const y = count <= 1 ? 0 : Math.sin(theta) * r;
+        const z = count <= 1 ? 0 : Math.cos(theta) * r;
         const p: [number, number, number] = [x, y, z];
         pos.set(node.address.toLowerCase(), p);
-        positioned.push({node, position: p});
+        const item = {node, position: p};
+        grouped[node.type].push(item);
+        if (node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT') {
+          labels.push(item);
+        }
       });
     }
 
-    return {
-      positionedNodes: positioned,
-      visibleEdges: filteredEdges.filter(
-        e => pos.has(e.from.toLowerCase()) && pos.has(e.to.toLowerCase()),
-      ),
-      posMap: pos,
-    };
+    const keptEdges = filteredEdges.filter(
+      e => pos.has(e.from.toLowerCase()) && pos.has(e.to.toLowerCase()),
+    );
+
+    return {groupedByType: grouped, visibleEdges: keptEdges, posMap: pos, labelNodes: labels};
   }, [nodes, edges, hiddenNodeTypes, visibleHop]);
+
+  const edgeGeometry = useMemo(() => {
+    const geom = new THREE.BufferGeometry();
+    const count = visibleEdges.length;
+    if (count === 0) {
+      geom.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+      geom.setAttribute('color', new THREE.Float32BufferAttribute([], 3));
+      return geom;
+    }
+    const positions = new Float32Array(count * 6);
+    const colors = new Float32Array(count * 6);
+    const cStart = new THREE.Color('#d1b782');
+    const cMid = new THREE.Color('#648da3');
+    const cEnd = new THREE.Color('#4cc38a');
+    const cSel = new THREE.Color('#ede8de');
+    const maxHop = Math.max(1, visibleHop);
+
+    visibleEdges.forEach((edge, i) => {
+      const a = posMap.get(edge.from.toLowerCase())!;
+      const b = posMap.get(edge.to.toLowerCase())!;
+      const off = i * 6;
+      positions[off] = a[0];
+      positions[off + 1] = a[1];
+      positions[off + 2] = a[2];
+      positions[off + 3] = b[0];
+      positions[off + 4] = b[1];
+      positions[off + 5] = b[2];
+
+      const isSel = selectedEdgeId === edge.id;
+      const t = Math.min(1, Math.max(0, edge.hop_number / maxHop));
+      const col = isSel
+        ? cSel
+        : t < 0.5
+        ? cStart.clone().lerp(cMid, t * 2)
+        : cMid.clone().lerp(cEnd, (t - 0.5) * 2);
+
+      colors[off] = col.r;
+      colors[off + 1] = col.g;
+      colors[off + 2] = col.b;
+      colors[off + 3] = col.r;
+      colors[off + 4] = col.g;
+      colors[off + 5] = col.b;
+    });
+
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geom.computeBoundingSphere();
+    return geom;
+  }, [visibleEdges, posMap, visibleHop, selectedEdgeId]);
+
+  const activeHighlight = useMemo(() => {
+    const out: PositionedNode[] = [...labelNodes];
+    const seen = new Set(out.map(x => x.node.address.toLowerCase()));
+    if (hoveredNode) {
+      const p = posMap.get(hoveredNode.address.toLowerCase());
+      if (p && !seen.has(hoveredNode.address.toLowerCase())) {
+        out.push({node: hoveredNode, position: p});
+        seen.add(hoveredNode.address.toLowerCase());
+      }
+    }
+    if (selectedNodeId) {
+      const p = posMap.get(selectedNodeId.toLowerCase());
+      const found = nodes.find(n => n.address.toLowerCase() === selectedNodeId.toLowerCase());
+      if (p && found && !seen.has(selectedNodeId.toLowerCase())) {
+        out.push({node: found, position: p});
+      }
+    }
+    return out;
+  }, [labelNodes, hoveredNode, selectedNodeId, posMap, nodes]);
 
   return (
     <>
@@ -108,136 +274,68 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         ref={controlsRef}
         enableDamping
         dampingFactor={0.08}
-        minDistance={8}
-        maxDistance={95}
+        minDistance={6}
+        maxDistance={180}
       />
 
-      {visibleEdges.map((edge, idx) => {
-        const a = posMap.get(edge.from.toLowerCase());
-        const b = posMap.get(edge.to.toLowerCase());
-        if (!a || !b) return null;
-        const p0 = new THREE.Vector3(...a);
-        const p2 = new THREE.Vector3(...b);
-        const mid = p0.clone().add(p2).multiplyScalar(0.5);
-        mid.y += 1.2 + (idx % 3) * 0.5;
-        const curve = new THREE.QuadraticBezierCurve3(p0, mid, p2);
-        const points = curve.getPoints(18).map(v => [v.x, v.y, v.z] as [number, number, number]);
-        const isSelected = selectedEdgeId === edge.id;
-        const isHovered = hoveredEdge === edge.id;
-        const dimmed =
-          focusedNodeIds !== null &&
-          !focusedNodeIds.has(edge.from.toLowerCase()) &&
-          !focusedNodeIds.has(edge.to.toLowerCase());
+      {visibleEdges.length > 0 && (
+        <lineSegments
+          geometry={edgeGeometry}
+          onClick={(e: ThreeEvent<MouseEvent>) => {
+            e.stopPropagation();
+            if (e.index !== undefined) {
+              const edgeIdx = Math.floor(e.index / 2);
+              if (visibleEdges[edgeIdx]) onSelectEdge(visibleEdges[edgeIdx]);
+            }
+          }}
+        >
+          <lineBasicMaterial
+            vertexColors
+            transparent
+            opacity={focusedNodeIds ? 0.3 : nodes.length > 400 ? 0.35 : 0.72}
+          />
+        </lineSegments>
+      )}
 
-        return (
-          <group key={edge.id}>
-            <Line
-              points={points}
-              color={isSelected ? '#d1b782' : isHovered ? '#ede8de' : '#648da3'}
-              lineWidth={isSelected || isHovered ? 2.5 : 1.25}
-              transparent
-              opacity={dimmed ? 0.18 : isSelected || isHovered ? 1 : 0.72}
-            />
-            <mesh
-              position={[mid.x, mid.y, mid.z]}
-              onClick={e => {
-                e.stopPropagation();
-                onSelectEdge(edge);
-              }}
-              onPointerOver={e => {
-                e.stopPropagation();
-                setHoveredEdge(edge.id);
-                document.body.style.cursor = 'pointer';
-              }}
-              onPointerOut={() => {
-                setHoveredEdge(null);
-                document.body.style.cursor = 'auto';
-              }}
-            >
-              <sphereGeometry args={[0.35, 10, 10]} />
-              <meshBasicMaterial
-                color={isSelected ? '#d1b782' : '#79a6bf'}
-                transparent
-                opacity={dimmed ? 0.1 : isSelected || isHovered ? 0.95 : 0.35}
-              />
-            </mesh>
-          </group>
-        );
-      })}
+      {NODE_TYPES.map(type => (
+        <InstancedNodeGroup
+          key={type}
+          items={groupedByType[type]}
+          colorHex={NODE_COLORS[type]}
+          focusedNodeIds={focusedNodeIds}
+          selectedNodeId={selectedNodeId}
+          onSelectNode={onSelectNode}
+          onHoverNode={setHoveredNode}
+        />
+      ))}
 
-      {positionedNodes.map(({node, position}) => {
-        const lower = node.address.toLowerCase();
-        const isSelected = selectedNodeId?.toLowerCase() === lower;
-        const isHovered = hoveredNode === lower;
-        const isFocused = focusedNodeIds?.has(lower) ?? false;
-        const dimmed = focusedNodeIds !== null && !isFocused && !isSelected;
-        const color = NODE_COLORS[node.type];
-        const radius = node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT' ? 0.72 : 0.52;
-        const showLabel =
-          isSelected ||
-          isHovered ||
-          isFocused ||
-          node.type === 'FRAUD_ORIGIN' ||
-          node.type === 'EXCHANGE_EXIT';
-
+      {activeHighlight.slice(0, 24).map(({node, position}) => {
+        const isSelected = selectedNodeId?.toLowerCase() === node.address.toLowerCase();
         return (
           <group key={node.id} position={position}>
-            <mesh
-              onClick={e => {
-                e.stopPropagation();
-                onSelectNode(node);
-              }}
-              onPointerOver={e => {
-                e.stopPropagation();
-                setHoveredNode(lower);
-                document.body.style.cursor = 'pointer';
-              }}
-              onPointerOut={() => {
-                setHoveredNode(null);
-                document.body.style.cursor = 'auto';
-              }}
-            >
-              <sphereGeometry args={[radius, 24, 24]} />
-              <meshStandardMaterial
-                color={isSelected ? '#ede8de' : color}
-                roughness={0.35}
-                metalness={0.15}
-                transparent={dimmed}
-                opacity={dimmed ? 0.25 : 1}
-              />
-            </mesh>
-
-            {(isSelected || isHovered || isFocused) && (
+            {isSelected && (
               <mesh rotation={[Math.PI / 2, 0, 0]}>
-                <ringGeometry args={[radius + 0.16, radius + 0.28, 32]} />
-                <meshBasicMaterial color={isFocused ? '#ede8de' : '#d1b782'} side={THREE.DoubleSide} />
+                <ringGeometry args={[0.9, 1.15, 32]} />
+                <meshBasicMaterial color="#d1b782" side={THREE.DoubleSide} />
               </mesh>
             )}
-
-            {showLabel && (
-              <Html
-                position={[0, radius + 0.55, 0]}
-                center
-                distanceFactor={24}
-                style={{pointerEvents: 'none'}}
+            <Html position={[0, 1.0, 0]} center distanceFactor={28} style={{pointerEvents: 'none'}}>
+              <div
+                style={{
+                  background: 'rgba(17, 19, 24, 0.94)',
+                  border: `1px solid ${isSelected ? '#d1b782' : 'rgba(237,232,222,0.2)'}`,
+                  borderRadius: '4px',
+                  padding: '2px 6px',
+                  color: '#ede8de',
+                  fontSize: '11px',
+                  fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+                  whiteSpace: 'nowrap',
+                }}
               >
-                <div
-                  style={{
-                    background: 'rgba(17, 19, 24, 0.94)',
-                    border: `1px solid ${isSelected ? '#d1b782' : 'rgba(237,232,222,0.2)'}`,
-                    borderRadius: '4px',
-                    padding: '2px 6px',
-                    color: '#ede8de',
-                    fontSize: '11px',
-                    fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  {node.exit ? `${node.exit.name} · ` : node.boundary ? `${node.boundary.kind} · ` : ''}
-                  {short(node.address)}
-                </div>
-              </Html>
-            )}
+                {node.exit ? `${node.exit.name} · ` : node.boundary ? `${node.boundary.kind} · ` : ''}
+                {short(node.address)}
+              </div>
+            </Html>
           </group>
         );
       })}
