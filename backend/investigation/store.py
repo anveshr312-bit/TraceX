@@ -7,7 +7,10 @@ from sqlalchemy import Column, String, Integer, Float, JSON, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 Base = declarative_base()
-_raw_db_url = os.getenv('DATABASE_URL', '').strip()
+_raw_db_url = next(
+    (os.getenv(k, '').strip() for k in ('DATABASE_URL', 'TRACEX_DATABASE_URL', 'TRACEX_POSTGRES_URL', 'POSTGRES_URL') if '://' in os.getenv(k, '')),
+    '',
+)
 if _raw_db_url.startswith('postgres://'):
     _raw_db_url = 'postgresql://' + _raw_db_url[len('postgres://'):]
 if '://' not in _raw_db_url:
