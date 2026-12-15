@@ -59,7 +59,8 @@ def public_query(method, url, params=None, payload=None):
 class Provider:
     def __init__(self, chain, capture, pages=5, deadline=None):
         self.chain, self.capture, self.pages = chain, capture, pages
-        self.deadline = deadline or time.monotonic() + 180
+        slice_secs = int(os.getenv('TRACEX_SLICE_SECONDS', '20' if os.getenv('VERCEL') else '180'))
+        self.deadline = deadline or time.monotonic() + slice_secs
         self.reasons = set()
         self.cache = {}
         self.responses = {}

@@ -183,6 +183,20 @@ def list_cases(user=Depends(current_user), limit: int = 50):
 def get_case(case_id: str, user=Depends(current_user)):
     with Session() as db:
         case = permitted(db, case_id, user)
+        should_run = bool(
+            os.getenv('VERCEL')
+            and case.status == 'queued'
+            and (case.lease_until or 0) <= time.time()
+            and (case.attempts or 0) < 3
+        )
+    if should_run:
+        from backend.investigation.worker import run_one
+        try:
+            run_one()
+        except Exception:
+            pass
+    with Session() as db:
+        case = permitted(db, case_id, user)
         audit(db, case_id, user.username, 'case_viewed', {})
         db.commit()
         return public_case(case)
