@@ -16,6 +16,13 @@ interface ForensicCanvas3DProps {
   onSelectEdge: (edge: GraphEdgeData) => void;
   resetViewTrigger: number;
   onDeselect?: () => void;
+  isPlaying: boolean;
+  playbackSpeed: 0.5 | 1 | 2 | 4;
+  replayTrigger: number;
+  autoCamera: boolean;
+  onUserCameraControl?: () => void;
+  onPlaybackComplete?: () => void;
+  presentationMode?: boolean;
 }
 
 export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
@@ -30,11 +37,18 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
   onSelectEdge,
   resetViewTrigger,
   onDeselect,
+  isPlaying,
+  playbackSpeed,
+  replayTrigger,
+  autoCamera,
+  onUserCameraControl,
+  onPlaybackComplete,
+  presentationMode,
 }) => {
   return (
-    <div className="canvas-3d-frame">
+    <div className={'canvas-3d-frame ' + (presentationMode ? 'presentation' : '')}>
       <Canvas
-        camera={{position: [0, 10, 34], fov: 46}}
+        camera={{position: [0, 12, 34], fov: 46}}
         onPointerMissed={() => onDeselect?.()}
         gl={{
           antialias: true,
@@ -60,6 +74,12 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
             onSelectNode={onSelectNode}
             onSelectEdge={onSelectEdge}
             resetViewTrigger={resetViewTrigger}
+            isPlaying={isPlaying}
+            playbackSpeed={playbackSpeed}
+            replayTrigger={replayTrigger}
+            autoCamera={autoCamera}
+            onUserCameraControl={onUserCameraControl}
+            onPlaybackComplete={onPlaybackComplete}
           />
         </Suspense>
       </Canvas>

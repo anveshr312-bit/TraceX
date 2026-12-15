@@ -1,6 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import * as THREE from 'three';
-import {ThreeEvent, useThree} from '@react-three/fiber';
+import {ThreeEvent, useFrame, useThree} from '@react-three/fiber';
 import {Html, OrbitControls} from '@react-three/drei';
 import type {OrbitControls as OrbitControlsImpl} from 'three-stdlib';
 import {GraphEdgeData, GraphNodeData, NodeType} from '../../utils/mapTraceToGraph';
@@ -16,6 +16,12 @@ interface Scene3DProps {
   onSelectNode: (node: GraphNodeData) => void;
   onSelectEdge: (edge: GraphEdgeData) => void;
   resetViewTrigger: number;
+  isPlaying: boolean;
+  playbackSpeed: 0.5 | 1 | 2 | 4;
+  replayTrigger: number;
+  autoCamera: boolean;
+  onUserCameraControl?: () => void;
+  onPlaybackComplete?: () => void;
 }
 
 const short = (s: string) => (s.length > 18 ? `${s.slice(0, 8)}…${s.slice(-6)}` : s);
@@ -29,89 +35,16 @@ export const NODE_COLORS: Record<NodeType, string> = {
 };
 
 const NODE_TYPES: NodeType[] = ['FRAUD_ORIGIN', 'EXCHANGE_EXIT', 'MIXER', 'PEEL_CHAIN', 'INTERMEDIATE'];
-const GOLDEN_ANGLE = 2.399963229728653;
 
 interface PositionedNode {
   node: GraphNodeData;
   position: [number, number, number];
+  baseRadius: number;
 }
 
-function InstancedNodeGroup({
-  items,
-  colorHex,
-  focusedNodeIds,
-  selectedNodeId,
-  onSelectNode,
-  onHoverNode,
-}: {
-  items: PositionedNode[];
-  colorHex: string;
-  focusedNodeIds: Set<string> | null;
-  selectedNodeId: string | null;
-  onSelectNode: (node: GraphNodeData) => void;
-  onHoverNode: (node: GraphNodeData | null) => void;
-}) {
-  const meshRef = useRef<THREE.InstancedMesh | null>(null);
-
-  useEffect(() => {
-    const mesh = meshRef.current;
-    if (!mesh || items.length === 0) return;
-    const dummy = new THREE.Object3D();
-    const baseColor = new THREE.Color(colorHex);
-    const dimColor = new THREE.Color('#2a2d36');
-    const selectedColor = new THREE.Color('#ede8de');
-
-    items.forEach(({node, position}, idx) => {
-      const lower = node.address.toLowerCase();
-      const isSelected = selectedNodeId?.toLowerCase() === lower;
-      const isFocused = focusedNodeIds === null || focusedNodeIds.has(lower);
-      const radius =
-        node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT'
-          ? 0.72
-          : node.type === 'MIXER'
-          ? 0.56
-          : items.length > 200
-          ? 0.28
-          : 0.44;
-      dummy.position.set(position[0], position[1], position[2]);
-      dummy.scale.setScalar(isSelected ? radius * 1.35 : radius);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(idx, dummy.matrix);
-      mesh.setColorAt(idx, isSelected ? selectedColor : isFocused ? baseColor : dimColor);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    mesh.computeBoundingSphere();
-  }, [items, colorHex, focusedNodeIds, selectedNodeId]);
-
-  if (items.length === 0) return null;
-
-  return (
-    <instancedMesh
-      ref={meshRef}
-      args={[undefined, undefined, items.length]}
-      onClick={(e: ThreeEvent<MouseEvent>) => {
-        e.stopPropagation();
-        if (e.instanceId !== undefined && items[e.instanceId]) {
-          onSelectNode(items[e.instanceId].node);
-        }
-      }}
-      onPointerMove={(e: ThreeEvent<PointerEvent>) => {
-        e.stopPropagation();
-        if (e.instanceId !== undefined && items[e.instanceId]) {
-          onHoverNode(items[e.instanceId].node);
-          document.body.style.cursor = 'pointer';
-        }
-      }}
-      onPointerOut={() => {
-        onHoverNode(null);
-        document.body.style.cursor = 'auto';
-      }}
-    >
-      <sphereGeometry args={[1, 14, 14]} />
-      <meshStandardMaterial roughness={0.35} metalness={0.15} />
-    </instancedMesh>
-  );
+function easeOutCubic(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - c, 3);
 }
 
 export const Scene3D: React.FC<Scene3DProps> = ({
@@ -125,21 +58,52 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   onSelectNode,
   onSelectEdge,
   resetViewTrigger,
+  isPlaying,
+  playbackSpeed,
+  replayTrigger,
+  autoCamera,
+  onUserCameraControl,
+  onPlaybackComplete,
 }) => {
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
   const {camera} = useThree();
   const [hoveredNode, setHoveredNode] = useState<GraphNodeData | null>(null);
 
-  useEffect(() => {
-    const camZ = nodes.length > 400 ? 68 : 34;
-    camera.position.set(0, 12, camZ);
-    if (controlsRef.current) {
-      controlsRef.current.target.set(0, 0, 0);
-      controlsRef.current.update();
-    }
-  }, [resetViewTrigger, camera, nodes.length]);
+  const meshRefs = useRef<Record<NodeType, THREE.InstancedMesh | null>>({
+    FRAUD_ORIGIN: null,
+    EXCHANGE_EXIT: null,
+    MIXER: null,
+    PEEL_CHAIN: null,
+    INTERMEDIATE: null,
+  });
+  const edgeGeomRef = useRef<THREE.BufferGeometry | null>(null);
 
-  const {groupedByType, visibleEdges, posMap, labelNodes} = useMemo(() => {
+  const maxHop = useMemo(
+    () => (edges.length > 0 ? Math.max(...edges.map(e => e.hop_number)) : 0),
+    [edges],
+  );
+
+  // Growth progress: 0 = only Origin, maxHop + 1 = full tree complete
+  const growthRef = useRef<number>(maxHop + 1);
+  const completedNotifiedRef = useRef<boolean>(false);
+
+  // Reset growth to Hop 0 when Replay is triggered
+  useEffect(() => {
+    if (replayTrigger > 0) {
+      growthRef.current = 0.05;
+      completedNotifiedRef.current = false;
+    }
+  }, [replayTrigger]);
+
+  // Snap growth to manual visibleHop when paused
+  useEffect(() => {
+    if (!isPlaying && replayTrigger === 0) {
+      growthRef.current = maxHop + 1;
+    }
+  }, [visibleHop, isPlaying, maxHop, replayTrigger]);
+
+  // Organic hierarchical radial-branching tree layout
+  const {groupedByType, visibleEdges, posMap, labelNodes, treeCenterX, treeSpan} = useMemo(() => {
     const filteredEdges = edges.filter(e => e.hop_number <= visibleHop);
     const activeAddrs = new Set<string>();
     for (const e of filteredEdges) {
@@ -153,6 +117,24 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       return n.hop_number <= visibleHop + 1 && (activeAddrs.size === 0 || activeAddrs.has(n.address.toLowerCase()));
     });
 
+    // Build parent -> children adjacency from earliest hop edge
+    const nodeByAddr = new Map<string, GraphNodeData>();
+    for (const n of visibleNodes) nodeByAddr.set(n.address.toLowerCase(), n);
+
+    const parentOf = new Map<string, string>();
+    const childrenOf = new Map<string, string[]>();
+    for (const e of filteredEdges) {
+      const f = e.from.toLowerCase();
+      const t = e.to.toLowerCase();
+      if (f === t || !nodeByAddr.has(f) || !nodeByAddr.has(t)) continue;
+      if (!parentOf.has(t)) {
+        parentOf.set(t, f);
+        const list = childrenOf.get(f) || [];
+        list.push(t);
+        childrenOf.set(f, list);
+      }
+    }
+
     const byHop = new Map<number, GraphNodeData[]>();
     let maxH = 0;
     for (const n of visibleNodes) {
@@ -163,6 +145,53 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     }
 
     const pos = new Map<string, [number, number, number]>();
+    const angleMap = new Map<string, {theta: number; radius: number}>();
+    const hopSpacing = maxH > 5 ? 9.0 : 8.0;
+
+    // Place Hop 0 at origin [0, 0, 0]
+    for (const root of byHop.get(0) || []) {
+      const l = root.address.toLowerCase();
+      pos.set(l, [0, 0, 0]);
+      angleMap.set(l, {theta: 0, radius: 0});
+    }
+
+    // Place Hop 1..maxH fanning outward from parent angle
+    for (let h = 1; h <= maxH; h++) {
+      const group = byHop.get(h) || [];
+      const x = h * hopSpacing;
+      const total = group.length;
+      const baseR = total > 200 ? 6 + Math.sqrt(total) * 0.75 : 3.2 + Math.sqrt(total) * 1.1;
+
+      // Group by parent so siblings stay together on the branch
+      const siblingsByParent = new Map<string, GraphNodeData[]>();
+      for (const n of group) {
+        const p = parentOf.get(n.address.toLowerCase()) || '';
+        const list = siblingsByParent.get(p) || [];
+        list.push(n);
+        siblingsByParent.set(p, list);
+      }
+
+      let globalIdx = 0;
+      for (const [pAddr, sibs] of siblingsByParent.entries()) {
+        const pInfo = angleMap.get(pAddr);
+        const baseTheta = pInfo ? pInfo.theta : (globalIdx / Math.max(1, total)) * Math.PI * 2;
+        const sector = sibs.length > 40 ? Math.PI * 1.4 : Math.min(Math.PI * 0.75, sibs.length * 0.14);
+
+        sibs.forEach((node, sIdx) => {
+          const offset = sibs.length === 1 ? 0 : ((sIdx / (sibs.length - 1)) - 0.5) * sector;
+          const theta = baseTheta + offset + (globalIdx % 3) * 0.03;
+          const ringTier = total > 200 ? 0.55 + ((globalIdx % 7) / 7) * 0.65 : 0.85 + ((sIdx % 3) * 0.15);
+          const r = baseR * ringTier;
+          const y = Math.sin(theta) * r;
+          const z = Math.cos(theta) * r;
+          const lower = node.address.toLowerCase();
+          pos.set(lower, [x, y, z]);
+          angleMap.set(lower, {theta, radius: r});
+          globalIdx++;
+        });
+      }
+    }
+
     const grouped: Record<NodeType, PositionedNode[]> = {
       FRAUD_ORIGIN: [],
       EXCHANGE_EXIT: [],
@@ -171,34 +200,50 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       INTERMEDIATE: [],
     };
     const labels: PositionedNode[] = [];
-    const hopSpacing = maxH > 5 ? 9.5 : 8.5;
-
-    for (const [h, group] of byHop.entries()) {
-      const x = (h - maxH / 2) * hopSpacing;
-      const count = group.length;
-      const spreadScale = count > 200 ? 0.85 : 1.35;
-      group.forEach((node, idx) => {
-        const r = count <= 1 ? 0 : (1.8 + Math.sqrt(idx + 1) * spreadScale);
-        const theta = idx * GOLDEN_ANGLE;
-        const y = count <= 1 ? 0 : Math.sin(theta) * r;
-        const z = count <= 1 ? 0 : Math.cos(theta) * r;
-        const p: [number, number, number] = [x, y, z];
-        pos.set(node.address.toLowerCase(), p);
-        const item = {node, position: p};
-        grouped[node.type].push(item);
-        if (node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT') {
-          labels.push(item);
-        }
-      });
+    for (const node of visibleNodes) {
+      const p = pos.get(node.address.toLowerCase());
+      if (!p) continue;
+      const baseRadius =
+        node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT'
+          ? 0.72
+          : node.type === 'MIXER'
+          ? 0.54
+          : visibleNodes.length > 300
+          ? 0.26
+          : 0.42;
+      const item = {node, position: p, baseRadius};
+      grouped[node.type].push(item);
+      if (node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT') {
+        labels.push(item);
+      }
     }
 
     const keptEdges = filteredEdges.filter(
       e => pos.has(e.from.toLowerCase()) && pos.has(e.to.toLowerCase()),
     );
 
-    return {groupedByType: grouped, visibleEdges: keptEdges, posMap: pos, labelNodes: labels};
+    const centerX = (maxH * hopSpacing) / 2;
+    const span = Math.max(30, maxH * hopSpacing + 28);
+    return {
+      groupedByType: grouped,
+      visibleEdges: keptEdges,
+      posMap: pos,
+      labelNodes: labels,
+      treeCenterX: centerX,
+      treeSpan: span,
+    };
   }, [nodes, edges, hiddenNodeTypes, visibleHop]);
 
+  // Reset camera cleanly on Recenter
+  useEffect(() => {
+    camera.position.set(treeCenterX, 14, treeSpan * 0.95);
+    if (controlsRef.current) {
+      controlsRef.current.target.set(treeCenterX, 0, 0);
+      controlsRef.current.update();
+    }
+  }, [resetViewTrigger, camera, treeCenterX, treeSpan]);
+
+  // Pre-allocate edge BufferGeometry
   const edgeGeometry = useMemo(() => {
     const geom = new THREE.BufferGeometry();
     const count = visibleEdges.length;
@@ -213,7 +258,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     const cMid = new THREE.Color('#648da3');
     const cEnd = new THREE.Color('#4cc38a');
     const cSel = new THREE.Color('#ede8de');
-    const maxHop = Math.max(1, visibleHop);
+    const denom = Math.max(1, maxHop);
 
     visibleEdges.forEach((edge, i) => {
       const a = posMap.get(edge.from.toLowerCase())!;
@@ -227,7 +272,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       positions[off + 5] = b[2];
 
       const isSel = selectedEdgeId === edge.id;
-      const t = Math.min(1, Math.max(0, edge.hop_number / maxHop));
+      const t = Math.min(1, Math.max(0, edge.hop_number / denom));
       const col = isSel
         ? cSel
         : t < 0.5
@@ -246,7 +291,114 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geom.computeBoundingSphere();
     return geom;
-  }, [visibleEdges, posMap, visibleHop, selectedEdgeId]);
+  }, [visibleEdges, posMap, maxHop, selectedEdgeId]);
+
+  useEffect(() => {
+    edgeGeomRef.current = edgeGeometry;
+  }, [edgeGeometry]);
+
+  // Update InstancedMesh colors when selection/focus changes
+  useEffect(() => {
+    const dimColor = new THREE.Color('#2a2d36');
+    const selectedColor = new THREE.Color('#ede8de');
+    for (const type of NODE_TYPES) {
+      const mesh = meshRefs.current[type];
+      const items = groupedByType[type];
+      if (!mesh || items.length === 0) continue;
+      const baseColor = new THREE.Color(NODE_COLORS[type]);
+      items.forEach(({node}, idx) => {
+        const lower = node.address.toLowerCase();
+        const isSelected = selectedNodeId?.toLowerCase() === lower;
+        const isFocused = focusedNodeIds === null || focusedNodeIds.has(lower);
+        mesh.setColorAt(idx, isSelected ? selectedColor : isFocused ? baseColor : dimColor);
+      });
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }, [groupedByType, focusedNodeIds, selectedNodeId]);
+
+  // 60 FPS GPU animation loop: progressive edges, pop-in nodes, and Auto-Camera choreography
+  const dummyObj = useMemo(() => new THREE.Object3D(), []);
+  const targetCamPos = useMemo(() => new THREE.Vector3(), []);
+  const targetLookAt = useMemo(() => new THREE.Vector3(), []);
+
+  useFrame((state, delta) => {
+    if (isPlaying) {
+      growthRef.current = Math.min(maxHop + 1.2, growthRef.current + delta * playbackSpeed * 0.85);
+      if (growthRef.current >= maxHop + 1.15 && !completedNotifiedRef.current) {
+        completedNotifiedRef.current = true;
+        onPlaybackComplete?.();
+      }
+    }
+
+    const p = growthRef.current;
+    const pulse = isPlaying ? 1 + 0.1 * Math.sin(state.clock.elapsedTime * 4) : 1;
+
+    // Animate nodes
+    for (const type of NODE_TYPES) {
+      const mesh = meshRefs.current[type];
+      const items = groupedByType[type];
+      if (!mesh || items.length === 0) continue;
+      for (let idx = 0; idx < items.length; idx++) {
+        const {node, position, baseRadius} = items[idx];
+        const lower = node.address.toLowerCase();
+        const isSelected = selectedNodeId?.toLowerCase() === lower;
+        let scale = 0;
+        if (node.hop_number === 0) {
+          scale = baseRadius * pulse;
+        } else {
+          const t = (p - (node.hop_number - 0.35)) / 0.45;
+          scale = t <= 0 ? 0.0001 : baseRadius * easeOutCubic(t);
+        }
+        if (isSelected && scale > 0.01) scale *= 1.35;
+        dummyObj.position.set(position[0], position[1], position[2]);
+        dummyObj.scale.setScalar(scale);
+        dummyObj.updateMatrix();
+        mesh.setMatrixAt(idx, dummyObj.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // Animate edges extending smoothly from parent -> child
+    const geom = edgeGeomRef.current;
+    if (geom && visibleEdges.length > 0) {
+      const posAttr = geom.getAttribute('position') as THREE.BufferAttribute;
+      const arr = posAttr.array as Float32Array;
+      for (let i = 0; i < visibleEdges.length; i++) {
+        const edge = visibleEdges[i];
+        const a = posMap.get(edge.from.toLowerCase())!;
+        const b = posMap.get(edge.to.toLowerCase())!;
+        const edgeT = easeOutCubic((p - edge.hop_number) / 0.55);
+        const off = i * 6;
+        arr[off] = a[0];
+        arr[off + 1] = a[1];
+        arr[off + 2] = a[2];
+        arr[off + 3] = a[0] + (b[0] - a[0]) * edgeT;
+        arr[off + 4] = a[1] + (b[1] - a[1]) * edgeT;
+        arr[off + 5] = a[2] + (b[2] - a[2]) * edgeT;
+      }
+      posAttr.needsUpdate = true;
+    }
+
+    // Auto-Camera choreography: Hop 0 zoom in -> frontier tracking -> final full-tree zoom out
+    if (autoCamera && isPlaying && controlsRef.current) {
+      const hopSpacing = maxHop > 5 ? 9.0 : 8.0;
+      if (p < 0.7) {
+        targetLookAt.set(0, 0, 0);
+        targetCamPos.set(-4, 4, 14);
+      } else if (p < maxHop + 0.6) {
+        const activeX = Math.min(maxHop, p) * hopSpacing;
+        targetLookAt.set(activeX * 0.72, 0, 0);
+        targetCamPos.set(activeX * 0.55 - 8, 10 + p * 1.6, 22 + p * 4.5);
+      } else {
+        targetLookAt.set(treeCenterX, 0, 0);
+        targetCamPos.set(treeCenterX, 16, treeSpan * 0.98);
+      }
+      const lerpAlpha = Math.min(1, delta * 2.5);
+      camera.position.lerp(targetCamPos, lerpAlpha);
+      controlsRef.current.target.lerp(targetLookAt, lerpAlpha);
+      controlsRef.current.update();
+    }
+  });
 
   const activeHighlight = useMemo(() => {
     const out: PositionedNode[] = [...labelNodes];
@@ -254,7 +406,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
     if (hoveredNode) {
       const p = posMap.get(hoveredNode.address.toLowerCase());
       if (p && !seen.has(hoveredNode.address.toLowerCase())) {
-        out.push({node: hoveredNode, position: p});
+        out.push({node: hoveredNode, position: p, baseRadius: 0.5});
         seen.add(hoveredNode.address.toLowerCase());
       }
     }
@@ -262,7 +414,7 @@ export const Scene3D: React.FC<Scene3DProps> = ({
       const p = posMap.get(selectedNodeId.toLowerCase());
       const found = nodes.find(n => n.address.toLowerCase() === selectedNodeId.toLowerCase());
       if (p && found && !seen.has(selectedNodeId.toLowerCase())) {
-        out.push({node: found, position: p});
+        out.push({node: found, position: p, baseRadius: 0.5});
       }
     }
     return out;
@@ -275,7 +427,8 @@ export const Scene3D: React.FC<Scene3DProps> = ({
         enableDamping
         dampingFactor={0.08}
         minDistance={6}
-        maxDistance={180}
+        maxDistance={220}
+        onStart={() => onUserCameraControl?.()}
       />
 
       {visibleEdges.length > 0 && (
@@ -292,22 +445,44 @@ export const Scene3D: React.FC<Scene3DProps> = ({
           <lineBasicMaterial
             vertexColors
             transparent
-            opacity={focusedNodeIds ? 0.3 : nodes.length > 400 ? 0.35 : 0.72}
+            opacity={focusedNodeIds ? 0.3 : nodes.length > 400 ? 0.38 : 0.76}
           />
         </lineSegments>
       )}
 
-      {NODE_TYPES.map(type => (
-        <InstancedNodeGroup
-          key={type}
-          items={groupedByType[type]}
-          colorHex={NODE_COLORS[type]}
-          focusedNodeIds={focusedNodeIds}
-          selectedNodeId={selectedNodeId}
-          onSelectNode={onSelectNode}
-          onHoverNode={setHoveredNode}
-        />
-      ))}
+      {NODE_TYPES.map(type => {
+        const items = groupedByType[type];
+        if (items.length === 0) return null;
+        return (
+          <instancedMesh
+            key={type}
+            ref={el => {
+              meshRefs.current[type] = el;
+            }}
+            args={[undefined, undefined, items.length]}
+            onClick={(e: ThreeEvent<MouseEvent>) => {
+              e.stopPropagation();
+              if (e.instanceId !== undefined && items[e.instanceId]) {
+                onSelectNode(items[e.instanceId].node);
+              }
+            }}
+            onPointerMove={(e: ThreeEvent<PointerEvent>) => {
+              e.stopPropagation();
+              if (e.instanceId !== undefined && items[e.instanceId]) {
+                setHoveredNode(items[e.instanceId].node);
+                document.body.style.cursor = 'pointer';
+              }
+            }}
+            onPointerOut={() => {
+              setHoveredNode(null);
+              document.body.style.cursor = 'auto';
+            }}
+          >
+            <sphereGeometry args={[1, 14, 14]} />
+            <meshStandardMaterial roughness={0.35} metalness={0.15} />
+          </instancedMesh>
+        );
+      })}
 
       {activeHighlight.slice(0, 24).map(({node, position}) => {
         const isSelected = selectedNodeId?.toLowerCase() === node.address.toLowerCase();

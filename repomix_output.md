@@ -128,269 +128,6 @@ vercel.json
 
 # Files
 
-## File: backend/investigation/tests/test_demo_scam.py
-````python
-from backend.investigation.demo_scam_generator import generate_top_tier_scam
-from backend.investigation.engine import analyze
-
-
-def test_top_tier_scam_generator_scale_and_schema():
-    captured = []
-
-    def capture(record):
-        eid = f'ev-{len(captured)}'
-        captured.append(record)
-        return eid
-
-    result = generate_top_tier_scam(capture, '0x' + 'a' * 64, 'ETH')
-
-    assert result['mode'] == 'DEMONSTRATION'
-    assert len(result['nodes']) >= 1500
-    assert len(result['edges']) >= 3500
-    assert len(result['findings']) >= 10
-    assert len(result['boundaries']) >= 2
-    assert len(result['exits']) >= 2
-    assert len(result['stopped_branches']) >= 2
-    assert all(e['mode'] == 'DEMONSTRATION' and e['classification'] == 'simulated_transfer' for e in result['edges'])
-    # Verify engine.analyze() runs cleanly on all generated edges
-    all_findings = analyze(result['edges'])
-    assert len(all_findings) >= 10
-````
-
-## File: backend/investigation/demo_scam_generator.py
-````python
-"""Deterministic large-scale scam topology generator for DEMONSTRATION mode only."""
-import hashlib
-import random
-from backend.investigation.engine import VERSION, amount, analyze
-
-
-def _addr(seed: str) -> str:
-    return '0x' + hashlib.sha256(f'demo-addr:{seed}'.encode()).hexdigest()[:40]
-
-
-def _tx(seed: str) -> str:
-    return '0x' + hashlib.sha256(f'demo-tx:{seed}'.encode()).hexdigest()
-
-
-def generate_top_tier_scam(capture, tx_hash: str, chain: str = 'ETH') -> dict:
-    """Build a deterministic 2,000+ wallet, 4,000+ edge DEMONSTRATION laundering graph."""
-    rng = random.Random(20261216)
-    asset = '0xdac17f958d2ee523a2206206994597c13d831ec7'
-    decimals = 6
-    principal_raw = 4_850_000 * (10 ** decimals)  # 4,850,000 USDT
-    base_ts = 1730000000
-    base_block = 21_100_000
-
-    victim = _addr('victim-0')
-    drainer = _addr('syndicate-drainer-hub')
-
-    stage_evidence: dict[int, str] = {}
-    for h in range(0, 9):
-        stage_evidence[h] = capture({
-            'mode': 'DEMONSTRATION',
-            'classification': 'simulated_transfer',
-            'stage': f'hop_{h}',
-            'note': 'Synthetic industrial approval-phishing topology; no real-world attribution.',
-        })
-
-    edges: list[dict] = []
-    nodes: set[str] = {victim, drainer}
-    tx_counter = 0
-
-    def add_edge(sender: str, recipient: str, raw_val: int, hop: int, dt: int) -> None:
-        nonlocal tx_counter
-        tx_counter += 1
-        nodes.add(sender)
-        nodes.add(recipient)
-        ts = base_ts + dt
-        blk = base_block + (dt // 12)
-        h = tx_hash if hop == 0 else _tx(f'{hop}:{tx_counter}')
-        eid = stage_evidence[hop]
-        raw_s = str(max(1, raw_val))
-        edges.append({
-            'id': f'DEMO:scam:{hop}:{tx_counter}',
-            'tx_hash': h,
-            'event_index': 0 if hop == 0 else tx_counter % 5,
-            'chain': chain,
-            'from': sender,
-            'to': recipient,
-            'raw_amount': raw_s,
-            'attributed_raw': raw_s,
-            'decimals': decimals,
-            'asset': asset,
-            'block': blk,
-            'timestamp': ts,
-            'order': [blk, tx_counter, 0],
-            'hop_number': hop,
-            'evidence_id': eid,
-            'mode': 'DEMONSTRATION',
-            'classification': 'simulated_transfer',
-            'amount': amount(raw_s, decimals),
-            'attribution': 'tracked_funds_first_upper_bound',
-        })
-
-    # Hop 0: Victim -> Drainer Hub
-    add_edge(victim, drainer, principal_raw, 0, 0)
-
-    # Hop 1: Rapid fan-out into 45 primary mule branches
-    mule_count = 45
-    mules = [_addr(f'mule-1-{i}') for i in range(mule_count)]
-    per_mule = principal_raw // mule_count
-    for i, m in enumerate(mules):
-        add_edge(drainer, m, per_mule, 1, 60 + i * 3)
-
-    # Hop 2: Automated peel chains (85% forward / 15% peeled off to secondary wallets)
-    hop2_forward: list[tuple[str, int]] = []
-    for i, m in enumerate(mules):
-        peel_a = _addr(f'peel-2a-{i}')
-        peel_b = _addr(f'peel-2b-{i}')
-        fwd_val = (per_mule * 85) // 100
-        peel_val = per_mule - fwd_val
-        add_edge(m, peel_a, fwd_val, 2, 210 + i * 4)
-        add_edge(m, peel_b, peel_val, 2, 230 + i * 4)
-        hop2_forward.append((peel_a, fwd_val))
-
-    # Hop 3-4: Shared relayer & Sybil layering (~1,600 fresh intermediary addresses)
-    relayers = [_addr(f'relayer-3-{i}') for i in range(18)]
-    relayer_totals = [0] * len(relayers)
-    for i, (src, val) in enumerate(hop2_forward):
-        r_idx = i % len(relayers)
-        add_edge(src, relayers[r_idx], val, 3, 500 + i * 5)
-        relayer_totals[r_idx] += val
-
-    sybil_nodes: list[tuple[str, int]] = []
-    sybil_idx = 0
-    for r_idx, relayer in enumerate(relayers):
-        fan = 85  # 18 * 85 = 1,530 Sybil addresses
-        chunk = relayer_totals[r_idx] // fan
-        for j in range(fan):
-            syb = _addr(f'sybil-4-{sybil_idx}')
-            sybil_idx += 1
-            add_edge(relayer, syb, chunk, 4, 900 + sybil_idx)
-            sybil_nodes.append((syb, chunk))
-
-    # Hop 5: Protocol boundaries (mixers/bridges) + reconsolidation into 18 aggregation hubs
-    boundary_specs = [
-        (_addr('boundary-mixer-1'), 'MIXER', 'https://example.invalid/demo-mixer-1'),
-        (_addr('boundary-mixer-2'), 'MIXER', 'https://example.invalid/demo-mixer-2'),
-        (_addr('boundary-bridge-1'), 'BRIDGE', 'https://example.invalid/demo-bridge-1'),
-        (_addr('boundary-bridge-2'), 'BRIDGE', 'https://example.invalid/demo-bridge-2'),
-    ]
-    boundaries = [
-        {'address': addr, 'kind': kind, 'source': src, 'status': 'unresolved'}
-        for addr, kind, src in boundary_specs
-    ]
-    stopped_branches = [
-        {
-            'address': addr,
-            'code': 'protocol_boundary',
-            'explanation': f'Simulated {kind.lower()} boundary; protocol-specific proof required.',
-            'event_id': stage_evidence[5],
-        }
-        for addr, kind, _ in boundary_specs
-    ]
-
-    agg_hubs = [_addr(f'agg-5-{i}') for i in range(18)]
-    agg_totals = [0] * len(agg_hubs)
-    for i, (syb, val) in enumerate(sybil_nodes):
-        if i < 40:
-            b_addr = boundary_specs[i % len(boundary_specs)][0]
-            add_edge(syb, b_addr, val, 5, 2800 + i * 2)
-        else:
-            hub_idx = i % len(agg_hubs)
-            add_edge(syb, agg_hubs[hub_idx], val, 5, 2800 + i * 2)
-            agg_totals[hub_idx] += val
-            if i % 7 == 0:
-                # Repeated counterparty / split movement for realism
-                alt_hub = agg_hubs[(hub_idx + 1) % len(agg_hubs)]
-                add_edge(syb, alt_hub, max(1, val // 10), 5, 2850 + i * 2)
-
-    # Hop 6: Secondary layering into 360 consolidation wallets
-    consolidation_wallets: list[tuple[str, int]] = []
-    c_idx = 0
-    for h_idx, hub in enumerate(agg_hubs):
-        sub = 20  # 18 * 20 = 360 wallets
-        sub_val = agg_totals[h_idx] // sub
-        for _ in range(sub):
-            cw = _addr(f'cons-6-{c_idx}')
-            c_idx += 1
-            add_edge(hub, cw, sub_val, 6, 6200 + c_idx * 2)
-            consolidation_wallets.append((cw, sub_val))
-
-    # Hop 7-8: Final off-ramp routing into 6 simulated VASP deposit addresses
-    vasp_specs = [
-        (_addr('vasp-exit-1'), 'Simulated Offshore VASP A (Demo)'),
-        (_addr('vasp-exit-2'), 'Simulated Offshore VASP B (Demo)'),
-        (_addr('vasp-exit-3'), 'Simulated OTC Desk C (Demo)'),
-        (_addr('vasp-exit-4'), 'Simulated Exchange Hot Wallet D (Demo)'),
-        (_addr('vasp-exit-5'), 'Simulated P2P Broker E (Demo)'),
-        (_addr('vasp-exit-6'), 'Simulated Custodial Off-Ramp F (Demo)'),
-    ]
-    exits = [
-        {
-            'id': f'DEMO:{chain}:{addr}',
-            'chain': chain,
-            'address': addr,
-            'name': name,
-            'kind': 'EXCHANGE',
-            'source': 'https://example.invalid/demo-vasp-fixture',
-            'verified_at': '2026-01-01',
-            'classification': 'simulated_attribution',
-            'customer_identity': 'simulated / not established',
-            'account_balance': None,
-            'details': {'status': 'demonstration_fixture', 'jurisdiction': 'Simulated'},
-        }
-        for addr, name in vasp_specs
-    ]
-
-    for i, (cw, val) in enumerate(consolidation_wallets):
-        deposit_proxy = _addr(f'deposit-7-{i}')
-        vasp_addr = vasp_specs[i % len(vasp_specs)][0]
-        add_edge(cw, deposit_proxy, val, 7, 7500 + i * 3)
-        add_edge(deposit_proxy, vasp_addr, val, 8, 7600 + i * 3)
-
-    findings = analyze(edges)
-    # Keep findings bounded to top 120 most significant entries so UI & JSON stay snappy
-    if len(findings) > 120:
-        findings = findings[:120]
-
-    return {
-        'version': VERSION,
-        'mode': 'DEMONSTRATION',
-        'chain': chain,
-        'asset': asset,
-        'principal_raw': str(principal_raw),
-        'decimals': decimals,
-        'incident': {
-            'id': edges[0]['id'],
-            'tx_hash': tx_hash,
-            'from': victim,
-            'to': drainer,
-            'asset': asset,
-            'decimals': decimals,
-            'raw_amount': str(principal_raw),
-            'timestamp': base_ts,
-        },
-        'nodes': sorted(nodes),
-        'edges': edges,
-        'findings': findings,
-        'exits': exits,
-        'boundaries': boundaries,
-        'coverage': 'complete_within_scope',
-        'stopped_branches': stopped_branches,
-        'limitations': [
-            'DEMONSTRATION fixture: simulated 8-hop industrial approval-phishing topology; no real chain evidence or real VASP attribution.'
-        ],
-        'attribution_method': 'tracked_funds_first_upper_bound',
-        'attribution_explanation': (
-            'Simulated multi-stage laundering topology (4,850,000 USDT across 8 hops). '
-            'Every edge is tagged mode=DEMONSTRATION and classification=simulated_transfer.'
-        ),
-        'remaining_attributed_raw': {},
-    }
-````
-
 ## File: backend/investigation/tests/conftest.py
 ````python
 import os
@@ -794,6 +531,35 @@ def test_yielded_trace_allows_another_case_to_run(monkeypatch):
     with Session() as db:
         assert db.get(Case,first).status=='partial'
         assert len(db.get(Case,first).result['edges'])==2
+````
+
+## File: backend/investigation/tests/test_demo_scam.py
+````python
+from backend.investigation.demo_scam_generator import generate_top_tier_scam
+from backend.investigation.engine import analyze
+
+
+def test_top_tier_scam_generator_scale_and_schema():
+    captured = []
+
+    def capture(record):
+        eid = f'ev-{len(captured)}'
+        captured.append(record)
+        return eid
+
+    result = generate_top_tier_scam(capture, '0x' + 'a' * 64, 'ETH')
+
+    assert result['mode'] == 'DEMONSTRATION'
+    assert len(result['nodes']) >= 1500
+    assert len(result['edges']) >= 3500
+    assert len(result['findings']) >= 10
+    assert len(result['boundaries']) >= 2
+    assert len(result['exits']) >= 2
+    assert len(result['stopped_branches']) >= 2
+    assert all(e['mode'] == 'DEMONSTRATION' and e['classification'] == 'simulated_transfer' for e in result['edges'])
+    # Verify engine.analyze() runs cleanly on all generated edges
+    all_findings = analyze(result['edges'])
+    assert len(all_findings) >= 10
 ````
 
 ## File: backend/investigation/tests/test_invariants.py
@@ -1419,6 +1185,240 @@ def cctp_v1_link(source_receipt, destination_receipt, source_config, destination
     return {'status':'unresolved','reason':'No matching CCTP v1 message at the configured verified transmitters'}
 ````
 
+## File: backend/investigation/demo_scam_generator.py
+````python
+"""Deterministic large-scale scam topology generator for DEMONSTRATION mode only."""
+import hashlib
+import random
+from backend.investigation.engine import VERSION, amount, analyze
+
+
+def _addr(seed: str) -> str:
+    return '0x' + hashlib.sha256(f'demo-addr:{seed}'.encode()).hexdigest()[:40]
+
+
+def _tx(seed: str) -> str:
+    return '0x' + hashlib.sha256(f'demo-tx:{seed}'.encode()).hexdigest()
+
+
+def generate_top_tier_scam(capture, tx_hash: str, chain: str = 'ETH') -> dict:
+    """Build a deterministic 2,000+ wallet, 4,000+ edge DEMONSTRATION laundering graph."""
+    rng = random.Random(20261216)
+    asset = '0xdac17f958d2ee523a2206206994597c13d831ec7'
+    decimals = 6
+    principal_raw = 4_850_000 * (10 ** decimals)  # 4,850,000 USDT
+    base_ts = 1730000000
+    base_block = 21_100_000
+
+    victim = _addr('victim-0')
+    drainer = _addr('syndicate-drainer-hub')
+
+    stage_evidence: dict[int, str] = {}
+    for h in range(0, 9):
+        stage_evidence[h] = capture({
+            'mode': 'DEMONSTRATION',
+            'classification': 'simulated_transfer',
+            'stage': f'hop_{h}',
+            'note': 'Synthetic industrial approval-phishing topology; no real-world attribution.',
+        })
+
+    edges: list[dict] = []
+    nodes: set[str] = {victim, drainer}
+    tx_counter = 0
+
+    def add_edge(sender: str, recipient: str, raw_val: int, hop: int, dt: int) -> None:
+        nonlocal tx_counter
+        tx_counter += 1
+        nodes.add(sender)
+        nodes.add(recipient)
+        ts = base_ts + dt
+        blk = base_block + (dt // 12)
+        h = tx_hash if hop == 0 else _tx(f'{hop}:{tx_counter}')
+        eid = stage_evidence[hop]
+        raw_s = str(max(1, raw_val))
+        edges.append({
+            'id': f'DEMO:scam:{hop}:{tx_counter}',
+            'tx_hash': h,
+            'event_index': 0 if hop == 0 else tx_counter % 5,
+            'chain': chain,
+            'from': sender,
+            'to': recipient,
+            'raw_amount': raw_s,
+            'attributed_raw': raw_s,
+            'decimals': decimals,
+            'asset': asset,
+            'block': blk,
+            'timestamp': ts,
+            'order': [blk, tx_counter, 0],
+            'hop_number': hop,
+            'evidence_id': eid,
+            'mode': 'DEMONSTRATION',
+            'classification': 'simulated_transfer',
+            'amount': amount(raw_s, decimals),
+            'attribution': 'tracked_funds_first_upper_bound',
+        })
+
+    # Hop 0: Victim -> Drainer Hub
+    add_edge(victim, drainer, principal_raw, 0, 0)
+
+    # Hop 1: Rapid fan-out into 45 primary mule branches
+    mule_count = 45
+    mules = [_addr(f'mule-1-{i}') for i in range(mule_count)]
+    per_mule = principal_raw // mule_count
+    for i, m in enumerate(mules):
+        add_edge(drainer, m, per_mule, 1, 60 + i * 3)
+
+    # Hop 2: Automated peel chains (85% forward / 15% peeled off to secondary wallets)
+    hop2_forward: list[tuple[str, int]] = []
+    for i, m in enumerate(mules):
+        peel_a = _addr(f'peel-2a-{i}')
+        peel_b = _addr(f'peel-2b-{i}')
+        fwd_val = (per_mule * 85) // 100
+        peel_val = per_mule - fwd_val
+        add_edge(m, peel_a, fwd_val, 2, 210 + i * 4)
+        add_edge(m, peel_b, peel_val, 2, 230 + i * 4)
+        hop2_forward.append((peel_a, fwd_val))
+
+    # Hop 3-4: Shared relayer & Sybil layering (~1,600 fresh intermediary addresses)
+    relayers = [_addr(f'relayer-3-{i}') for i in range(18)]
+    relayer_totals = [0] * len(relayers)
+    for i, (src, val) in enumerate(hop2_forward):
+        r_idx = i % len(relayers)
+        add_edge(src, relayers[r_idx], val, 3, 500 + i * 5)
+        relayer_totals[r_idx] += val
+
+    sybil_nodes: list[tuple[str, int]] = []
+    sybil_idx = 0
+    for r_idx, relayer in enumerate(relayers):
+        fan = 85  # 18 * 85 = 1,530 Sybil addresses
+        chunk = relayer_totals[r_idx] // fan
+        for j in range(fan):
+            syb = _addr(f'sybil-4-{sybil_idx}')
+            sybil_idx += 1
+            add_edge(relayer, syb, chunk, 4, 900 + sybil_idx)
+            sybil_nodes.append((syb, chunk))
+
+    # Hop 5: Protocol boundaries (mixers/bridges) + reconsolidation into 18 aggregation hubs
+    boundary_specs = [
+        (_addr('boundary-mixer-1'), 'MIXER', 'https://example.invalid/demo-mixer-1'),
+        (_addr('boundary-mixer-2'), 'MIXER', 'https://example.invalid/demo-mixer-2'),
+        (_addr('boundary-bridge-1'), 'BRIDGE', 'https://example.invalid/demo-bridge-1'),
+        (_addr('boundary-bridge-2'), 'BRIDGE', 'https://example.invalid/demo-bridge-2'),
+    ]
+    boundaries = [
+        {'address': addr, 'kind': kind, 'source': src, 'status': 'unresolved'}
+        for addr, kind, src in boundary_specs
+    ]
+    stopped_branches = [
+        {
+            'address': addr,
+            'code': 'protocol_boundary',
+            'explanation': f'Simulated {kind.lower()} boundary; protocol-specific proof required.',
+            'event_id': stage_evidence[5],
+        }
+        for addr, kind, _ in boundary_specs
+    ]
+
+    agg_hubs = [_addr(f'agg-5-{i}') for i in range(18)]
+    agg_totals = [0] * len(agg_hubs)
+    for i, (syb, val) in enumerate(sybil_nodes):
+        if i < 40:
+            b_addr = boundary_specs[i % len(boundary_specs)][0]
+            add_edge(syb, b_addr, val, 5, 2800 + i * 2)
+        else:
+            hub_idx = i % len(agg_hubs)
+            add_edge(syb, agg_hubs[hub_idx], val, 5, 2800 + i * 2)
+            agg_totals[hub_idx] += val
+            if i % 7 == 0:
+                # Repeated counterparty / split movement for realism
+                alt_hub = agg_hubs[(hub_idx + 1) % len(agg_hubs)]
+                add_edge(syb, alt_hub, max(1, val // 10), 5, 2850 + i * 2)
+
+    # Hop 6: Secondary layering into 360 consolidation wallets
+    consolidation_wallets: list[tuple[str, int]] = []
+    c_idx = 0
+    for h_idx, hub in enumerate(agg_hubs):
+        sub = 20  # 18 * 20 = 360 wallets
+        sub_val = agg_totals[h_idx] // sub
+        for _ in range(sub):
+            cw = _addr(f'cons-6-{c_idx}')
+            c_idx += 1
+            add_edge(hub, cw, sub_val, 6, 6200 + c_idx * 2)
+            consolidation_wallets.append((cw, sub_val))
+
+    # Hop 7-8: Final off-ramp routing into 6 simulated VASP deposit addresses
+    vasp_specs = [
+        (_addr('vasp-exit-1'), 'Simulated Offshore VASP A (Demo)'),
+        (_addr('vasp-exit-2'), 'Simulated Offshore VASP B (Demo)'),
+        (_addr('vasp-exit-3'), 'Simulated OTC Desk C (Demo)'),
+        (_addr('vasp-exit-4'), 'Simulated Exchange Hot Wallet D (Demo)'),
+        (_addr('vasp-exit-5'), 'Simulated P2P Broker E (Demo)'),
+        (_addr('vasp-exit-6'), 'Simulated Custodial Off-Ramp F (Demo)'),
+    ]
+    exits = [
+        {
+            'id': f'DEMO:{chain}:{addr}',
+            'chain': chain,
+            'address': addr,
+            'name': name,
+            'kind': 'EXCHANGE',
+            'source': 'https://example.invalid/demo-vasp-fixture',
+            'verified_at': '2026-01-01',
+            'classification': 'simulated_attribution',
+            'customer_identity': 'simulated / not established',
+            'account_balance': None,
+            'details': {'status': 'demonstration_fixture', 'jurisdiction': 'Simulated'},
+        }
+        for addr, name in vasp_specs
+    ]
+
+    for i, (cw, val) in enumerate(consolidation_wallets):
+        deposit_proxy = _addr(f'deposit-7-{i}')
+        vasp_addr = vasp_specs[i % len(vasp_specs)][0]
+        add_edge(cw, deposit_proxy, val, 7, 7500 + i * 3)
+        add_edge(deposit_proxy, vasp_addr, val, 8, 7600 + i * 3)
+
+    findings = analyze(edges)
+    # Keep findings bounded to top 120 most significant entries so UI & JSON stay snappy
+    if len(findings) > 120:
+        findings = findings[:120]
+
+    return {
+        'version': VERSION,
+        'mode': 'DEMONSTRATION',
+        'chain': chain,
+        'asset': asset,
+        'principal_raw': str(principal_raw),
+        'decimals': decimals,
+        'incident': {
+            'id': edges[0]['id'],
+            'tx_hash': tx_hash,
+            'from': victim,
+            'to': drainer,
+            'asset': asset,
+            'decimals': decimals,
+            'raw_amount': str(principal_raw),
+            'timestamp': base_ts,
+        },
+        'nodes': sorted(nodes),
+        'edges': edges,
+        'findings': findings,
+        'exits': exits,
+        'boundaries': boundaries,
+        'coverage': 'complete_within_scope',
+        'stopped_branches': stopped_branches,
+        'limitations': [
+            'DEMONSTRATION fixture: simulated 8-hop industrial approval-phishing topology; no real chain evidence or real VASP attribution.'
+        ],
+        'attribution_method': 'tracked_funds_first_upper_bound',
+        'attribution_explanation': (
+            'Simulated multi-stage laundering topology (4,850,000 USDT across 8 hops). '
+            'Every edge is tagged mode=DEMONSTRATION and classification=simulated_transfer.'
+        ),
+        'remaining_attributed_raw': {},
+    }
+````
+
 ## File: backend/investigation/discovery.py
 ````python
 """Explain reached VASPs from persisted, causally allocated transfers."""
@@ -1840,40 +1840,6 @@ def discover(payload, provider):
     return sorted(candidates,key=lambda e:(e['reported_amount_matches'] is False,abs(e['timestamp']-payload.incident_timestamp),e['id'])),sorted(set(limitations)|provider.reasons)
 ````
 
-## File: backend/investigation/models.py
-````python
-from typing import Literal
-from pydantic import BaseModel, Field, model_validator
-
-class CreateCase(BaseModel):
-    reference: str = Field(min_length=1, max_length=160)
-    mode: Literal['INVESTIGATION', 'DEMONSTRATION'] = 'INVESTIGATION'
-    chain: Literal['ETH', 'POLYGON', 'BSC', 'TRON'] = 'ETH'
-    tx_hash: str = Field(pattern=r'^(0x)?[a-fA-F0-9]{64}$')
-    event_index: int = Field(default=-1, ge=-1)
-    max_hops: int = Field(default=5, ge=1, le=15)
-    max_nodes: int = Field(default=100, ge=2, le=1000)
-    max_pages: int = Field(default=5, ge=1, le=20)
-    end_timestamp: int | None = Field(default=None, ge=0)
-    include_internal: bool = False
-    demo_preset: Literal['basic', 'top_tier_scam'] | None = None
-
-    @model_validator(mode='after')
-    def canonical_hash(self):
-        self.tx_hash = self.tx_hash.lower()
-        if self.chain == 'TRON':
-            self.tx_hash = self.tx_hash.removeprefix('0x')
-        elif not self.tx_hash.startswith('0x'):
-            raise ValueError('EVM transaction hashes must start with 0x')
-        if not self.reference.strip():
-            raise ValueError('Reference cannot be blank')
-        return self
-
-class Credentials(BaseModel):
-    username: str = Field(min_length=1, max_length=80)
-    password: str = Field(min_length=1, max_length=256)
-````
-
 ## File: backend/investigation/monitoring.py
 ````python
 """Durable periodic monitoring. Each poll creates a separate evidence-preserving case."""
@@ -2153,207 +2119,6 @@ def replay(request, records, labels):
         provider.confirmations=int(request['evm_confirmations'])
     provider.end_timestamp=request.get('end_timestamp')
     return trace(request, provider, labels)
-````
-
-## File: backend/investigation/worker.py
-````python
-"""Durable database queue worker: python -m backend.investigation.worker."""
-import time
-import uuid
-import logging
-import os
-from dotenv import load_dotenv
-load_dotenv()
-from sqlalchemy import select, update, or_
-from backend.investigation.store import Session, Case, Evidence, Label, WorkerHeartbeat, audit, digest, initialize, TraceWork
-from backend.investigation.providers import provider_for, BudgetExhausted, RetryableUnavailable, Unavailable
-from backend.investigation.engine import trace, DemoProvider, VERSION
-from backend.investigation.registry import eligibility, contact_status
-
-def slice_allowance():
-    try:
-        return max(1, min(100, int(os.getenv('TRACEX_MAX_WORK_SLICES', '20'))))
-    except ValueError:
-        return 20
-
-def run_one():
-    now = time.time()
-    with Session() as db:
-        db.merge(WorkerHeartbeat(id='worker', updated=now))
-        db.commit()
-        for stale in db.scalars(select(Case).where(Case.status == 'running', Case.lease_until < now, Case.attempts >= 3)):
-            stale.status, stale.error = 'failed', 'Worker lease expired after three attempts; evidence remains available'
-            audit(db, stale.id, 'worker', 'lease_exhausted', {})
-        db.commit()
-        eligible = or_((Case.status == 'queued') & (Case.lease_until <= now), (Case.status == 'running') & (Case.lease_until < now))
-        # Fresh jobs and older yielded slices get a turn before a just-yielded
-        # case; a large investigation must not monopolize the single worker.
-        candidate = db.scalar(select(Case).where(eligible, Case.attempts < 3).order_by(Case.lease_until, Case.created).limit(1))
-        if not candidate:
-            return False
-        case_id, token = candidate.id, str(uuid.uuid4())
-        changed = db.execute(update(Case).where(Case.id == case_id, eligible).values(
-            status='running', lease_token=token, lease_until=now+240, attempts=Case.attempts+1))
-        db.commit()
-        if changed.rowcount != 1:
-            return True
-        case = db.get(Case, case_id, populate_existing=True)
-        request = dict(case.request)
-        labels = [{'id': l.id, 'chain': l.chain, 'address': l.address, 'name': l.name, 'kind': l.kind,
-                                'source': l.source, 'verified_at': l.verified_at, 'details': {**l.details,'contact_review_status':contact_status(l)}} for l in db.scalars(select(Label)) if eligibility(l) == 'active']
-        work = db.get(TraceWork, case_id)
-        if work is None:
-            execution_request = dict(request)
-            execution_request['evm_confirmations'] = os.getenv('EVM_CONFIRMATIONS', '12')
-            if execution_request.get('end_timestamp') is None:
-                execution_request['end_timestamp'] = int(now)
-            else:
-                execution_request['end_timestamp'] = min(execution_request['end_timestamp'], int(now))
-            work = TraceWork(case_id=case_id, payload={
-                'run_id': str(uuid.uuid4()), 'version': VERSION, 'request_sha256': digest(request),
-                'execution_request': execution_request, 'label_snapshot': labels,
-                'slices': 0, 'slice_limit': slice_allowance(), 'paused_for_budget': False,
-                'saved_responses': 0, 'phase': 'starting', 'updated': now})
-            db.add(work)
-        state = dict(work.payload)
-        state['slices'] += 1
-        state.update(phase='running', updated=now)
-        work.payload = state
-        labels = state['label_snapshot']
-        execution_request = state['execution_request']
-        records = [r for r in db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.captured))
-                   if r.content.get('run_id') == state['run_id']]
-        audit(db, case_id, 'worker', 'trace_started', {'attempt': case.attempts, 'slice': state['slices'],
-                  'software': VERSION, 'request': execution_request, 'label_snapshot': labels,
-                  'reused_responses': len(records), 'run_id': state['run_id']})
-        db.commit()
-
-    def leased(db):
-        case = db.get(Case, case_id)
-        if not case or case.status != 'running' or case.lease_token != token:
-            raise RuntimeError('Investigation cancelled or worker lease superseded')
-        case.lease_until = time.time() + 240
-        db.merge(WorkerHeartbeat(id='worker', updated=time.time()))
-        return case
-
-    def decorate(result):
-        return {**result, 'label_snapshot': labels, 'attempt_id': token,
-                'run_id': state['run_id'], 'execution_request': execution_request}
-
-    def capture(record):
-        content = {'case_id': case_id, 'attempt_id': token, 'run_id': state['run_id'], **record}
-        eid = digest(content)
-        with Session() as db:
-            leased(db)
-            db.merge(Evidence(id=eid, case_id=case_id, content=content))
-            work = db.get(TraceWork, case_id)
-            work.payload = {**work.payload, 'saved_responses': work.payload['saved_responses'] + 1,
-                            'phase': 'fetching evidence', 'updated': time.time()}
-            db.commit()
-        return eid
-
-    last_progress = [0.0]
-    def progress(result):
-        if time.monotonic() - last_progress[0] < 0.5:
-            return
-        with Session() as db:
-            case = leased(db)
-            # Rebuilding the chronological ledger from saved responses must not
-            # make the visible graph shrink at the beginning of every slice.
-            if not case.result or len(result['edges']) >= len(case.result.get('edges', [])):
-                case.result = decorate(result)
-            work = db.get(TraceWork, case_id)
-            work.payload = {**work.payload, 'phase': 'following transfers', 'updated': time.time()}
-            db.commit()
-        last_progress[0] = time.monotonic()
-
-    yielded = False
-    retry_at = None
-    next_frontier = state.get('frontier')
-    try:
-        if state['version'] != VERSION or state['request_sha256'] != digest(request):
-            raise Unavailable('Checkpoint software or request changed; preserve this case and start a new run')
-        if next_frontier is not None and digest(next_frontier) != state.get('frontier_sha256'):
-            raise Unavailable('Traversal checkpoint integrity mismatch; continuation refused')
-        if request['mode'] == 'DEMONSTRATION' and request.get('demo_preset') == 'top_tier_scam':
-            from backend.investigation.demo_scam_generator import generate_top_tier_scam
-            result = decorate(generate_top_tier_scam(capture, request['tx_hash'], request.get('chain', 'ETH')))
-        else:
-            provider = DemoProvider(capture) if request['mode'] == 'DEMONSTRATION' else provider_for(request['chain'], capture, request['max_pages'])
-            provider.include_internal = request.get('include_internal', False)
-            provider.confirmations = int(execution_request.get('evm_confirmations', '12'))
-            if not 0 <= provider.confirmations <= 10000:
-                raise ValueError('EVM_CONFIRMATIONS must be between 0 and 10000')
-            provider.end_timestamp = execution_request.get('end_timestamp')
-            provider.progress = progress
-            if request['mode'] != 'DEMONSTRATION':
-                provider.restore(records)
-            result = decorate(trace(execution_request, provider, labels, checkpoint=next_frontier))
-        next_frontier = None
-        status = 'partial' if result['coverage'] == 'partial' else 'completed'
-        error = None
-    except RetryableUnavailable as exc:
-        next_frontier = getattr(exc, 'checkpoint', next_frontier)
-        partial = getattr(exc, 'partial_result', None)
-        with Session() as db:
-            previous = db.get(Case, case_id)
-            result = decorate(partial) if partial else previous.result
-            failures = previous.attempts
-        status = 'queued' if failures < 3 else ('partial' if result else 'failed')
-        error = str(exc)
-        if status == 'queued':
-            retry_at = time.time() + max(min(120, 30 * (2 ** (failures - 1))), getattr(exc,'retry_after',None) or 0)
-        elif result:
-            result = {**result, 'coverage':'partial', 'limitations':sorted(set(result['limitations']) | {'Automatic provider retries exhausted: '+error})}
-    except BudgetExhausted as exc:
-        next_frontier = getattr(exc, 'checkpoint', next_frontier)
-        yielded = True
-        partial = getattr(exc, 'partial_result', None)
-        with Session() as db:
-            previous = db.get(Case, case_id).result
-        result = decorate(partial) if partial else previous
-        # Bounded automatic continuation protects the shared provider quota.
-        # Normal time slices do not consume crash-recovery attempts.
-        limit = state.get('slice_limit', slice_allowance())
-        status = 'queued' if state['slices'] < limit else 'partial'
-        error = None if status == 'queued' else 'Automatic continuation limit reached; preserved work is available for review'
-        if status == 'partial' and result:
-            result = {**result, 'coverage': 'partial', 'limitations': sorted(set(result['limitations']) | {error})}
-    except Exception as exc:
-        logging.error('Case %s failed with exception type %s', case_id, type(exc).__name__)
-        with Session() as db:
-            result = db.get(Case, case_id).result
-        status = 'failed'
-        error = str(exc) if isinstance(exc, (Unavailable, ValueError)) else 'Investigation failed; inspect private worker logs'
-    with Session() as db:
-        case = db.get(Case, case_id)
-        if case and case.status == 'running' and case.lease_token == token:
-            case.result, case.status, case.error = result, status, error
-            case.lease_until = (retry_at or time.time()) if status == 'queued' else 0
-            if yielded:
-                case.attempts = max(0, case.attempts - 1)
-            work = db.get(TraceWork, case_id)
-            work.payload = {**work.payload, 'phase': 'waiting to retry provider' if retry_at else 'continuing automatically' if status == 'queued' else status,
-                            'frontier':next_frontier, 'frontier_sha256':digest(next_frontier) if next_frontier else None,
-                            'paused_for_budget': yielded and status == 'partial',
-                            'retry_at': retry_at,
-                            'updated': time.time()}
-            audit(db, case_id, 'worker', 'provider_retry_scheduled' if retry_at else 'trace_checkpointed' if yielded else 'trace_finished',
-                  {'status': status, 'error': error, 'slice': state['slices'],
-                   'retry_at':retry_at, 'run_id': state['run_id'], 'result_sha256': digest(result) if result else None})
-            db.commit()
-    return True
-
-def main():
-    initialize()
-    from backend.investigation.monitoring import schedule_one
-    while True:
-        schedule_one()
-        if not run_one():
-            time.sleep(2)
-
-if __name__ == '__main__':
-    main()
 ````
 
 ## File: backend/requirements-test.in
@@ -7435,6 +7200,241 @@ def bridge_link(case_id: str, payload: BridgeLink, user=Depends(current_user)):
         return result
 ````
 
+## File: backend/investigation/models.py
+````python
+from typing import Literal
+from pydantic import BaseModel, Field, model_validator
+
+class CreateCase(BaseModel):
+    reference: str = Field(min_length=1, max_length=160)
+    mode: Literal['INVESTIGATION', 'DEMONSTRATION'] = 'INVESTIGATION'
+    chain: Literal['ETH', 'POLYGON', 'BSC', 'TRON'] = 'ETH'
+    tx_hash: str = Field(pattern=r'^(0x)?[a-fA-F0-9]{64}$')
+    event_index: int = Field(default=-1, ge=-1)
+    max_hops: int = Field(default=5, ge=1, le=15)
+    max_nodes: int = Field(default=100, ge=2, le=1000)
+    max_pages: int = Field(default=5, ge=1, le=20)
+    end_timestamp: int | None = Field(default=None, ge=0)
+    include_internal: bool = False
+    demo_preset: Literal['basic', 'top_tier_scam'] | None = None
+
+    @model_validator(mode='after')
+    def canonical_hash(self):
+        self.tx_hash = self.tx_hash.lower()
+        if self.chain == 'TRON':
+            self.tx_hash = self.tx_hash.removeprefix('0x')
+        elif not self.tx_hash.startswith('0x'):
+            raise ValueError('EVM transaction hashes must start with 0x')
+        if not self.reference.strip():
+            raise ValueError('Reference cannot be blank')
+        return self
+
+class Credentials(BaseModel):
+    username: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=1, max_length=256)
+````
+
+## File: backend/investigation/worker.py
+````python
+"""Durable database queue worker: python -m backend.investigation.worker."""
+import time
+import uuid
+import logging
+import os
+from dotenv import load_dotenv
+load_dotenv()
+from sqlalchemy import select, update, or_
+from backend.investigation.store import Session, Case, Evidence, Label, WorkerHeartbeat, audit, digest, initialize, TraceWork
+from backend.investigation.providers import provider_for, BudgetExhausted, RetryableUnavailable, Unavailable
+from backend.investigation.engine import trace, DemoProvider, VERSION
+from backend.investigation.registry import eligibility, contact_status
+
+def slice_allowance():
+    try:
+        return max(1, min(100, int(os.getenv('TRACEX_MAX_WORK_SLICES', '20'))))
+    except ValueError:
+        return 20
+
+def run_one():
+    now = time.time()
+    with Session() as db:
+        db.merge(WorkerHeartbeat(id='worker', updated=now))
+        db.commit()
+        for stale in db.scalars(select(Case).where(Case.status == 'running', Case.lease_until < now, Case.attempts >= 3)):
+            stale.status, stale.error = 'failed', 'Worker lease expired after three attempts; evidence remains available'
+            audit(db, stale.id, 'worker', 'lease_exhausted', {})
+        db.commit()
+        eligible = or_((Case.status == 'queued') & (Case.lease_until <= now), (Case.status == 'running') & (Case.lease_until < now))
+        # Fresh jobs and older yielded slices get a turn before a just-yielded
+        # case; a large investigation must not monopolize the single worker.
+        candidate = db.scalar(select(Case).where(eligible, Case.attempts < 3).order_by(Case.lease_until, Case.created).limit(1))
+        if not candidate:
+            return False
+        case_id, token = candidate.id, str(uuid.uuid4())
+        changed = db.execute(update(Case).where(Case.id == case_id, eligible).values(
+            status='running', lease_token=token, lease_until=now+240, attempts=Case.attempts+1))
+        db.commit()
+        if changed.rowcount != 1:
+            return True
+        case = db.get(Case, case_id, populate_existing=True)
+        request = dict(case.request)
+        labels = [{'id': l.id, 'chain': l.chain, 'address': l.address, 'name': l.name, 'kind': l.kind,
+                                'source': l.source, 'verified_at': l.verified_at, 'details': {**l.details,'contact_review_status':contact_status(l)}} for l in db.scalars(select(Label)) if eligibility(l) == 'active']
+        work = db.get(TraceWork, case_id)
+        if work is None:
+            execution_request = dict(request)
+            execution_request['evm_confirmations'] = os.getenv('EVM_CONFIRMATIONS', '12')
+            if execution_request.get('end_timestamp') is None:
+                execution_request['end_timestamp'] = int(now)
+            else:
+                execution_request['end_timestamp'] = min(execution_request['end_timestamp'], int(now))
+            work = TraceWork(case_id=case_id, payload={
+                'run_id': str(uuid.uuid4()), 'version': VERSION, 'request_sha256': digest(request),
+                'execution_request': execution_request, 'label_snapshot': labels,
+                'slices': 0, 'slice_limit': slice_allowance(), 'paused_for_budget': False,
+                'saved_responses': 0, 'phase': 'starting', 'updated': now})
+            db.add(work)
+        state = dict(work.payload)
+        state['slices'] += 1
+        state.update(phase='running', updated=now)
+        work.payload = state
+        labels = state['label_snapshot']
+        execution_request = state['execution_request']
+        records = [r for r in db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.captured))
+                   if r.content.get('run_id') == state['run_id']]
+        audit(db, case_id, 'worker', 'trace_started', {'attempt': case.attempts, 'slice': state['slices'],
+                  'software': VERSION, 'request': execution_request, 'label_snapshot': labels,
+                  'reused_responses': len(records), 'run_id': state['run_id']})
+        db.commit()
+
+    def leased(db):
+        case = db.get(Case, case_id)
+        if not case or case.status != 'running' or case.lease_token != token:
+            raise RuntimeError('Investigation cancelled or worker lease superseded')
+        case.lease_until = time.time() + 240
+        db.merge(WorkerHeartbeat(id='worker', updated=time.time()))
+        return case
+
+    def decorate(result):
+        return {**result, 'label_snapshot': labels, 'attempt_id': token,
+                'run_id': state['run_id'], 'execution_request': execution_request}
+
+    def capture(record):
+        content = {'case_id': case_id, 'attempt_id': token, 'run_id': state['run_id'], **record}
+        eid = digest(content)
+        with Session() as db:
+            leased(db)
+            db.merge(Evidence(id=eid, case_id=case_id, content=content))
+            work = db.get(TraceWork, case_id)
+            work.payload = {**work.payload, 'saved_responses': work.payload['saved_responses'] + 1,
+                            'phase': 'fetching evidence', 'updated': time.time()}
+            db.commit()
+        return eid
+
+    last_progress = [0.0]
+    def progress(result):
+        if time.monotonic() - last_progress[0] < 0.5:
+            return
+        with Session() as db:
+            case = leased(db)
+            # Rebuilding the chronological ledger from saved responses must not
+            # make the visible graph shrink at the beginning of every slice.
+            if not case.result or len(result['edges']) >= len(case.result.get('edges', [])):
+                case.result = decorate(result)
+            work = db.get(TraceWork, case_id)
+            work.payload = {**work.payload, 'phase': 'following transfers', 'updated': time.time()}
+            db.commit()
+        last_progress[0] = time.monotonic()
+
+    yielded = False
+    retry_at = None
+    next_frontier = state.get('frontier')
+    try:
+        if state['version'] != VERSION or state['request_sha256'] != digest(request):
+            raise Unavailable('Checkpoint software or request changed; preserve this case and start a new run')
+        if next_frontier is not None and digest(next_frontier) != state.get('frontier_sha256'):
+            raise Unavailable('Traversal checkpoint integrity mismatch; continuation refused')
+        if request['mode'] == 'DEMONSTRATION' and request.get('demo_preset') == 'top_tier_scam':
+            from backend.investigation.demo_scam_generator import generate_top_tier_scam
+            result = decorate(generate_top_tier_scam(capture, request['tx_hash'], request.get('chain', 'ETH')))
+        else:
+            provider = DemoProvider(capture) if request['mode'] == 'DEMONSTRATION' else provider_for(request['chain'], capture, request['max_pages'])
+            provider.include_internal = request.get('include_internal', False)
+            provider.confirmations = int(execution_request.get('evm_confirmations', '12'))
+            if not 0 <= provider.confirmations <= 10000:
+                raise ValueError('EVM_CONFIRMATIONS must be between 0 and 10000')
+            provider.end_timestamp = execution_request.get('end_timestamp')
+            provider.progress = progress
+            if request['mode'] != 'DEMONSTRATION':
+                provider.restore(records)
+            result = decorate(trace(execution_request, provider, labels, checkpoint=next_frontier))
+        next_frontier = None
+        status = 'partial' if result['coverage'] == 'partial' else 'completed'
+        error = None
+    except RetryableUnavailable as exc:
+        next_frontier = getattr(exc, 'checkpoint', next_frontier)
+        partial = getattr(exc, 'partial_result', None)
+        with Session() as db:
+            previous = db.get(Case, case_id)
+            result = decorate(partial) if partial else previous.result
+            failures = previous.attempts
+        status = 'queued' if failures < 3 else ('partial' if result else 'failed')
+        error = str(exc)
+        if status == 'queued':
+            retry_at = time.time() + max(min(120, 30 * (2 ** (failures - 1))), getattr(exc,'retry_after',None) or 0)
+        elif result:
+            result = {**result, 'coverage':'partial', 'limitations':sorted(set(result['limitations']) | {'Automatic provider retries exhausted: '+error})}
+    except BudgetExhausted as exc:
+        next_frontier = getattr(exc, 'checkpoint', next_frontier)
+        yielded = True
+        partial = getattr(exc, 'partial_result', None)
+        with Session() as db:
+            previous = db.get(Case, case_id).result
+        result = decorate(partial) if partial else previous
+        # Bounded automatic continuation protects the shared provider quota.
+        # Normal time slices do not consume crash-recovery attempts.
+        limit = state.get('slice_limit', slice_allowance())
+        status = 'queued' if state['slices'] < limit else 'partial'
+        error = None if status == 'queued' else 'Automatic continuation limit reached; preserved work is available for review'
+        if status == 'partial' and result:
+            result = {**result, 'coverage': 'partial', 'limitations': sorted(set(result['limitations']) | {error})}
+    except Exception as exc:
+        logging.error('Case %s failed with exception type %s', case_id, type(exc).__name__)
+        with Session() as db:
+            result = db.get(Case, case_id).result
+        status = 'failed'
+        error = str(exc) if isinstance(exc, (Unavailable, ValueError)) else 'Investigation failed; inspect private worker logs'
+    with Session() as db:
+        case = db.get(Case, case_id)
+        if case and case.status == 'running' and case.lease_token == token:
+            case.result, case.status, case.error = result, status, error
+            case.lease_until = (retry_at or time.time()) if status == 'queued' else 0
+            if yielded:
+                case.attempts = max(0, case.attempts - 1)
+            work = db.get(TraceWork, case_id)
+            work.payload = {**work.payload, 'phase': 'waiting to retry provider' if retry_at else 'continuing automatically' if status == 'queued' else status,
+                            'frontier':next_frontier, 'frontier_sha256':digest(next_frontier) if next_frontier else None,
+                            'paused_for_budget': yielded and status == 'partial',
+                            'retry_at': retry_at,
+                            'updated': time.time()}
+            audit(db, case_id, 'worker', 'provider_retry_scheduled' if retry_at else 'trace_checkpointed' if yielded else 'trace_finished',
+                  {'status': status, 'error': error, 'slice': state['slices'],
+                   'retry_at':retry_at, 'run_id': state['run_id'], 'result_sha256': digest(result) if result else None})
+            db.commit()
+    return True
+
+def main():
+    initialize()
+    from backend.investigation.monitoring import schedule_one
+    while True:
+        schedule_one()
+        if not run_one():
+            time.sleep(2)
+
+if __name__ == '__main__':
+    main()
+````
+
 ## File: backend/investigation/workflow.py
 ````python
 """Authenticated complaint intake and investigator workflow."""
@@ -10874,6 +10874,13 @@ interface ForensicCanvas3DProps {
   onSelectEdge: (edge: GraphEdgeData) => void;
   resetViewTrigger: number;
   onDeselect?: () => void;
+  isPlaying: boolean;
+  playbackSpeed: 0.5 | 1 | 2 | 4;
+  replayTrigger: number;
+  autoCamera: boolean;
+  onUserCameraControl?: () => void;
+  onPlaybackComplete?: () => void;
+  presentationMode?: boolean;
 }
 
 export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
@@ -10888,11 +10895,18 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
   onSelectEdge,
   resetViewTrigger,
   onDeselect,
+  isPlaying,
+  playbackSpeed,
+  replayTrigger,
+  autoCamera,
+  onUserCameraControl,
+  onPlaybackComplete,
+  presentationMode,
 }) => {
   return (
-    <div className="canvas-3d-frame">
+    <div className={'canvas-3d-frame ' + (presentationMode ? 'presentation' : '')}>
       <Canvas
-        camera={{position: [0, 10, 34], fov: 46}}
+        camera={{position: [0, 12, 34], fov: 46}}
         onPointerMissed={() => onDeselect?.()}
         gl={{
           antialias: true,
@@ -10918,358 +10932,16 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
             onSelectNode={onSelectNode}
             onSelectEdge={onSelectEdge}
             resetViewTrigger={resetViewTrigger}
+            isPlaying={isPlaying}
+            playbackSpeed={playbackSpeed}
+            replayTrigger={replayTrigger}
+            autoCamera={autoCamera}
+            onUserCameraControl={onUserCameraControl}
+            onPlaybackComplete={onPlaybackComplete}
           />
         </Suspense>
       </Canvas>
     </div>
-  );
-};
-````
-
-## File: new-ui/src/components/studio/Scene3D.tsx
-````typescript
-import React, {useEffect, useMemo, useRef, useState} from 'react';
-import * as THREE from 'three';
-import {ThreeEvent, useThree} from '@react-three/fiber';
-import {Html, OrbitControls} from '@react-three/drei';
-import type {OrbitControls as OrbitControlsImpl} from 'three-stdlib';
-import {GraphEdgeData, GraphNodeData, NodeType} from '../../utils/mapTraceToGraph';
-
-interface Scene3DProps {
-  nodes: GraphNodeData[];
-  edges: GraphEdgeData[];
-  hiddenNodeTypes: Set<NodeType>;
-  focusedNodeIds: Set<string> | null;
-  visibleHop: number;
-  selectedNodeId: string | null;
-  selectedEdgeId: string | null;
-  onSelectNode: (node: GraphNodeData) => void;
-  onSelectEdge: (edge: GraphEdgeData) => void;
-  resetViewTrigger: number;
-}
-
-const short = (s: string) => (s.length > 18 ? `${s.slice(0, 8)}…${s.slice(-6)}` : s);
-
-export const NODE_COLORS: Record<NodeType, string> = {
-  FRAUD_ORIGIN: '#e5484d',
-  EXCHANGE_EXIT: '#4cc38a',
-  MIXER: '#d1b782',
-  PEEL_CHAIN: '#60a5fa',
-  INTERMEDIATE: '#79a6bf',
-};
-
-const NODE_TYPES: NodeType[] = ['FRAUD_ORIGIN', 'EXCHANGE_EXIT', 'MIXER', 'PEEL_CHAIN', 'INTERMEDIATE'];
-const GOLDEN_ANGLE = 2.399963229728653;
-
-interface PositionedNode {
-  node: GraphNodeData;
-  position: [number, number, number];
-}
-
-function InstancedNodeGroup({
-  items,
-  colorHex,
-  focusedNodeIds,
-  selectedNodeId,
-  onSelectNode,
-  onHoverNode,
-}: {
-  items: PositionedNode[];
-  colorHex: string;
-  focusedNodeIds: Set<string> | null;
-  selectedNodeId: string | null;
-  onSelectNode: (node: GraphNodeData) => void;
-  onHoverNode: (node: GraphNodeData | null) => void;
-}) {
-  const meshRef = useRef<THREE.InstancedMesh | null>(null);
-
-  useEffect(() => {
-    const mesh = meshRef.current;
-    if (!mesh || items.length === 0) return;
-    const dummy = new THREE.Object3D();
-    const baseColor = new THREE.Color(colorHex);
-    const dimColor = new THREE.Color('#2a2d36');
-    const selectedColor = new THREE.Color('#ede8de');
-
-    items.forEach(({node, position}, idx) => {
-      const lower = node.address.toLowerCase();
-      const isSelected = selectedNodeId?.toLowerCase() === lower;
-      const isFocused = focusedNodeIds === null || focusedNodeIds.has(lower);
-      const radius =
-        node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT'
-          ? 0.72
-          : node.type === 'MIXER'
-          ? 0.56
-          : items.length > 200
-          ? 0.28
-          : 0.44;
-      dummy.position.set(position[0], position[1], position[2]);
-      dummy.scale.setScalar(isSelected ? radius * 1.35 : radius);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(idx, dummy.matrix);
-      mesh.setColorAt(idx, isSelected ? selectedColor : isFocused ? baseColor : dimColor);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    mesh.computeBoundingSphere();
-  }, [items, colorHex, focusedNodeIds, selectedNodeId]);
-
-  if (items.length === 0) return null;
-
-  return (
-    <instancedMesh
-      ref={meshRef}
-      args={[undefined, undefined, items.length]}
-      onClick={(e: ThreeEvent<MouseEvent>) => {
-        e.stopPropagation();
-        if (e.instanceId !== undefined && items[e.instanceId]) {
-          onSelectNode(items[e.instanceId].node);
-        }
-      }}
-      onPointerMove={(e: ThreeEvent<PointerEvent>) => {
-        e.stopPropagation();
-        if (e.instanceId !== undefined && items[e.instanceId]) {
-          onHoverNode(items[e.instanceId].node);
-          document.body.style.cursor = 'pointer';
-        }
-      }}
-      onPointerOut={() => {
-        onHoverNode(null);
-        document.body.style.cursor = 'auto';
-      }}
-    >
-      <sphereGeometry args={[1, 14, 14]} />
-      <meshStandardMaterial roughness={0.35} metalness={0.15} />
-    </instancedMesh>
-  );
-}
-
-export const Scene3D: React.FC<Scene3DProps> = ({
-  nodes,
-  edges,
-  hiddenNodeTypes,
-  focusedNodeIds,
-  visibleHop,
-  selectedNodeId,
-  selectedEdgeId,
-  onSelectNode,
-  onSelectEdge,
-  resetViewTrigger,
-}) => {
-  const controlsRef = useRef<OrbitControlsImpl | null>(null);
-  const {camera} = useThree();
-  const [hoveredNode, setHoveredNode] = useState<GraphNodeData | null>(null);
-
-  useEffect(() => {
-    const camZ = nodes.length > 400 ? 68 : 34;
-    camera.position.set(0, 12, camZ);
-    if (controlsRef.current) {
-      controlsRef.current.target.set(0, 0, 0);
-      controlsRef.current.update();
-    }
-  }, [resetViewTrigger, camera, nodes.length]);
-
-  const {groupedByType, visibleEdges, posMap, labelNodes} = useMemo(() => {
-    const filteredEdges = edges.filter(e => e.hop_number <= visibleHop);
-    const activeAddrs = new Set<string>();
-    for (const e of filteredEdges) {
-      activeAddrs.add(e.from.toLowerCase());
-      activeAddrs.add(e.to.toLowerCase());
-    }
-
-    const visibleNodes = nodes.filter(n => {
-      if (hiddenNodeTypes.has(n.type)) return false;
-      if (edges.length === 0) return true;
-      return n.hop_number <= visibleHop + 1 && (activeAddrs.size === 0 || activeAddrs.has(n.address.toLowerCase()));
-    });
-
-    const byHop = new Map<number, GraphNodeData[]>();
-    let maxH = 0;
-    for (const n of visibleNodes) {
-      if (n.hop_number > maxH) maxH = n.hop_number;
-      const list = byHop.get(n.hop_number) || [];
-      list.push(n);
-      byHop.set(n.hop_number, list);
-    }
-
-    const pos = new Map<string, [number, number, number]>();
-    const grouped: Record<NodeType, PositionedNode[]> = {
-      FRAUD_ORIGIN: [],
-      EXCHANGE_EXIT: [],
-      MIXER: [],
-      PEEL_CHAIN: [],
-      INTERMEDIATE: [],
-    };
-    const labels: PositionedNode[] = [];
-    const hopSpacing = maxH > 5 ? 9.5 : 8.5;
-
-    for (const [h, group] of byHop.entries()) {
-      const x = (h - maxH / 2) * hopSpacing;
-      const count = group.length;
-      const spreadScale = count > 200 ? 0.85 : 1.35;
-      group.forEach((node, idx) => {
-        const r = count <= 1 ? 0 : (1.8 + Math.sqrt(idx + 1) * spreadScale);
-        const theta = idx * GOLDEN_ANGLE;
-        const y = count <= 1 ? 0 : Math.sin(theta) * r;
-        const z = count <= 1 ? 0 : Math.cos(theta) * r;
-        const p: [number, number, number] = [x, y, z];
-        pos.set(node.address.toLowerCase(), p);
-        const item = {node, position: p};
-        grouped[node.type].push(item);
-        if (node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT') {
-          labels.push(item);
-        }
-      });
-    }
-
-    const keptEdges = filteredEdges.filter(
-      e => pos.has(e.from.toLowerCase()) && pos.has(e.to.toLowerCase()),
-    );
-
-    return {groupedByType: grouped, visibleEdges: keptEdges, posMap: pos, labelNodes: labels};
-  }, [nodes, edges, hiddenNodeTypes, visibleHop]);
-
-  const edgeGeometry = useMemo(() => {
-    const geom = new THREE.BufferGeometry();
-    const count = visibleEdges.length;
-    if (count === 0) {
-      geom.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
-      geom.setAttribute('color', new THREE.Float32BufferAttribute([], 3));
-      return geom;
-    }
-    const positions = new Float32Array(count * 6);
-    const colors = new Float32Array(count * 6);
-    const cStart = new THREE.Color('#d1b782');
-    const cMid = new THREE.Color('#648da3');
-    const cEnd = new THREE.Color('#4cc38a');
-    const cSel = new THREE.Color('#ede8de');
-    const maxHop = Math.max(1, visibleHop);
-
-    visibleEdges.forEach((edge, i) => {
-      const a = posMap.get(edge.from.toLowerCase())!;
-      const b = posMap.get(edge.to.toLowerCase())!;
-      const off = i * 6;
-      positions[off] = a[0];
-      positions[off + 1] = a[1];
-      positions[off + 2] = a[2];
-      positions[off + 3] = b[0];
-      positions[off + 4] = b[1];
-      positions[off + 5] = b[2];
-
-      const isSel = selectedEdgeId === edge.id;
-      const t = Math.min(1, Math.max(0, edge.hop_number / maxHop));
-      const col = isSel
-        ? cSel
-        : t < 0.5
-        ? cStart.clone().lerp(cMid, t * 2)
-        : cMid.clone().lerp(cEnd, (t - 0.5) * 2);
-
-      colors[off] = col.r;
-      colors[off + 1] = col.g;
-      colors[off + 2] = col.b;
-      colors[off + 3] = col.r;
-      colors[off + 4] = col.g;
-      colors[off + 5] = col.b;
-    });
-
-    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geom.computeBoundingSphere();
-    return geom;
-  }, [visibleEdges, posMap, visibleHop, selectedEdgeId]);
-
-  const activeHighlight = useMemo(() => {
-    const out: PositionedNode[] = [...labelNodes];
-    const seen = new Set(out.map(x => x.node.address.toLowerCase()));
-    if (hoveredNode) {
-      const p = posMap.get(hoveredNode.address.toLowerCase());
-      if (p && !seen.has(hoveredNode.address.toLowerCase())) {
-        out.push({node: hoveredNode, position: p});
-        seen.add(hoveredNode.address.toLowerCase());
-      }
-    }
-    if (selectedNodeId) {
-      const p = posMap.get(selectedNodeId.toLowerCase());
-      const found = nodes.find(n => n.address.toLowerCase() === selectedNodeId.toLowerCase());
-      if (p && found && !seen.has(selectedNodeId.toLowerCase())) {
-        out.push({node: found, position: p});
-      }
-    }
-    return out;
-  }, [labelNodes, hoveredNode, selectedNodeId, posMap, nodes]);
-
-  return (
-    <>
-      <OrbitControls
-        ref={controlsRef}
-        enableDamping
-        dampingFactor={0.08}
-        minDistance={6}
-        maxDistance={180}
-      />
-
-      {visibleEdges.length > 0 && (
-        <lineSegments
-          geometry={edgeGeometry}
-          onClick={(e: ThreeEvent<MouseEvent>) => {
-            e.stopPropagation();
-            if (e.index !== undefined) {
-              const edgeIdx = Math.floor(e.index / 2);
-              if (visibleEdges[edgeIdx]) onSelectEdge(visibleEdges[edgeIdx]);
-            }
-          }}
-        >
-          <lineBasicMaterial
-            vertexColors
-            transparent
-            opacity={focusedNodeIds ? 0.3 : nodes.length > 400 ? 0.35 : 0.72}
-          />
-        </lineSegments>
-      )}
-
-      {NODE_TYPES.map(type => (
-        <InstancedNodeGroup
-          key={type}
-          items={groupedByType[type]}
-          colorHex={NODE_COLORS[type]}
-          focusedNodeIds={focusedNodeIds}
-          selectedNodeId={selectedNodeId}
-          onSelectNode={onSelectNode}
-          onHoverNode={setHoveredNode}
-        />
-      ))}
-
-      {activeHighlight.slice(0, 24).map(({node, position}) => {
-        const isSelected = selectedNodeId?.toLowerCase() === node.address.toLowerCase();
-        return (
-          <group key={node.id} position={position}>
-            {isSelected && (
-              <mesh rotation={[Math.PI / 2, 0, 0]}>
-                <ringGeometry args={[0.9, 1.15, 32]} />
-                <meshBasicMaterial color="#d1b782" side={THREE.DoubleSide} />
-              </mesh>
-            )}
-            <Html position={[0, 1.0, 0]} center distanceFactor={28} style={{pointerEvents: 'none'}}>
-              <div
-                style={{
-                  background: 'rgba(17, 19, 24, 0.94)',
-                  border: `1px solid ${isSelected ? '#d1b782' : 'rgba(237,232,222,0.2)'}`,
-                  borderRadius: '4px',
-                  padding: '2px 6px',
-                  color: '#ede8de',
-                  fontSize: '11px',
-                  fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {node.exit ? `${node.exit.name} · ` : node.boundary ? `${node.boundary.kind} · ` : ''}
-                {short(node.address)}
-              </div>
-            </Html>
-          </group>
-        );
-      })}
-    </>
   );
 };
 ````
@@ -11790,7 +11462,34 @@ export const Scene3D: React.FC<Scene3DProps> = ({
   position: relative;
   width: 100%;
   height: 460px;
-  background: #141418;
+  background: #111318;
+}
+
+.ix .canvas-3d-frame.presentation {
+  height: calc(100vh - 230px);
+  min-height: 480px;
+}
+
+.ix .replay-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--hairline);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.ix .replay-bar select {
+  width: auto;
+  margin: 0;
+  min-height: 32px;
+  padding: 4px 10px;
+}
+
+.ix .workspace.presentation {
+  grid-template-columns: 1fr;
 }
 
 .ix .hop-bar {
@@ -12044,6 +11743,727 @@ export const Scene3D: React.FC<Scene3DProps> = ({
 }
 ````
 
+## File: docker-compose.yml
+````yaml
+include:
+  - path: ./docker/compose.investigation.yml
+    project_directory: ./docker
+````
+
+## File: backend/investigation/store.py
+````python
+import hashlib
+import json
+import os
+import time
+import uuid
+from sqlalchemy import Column, String, Integer, Float, JSON, Text, create_engine, event
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+Base = declarative_base()
+_raw_db_url = next(
+    (os.getenv(k, '').strip() for k in ('DATABASE_URL', 'TRACEX_DATABASE_URL', 'TRACEX_POSTGRES_URL', 'POSTGRES_URL') if '://' in os.getenv(k, '')),
+    '',
+)
+if _raw_db_url.startswith('postgres://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgres://'):]
+elif _raw_db_url.startswith('postgresql+psycopg://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql+psycopg://'):]
+elif _raw_db_url.startswith('postgresql://'):
+    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql://'):]
+if '://' not in _raw_db_url:
+    _raw_db_url = 'sqlite:////tmp/cryptofraud.db' if os.getenv('VERCEL') else 'sqlite:///./cryptofraud.db'
+DATABASE_URL = _raw_db_url
+engine = create_engine(DATABASE_URL, pool_pre_ping=True,
+                       connect_args={'check_same_thread': False, 'timeout': 30} if DATABASE_URL.startswith('sqlite') else {})
+if DATABASE_URL.startswith('sqlite'):
+    @event.listens_for(engine, 'connect')
+    def sqlite_config(connection, _):
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('PRAGMA busy_timeout=30000')
+Session = sessionmaker(engine, expire_on_commit=False)
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+class User(Base):
+    __tablename__ = 'investigation_users'
+    username = Column(String, primary_key=True)
+    password_hash = Column(String, nullable=False)
+    role = Column(String, nullable=False, default='INVESTIGATOR')
+    disabled = Column(Integer, default=0)
+
+class LoginSession(Base):
+    __tablename__ = 'investigation_sessions'
+    token_hash = Column(String, primary_key=True)
+    username = Column(String, nullable=False, index=True)
+    expires = Column(Float, nullable=False)
+
+class Case(Base):
+    __tablename__ = 'investigation_cases'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner = Column(String, nullable=False, index=True)
+    reference = Column(String, nullable=False)
+    mode = Column(String, nullable=False)
+    request = Column(JSON, nullable=False)
+    status = Column(String, nullable=False, default='queued')
+    result = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+    created = Column(Float, default=time.time)
+    lease_until = Column(Float, default=0)
+    lease_token = Column(String, nullable=True)
+    attempts = Column(Integer, default=0)
+
+class AuditEvent(Base):
+    __tablename__ = 'investigation_audit'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String, index=True, nullable=False)
+    actor = Column(String, nullable=False)
+    action = Column(String, nullable=False)
+    timestamp = Column(Float, default=time.time)
+    details = Column(JSON, nullable=False)
+    content_hash = Column(String, nullable=False)
+
+class Evidence(Base):
+    __tablename__ = 'investigation_evidence'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    content = Column(JSON, nullable=False)
+    captured = Column(Float, default=time.time)
+
+class Export(Base):
+    __tablename__ = 'investigation_exports'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    manifest = Column(JSON, nullable=False)
+    bundle = Column(JSON, nullable=False)
+
+class Label(Base):
+    __tablename__ = 'investigation_labels'
+    id = Column(String, primary_key=True)
+    chain = Column(String, nullable=False)
+    address = Column(String, nullable=False)
+    name = Column(String, nullable=False)
+    kind = Column(String, nullable=False)
+    source = Column(String, nullable=False)
+    verified_at = Column(String, nullable=False)
+    details = Column(JSON, nullable=False)
+
+class LoginAttempt(Base):
+    __tablename__ = 'investigation_login_attempts'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    key = Column(String, nullable=False, index=True)
+    timestamp = Column(Float, default=time.time)
+
+class WorkerHeartbeat(Base):
+    __tablename__ = 'investigation_worker_heartbeat'
+    id = Column(String, primary_key=True)
+    updated = Column(Float, nullable=False)
+
+class TraceWork(Base):
+    """Additive schema: durable run metadata, independent of worker leases."""
+    __tablename__ = 'investigation_trace_work'
+    case_id = Column(String, primary_key=True)
+    payload = Column(JSON, nullable=False)
+
+class RetentionControl(Base):
+    __tablename__ = 'investigation_retention'
+    case_id = Column(String, primary_key=True)
+    hold = Column(Integer, nullable=False, default=1)
+    reason = Column(Text, nullable=False)
+
+def audit(db, case_id, actor, action, details):
+    record = {'case_id': case_id, 'actor': actor, 'action': action, 'details': details, 'timestamp': time.time()}
+    db.add(AuditEvent(**record, content_hash=digest(record)))
+
+def initialize():
+    Base.metadata.create_all(engine)
+
+class Complaint(Base):
+    __tablename__ = 'investigation_complaints'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    owner = Column(String, nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    candidates = Column(JSON, default=list)
+    limitations = Column(JSON, default=list)
+    created = Column(Float, default=time.time)
+    status = Column(String, default='searching')
+
+class LabelVersion(Base):
+    __tablename__ = 'investigation_label_versions'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    label_id = Column(String, nullable=False, index=True)
+    payload = Column(JSON, nullable=False)
+    reviewer = Column(String, nullable=False)
+    created = Column(Float, default=time.time)
+    sha256 = Column(String, nullable=False)
+
+class RegistryImport(Base):
+    __tablename__ = 'investigation_registry_imports'
+    id = Column(String, primary_key=True)
+    owner = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    sha256 = Column(String, nullable=False)
+    expires = Column(Float, nullable=False)
+    approved_at = Column(Float, nullable=True)
+
+class Watch(Base):
+    __tablename__ = 'investigation_watches'
+    case_id = Column(String, primary_key=True)
+    owner = Column(String, nullable=False)
+    enabled = Column(Integer, default=1)
+    interval = Column(Integer, default=300)
+    next_run = Column(Float, default=time.time)
+    lease = Column(String, nullable=True)
+    last_case_id = Column(String, nullable=True)
+    state = Column(JSON, default=dict)
+
+class Alert(Base):
+    __tablename__ = 'investigation_alerts'
+    id = Column(String, primary_key=True)
+    case_id = Column(String, nullable=False, index=True)
+    kind = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    created = Column(Float, default=time.time)
+    acknowledged_by = Column(String, nullable=True)
+
+class CaseReview(Base):
+    __tablename__ = 'investigation_reviews'
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String, nullable=False, index=True)
+    actor = Column(String, nullable=False)
+    decision = Column(String, nullable=False)
+    note = Column(Text, nullable=False)
+    result_sha256 = Column(String, nullable=False)
+    created = Column(Float, default=time.time)
+````
+
+## File: new-ui/src/components/studio/Scene3D.tsx
+````typescript
+import React, {useEffect, useMemo, useRef, useState} from 'react';
+import * as THREE from 'three';
+import {ThreeEvent, useFrame, useThree} from '@react-three/fiber';
+import {Html, OrbitControls} from '@react-three/drei';
+import type {OrbitControls as OrbitControlsImpl} from 'three-stdlib';
+import {GraphEdgeData, GraphNodeData, NodeType} from '../../utils/mapTraceToGraph';
+
+interface Scene3DProps {
+  nodes: GraphNodeData[];
+  edges: GraphEdgeData[];
+  hiddenNodeTypes: Set<NodeType>;
+  focusedNodeIds: Set<string> | null;
+  visibleHop: number;
+  selectedNodeId: string | null;
+  selectedEdgeId: string | null;
+  onSelectNode: (node: GraphNodeData) => void;
+  onSelectEdge: (edge: GraphEdgeData) => void;
+  resetViewTrigger: number;
+  isPlaying: boolean;
+  playbackSpeed: 0.5 | 1 | 2 | 4;
+  replayTrigger: number;
+  autoCamera: boolean;
+  onUserCameraControl?: () => void;
+  onPlaybackComplete?: () => void;
+}
+
+const short = (s: string) => (s.length > 18 ? `${s.slice(0, 8)}…${s.slice(-6)}` : s);
+
+export const NODE_COLORS: Record<NodeType, string> = {
+  FRAUD_ORIGIN: '#e5484d',
+  EXCHANGE_EXIT: '#4cc38a',
+  MIXER: '#d1b782',
+  PEEL_CHAIN: '#60a5fa',
+  INTERMEDIATE: '#79a6bf',
+};
+
+const NODE_TYPES: NodeType[] = ['FRAUD_ORIGIN', 'EXCHANGE_EXIT', 'MIXER', 'PEEL_CHAIN', 'INTERMEDIATE'];
+
+interface PositionedNode {
+  node: GraphNodeData;
+  position: [number, number, number];
+  baseRadius: number;
+}
+
+function easeOutCubic(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - c, 3);
+}
+
+export const Scene3D: React.FC<Scene3DProps> = ({
+  nodes,
+  edges,
+  hiddenNodeTypes,
+  focusedNodeIds,
+  visibleHop,
+  selectedNodeId,
+  selectedEdgeId,
+  onSelectNode,
+  onSelectEdge,
+  resetViewTrigger,
+  isPlaying,
+  playbackSpeed,
+  replayTrigger,
+  autoCamera,
+  onUserCameraControl,
+  onPlaybackComplete,
+}) => {
+  const controlsRef = useRef<OrbitControlsImpl | null>(null);
+  const {camera} = useThree();
+  const [hoveredNode, setHoveredNode] = useState<GraphNodeData | null>(null);
+
+  const meshRefs = useRef<Record<NodeType, THREE.InstancedMesh | null>>({
+    FRAUD_ORIGIN: null,
+    EXCHANGE_EXIT: null,
+    MIXER: null,
+    PEEL_CHAIN: null,
+    INTERMEDIATE: null,
+  });
+  const edgeGeomRef = useRef<THREE.BufferGeometry | null>(null);
+
+  const maxHop = useMemo(
+    () => (edges.length > 0 ? Math.max(...edges.map(e => e.hop_number)) : 0),
+    [edges],
+  );
+
+  // Growth progress: 0 = only Origin, maxHop + 1 = full tree complete
+  const growthRef = useRef<number>(maxHop + 1);
+  const completedNotifiedRef = useRef<boolean>(false);
+
+  // Reset growth to Hop 0 when Replay is triggered
+  useEffect(() => {
+    if (replayTrigger > 0) {
+      growthRef.current = 0.05;
+      completedNotifiedRef.current = false;
+    }
+  }, [replayTrigger]);
+
+  // Snap growth to manual visibleHop when paused
+  useEffect(() => {
+    if (!isPlaying && replayTrigger === 0) {
+      growthRef.current = maxHop + 1;
+    }
+  }, [visibleHop, isPlaying, maxHop, replayTrigger]);
+
+  // Organic hierarchical radial-branching tree layout
+  const {groupedByType, visibleEdges, posMap, labelNodes, treeCenterX, treeSpan} = useMemo(() => {
+    const filteredEdges = edges.filter(e => e.hop_number <= visibleHop);
+    const activeAddrs = new Set<string>();
+    for (const e of filteredEdges) {
+      activeAddrs.add(e.from.toLowerCase());
+      activeAddrs.add(e.to.toLowerCase());
+    }
+
+    const visibleNodes = nodes.filter(n => {
+      if (hiddenNodeTypes.has(n.type)) return false;
+      if (edges.length === 0) return true;
+      return n.hop_number <= visibleHop + 1 && (activeAddrs.size === 0 || activeAddrs.has(n.address.toLowerCase()));
+    });
+
+    // Build parent -> children adjacency from earliest hop edge
+    const nodeByAddr = new Map<string, GraphNodeData>();
+    for (const n of visibleNodes) nodeByAddr.set(n.address.toLowerCase(), n);
+
+    const parentOf = new Map<string, string>();
+    const childrenOf = new Map<string, string[]>();
+    for (const e of filteredEdges) {
+      const f = e.from.toLowerCase();
+      const t = e.to.toLowerCase();
+      if (f === t || !nodeByAddr.has(f) || !nodeByAddr.has(t)) continue;
+      if (!parentOf.has(t)) {
+        parentOf.set(t, f);
+        const list = childrenOf.get(f) || [];
+        list.push(t);
+        childrenOf.set(f, list);
+      }
+    }
+
+    const byHop = new Map<number, GraphNodeData[]>();
+    let maxH = 0;
+    for (const n of visibleNodes) {
+      if (n.hop_number > maxH) maxH = n.hop_number;
+      const list = byHop.get(n.hop_number) || [];
+      list.push(n);
+      byHop.set(n.hop_number, list);
+    }
+
+    const pos = new Map<string, [number, number, number]>();
+    const angleMap = new Map<string, {theta: number; radius: number}>();
+    const hopSpacing = maxH > 5 ? 9.0 : 8.0;
+
+    // Place Hop 0 at origin [0, 0, 0]
+    for (const root of byHop.get(0) || []) {
+      const l = root.address.toLowerCase();
+      pos.set(l, [0, 0, 0]);
+      angleMap.set(l, {theta: 0, radius: 0});
+    }
+
+    // Place Hop 1..maxH fanning outward from parent angle
+    for (let h = 1; h <= maxH; h++) {
+      const group = byHop.get(h) || [];
+      const x = h * hopSpacing;
+      const total = group.length;
+      const baseR = total > 200 ? 6 + Math.sqrt(total) * 0.75 : 3.2 + Math.sqrt(total) * 1.1;
+
+      // Group by parent so siblings stay together on the branch
+      const siblingsByParent = new Map<string, GraphNodeData[]>();
+      for (const n of group) {
+        const p = parentOf.get(n.address.toLowerCase()) || '';
+        const list = siblingsByParent.get(p) || [];
+        list.push(n);
+        siblingsByParent.set(p, list);
+      }
+
+      let globalIdx = 0;
+      for (const [pAddr, sibs] of siblingsByParent.entries()) {
+        const pInfo = angleMap.get(pAddr);
+        const baseTheta = pInfo ? pInfo.theta : (globalIdx / Math.max(1, total)) * Math.PI * 2;
+        const sector = sibs.length > 40 ? Math.PI * 1.4 : Math.min(Math.PI * 0.75, sibs.length * 0.14);
+
+        sibs.forEach((node, sIdx) => {
+          const offset = sibs.length === 1 ? 0 : ((sIdx / (sibs.length - 1)) - 0.5) * sector;
+          const theta = baseTheta + offset + (globalIdx % 3) * 0.03;
+          const ringTier = total > 200 ? 0.55 + ((globalIdx % 7) / 7) * 0.65 : 0.85 + ((sIdx % 3) * 0.15);
+          const r = baseR * ringTier;
+          const y = Math.sin(theta) * r;
+          const z = Math.cos(theta) * r;
+          const lower = node.address.toLowerCase();
+          pos.set(lower, [x, y, z]);
+          angleMap.set(lower, {theta, radius: r});
+          globalIdx++;
+        });
+      }
+    }
+
+    const grouped: Record<NodeType, PositionedNode[]> = {
+      FRAUD_ORIGIN: [],
+      EXCHANGE_EXIT: [],
+      MIXER: [],
+      PEEL_CHAIN: [],
+      INTERMEDIATE: [],
+    };
+    const labels: PositionedNode[] = [];
+    for (const node of visibleNodes) {
+      const p = pos.get(node.address.toLowerCase());
+      if (!p) continue;
+      const baseRadius =
+        node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT'
+          ? 0.72
+          : node.type === 'MIXER'
+          ? 0.54
+          : visibleNodes.length > 300
+          ? 0.26
+          : 0.42;
+      const item = {node, position: p, baseRadius};
+      grouped[node.type].push(item);
+      if (node.type === 'FRAUD_ORIGIN' || node.type === 'EXCHANGE_EXIT') {
+        labels.push(item);
+      }
+    }
+
+    const keptEdges = filteredEdges.filter(
+      e => pos.has(e.from.toLowerCase()) && pos.has(e.to.toLowerCase()),
+    );
+
+    const centerX = (maxH * hopSpacing) / 2;
+    const span = Math.max(30, maxH * hopSpacing + 28);
+    return {
+      groupedByType: grouped,
+      visibleEdges: keptEdges,
+      posMap: pos,
+      labelNodes: labels,
+      treeCenterX: centerX,
+      treeSpan: span,
+    };
+  }, [nodes, edges, hiddenNodeTypes, visibleHop]);
+
+  // Reset camera cleanly on Recenter
+  useEffect(() => {
+    camera.position.set(treeCenterX, 14, treeSpan * 0.95);
+    if (controlsRef.current) {
+      controlsRef.current.target.set(treeCenterX, 0, 0);
+      controlsRef.current.update();
+    }
+  }, [resetViewTrigger, camera, treeCenterX, treeSpan]);
+
+  // Pre-allocate edge BufferGeometry
+  const edgeGeometry = useMemo(() => {
+    const geom = new THREE.BufferGeometry();
+    const count = visibleEdges.length;
+    if (count === 0) {
+      geom.setAttribute('position', new THREE.Float32BufferAttribute([], 3));
+      geom.setAttribute('color', new THREE.Float32BufferAttribute([], 3));
+      return geom;
+    }
+    const positions = new Float32Array(count * 6);
+    const colors = new Float32Array(count * 6);
+    const cStart = new THREE.Color('#d1b782');
+    const cMid = new THREE.Color('#648da3');
+    const cEnd = new THREE.Color('#4cc38a');
+    const cSel = new THREE.Color('#ede8de');
+    const denom = Math.max(1, maxHop);
+
+    visibleEdges.forEach((edge, i) => {
+      const a = posMap.get(edge.from.toLowerCase())!;
+      const b = posMap.get(edge.to.toLowerCase())!;
+      const off = i * 6;
+      positions[off] = a[0];
+      positions[off + 1] = a[1];
+      positions[off + 2] = a[2];
+      positions[off + 3] = b[0];
+      positions[off + 4] = b[1];
+      positions[off + 5] = b[2];
+
+      const isSel = selectedEdgeId === edge.id;
+      const t = Math.min(1, Math.max(0, edge.hop_number / denom));
+      const col = isSel
+        ? cSel
+        : t < 0.5
+        ? cStart.clone().lerp(cMid, t * 2)
+        : cMid.clone().lerp(cEnd, (t - 0.5) * 2);
+
+      colors[off] = col.r;
+      colors[off + 1] = col.g;
+      colors[off + 2] = col.b;
+      colors[off + 3] = col.r;
+      colors[off + 4] = col.g;
+      colors[off + 5] = col.b;
+    });
+
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geom.computeBoundingSphere();
+    return geom;
+  }, [visibleEdges, posMap, maxHop, selectedEdgeId]);
+
+  useEffect(() => {
+    edgeGeomRef.current = edgeGeometry;
+  }, [edgeGeometry]);
+
+  // Update InstancedMesh colors when selection/focus changes
+  useEffect(() => {
+    const dimColor = new THREE.Color('#2a2d36');
+    const selectedColor = new THREE.Color('#ede8de');
+    for (const type of NODE_TYPES) {
+      const mesh = meshRefs.current[type];
+      const items = groupedByType[type];
+      if (!mesh || items.length === 0) continue;
+      const baseColor = new THREE.Color(NODE_COLORS[type]);
+      items.forEach(({node}, idx) => {
+        const lower = node.address.toLowerCase();
+        const isSelected = selectedNodeId?.toLowerCase() === lower;
+        const isFocused = focusedNodeIds === null || focusedNodeIds.has(lower);
+        mesh.setColorAt(idx, isSelected ? selectedColor : isFocused ? baseColor : dimColor);
+      });
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }, [groupedByType, focusedNodeIds, selectedNodeId]);
+
+  // 60 FPS GPU animation loop: progressive edges, pop-in nodes, and Auto-Camera choreography
+  const dummyObj = useMemo(() => new THREE.Object3D(), []);
+  const targetCamPos = useMemo(() => new THREE.Vector3(), []);
+  const targetLookAt = useMemo(() => new THREE.Vector3(), []);
+
+  useFrame((state, delta) => {
+    if (isPlaying) {
+      growthRef.current = Math.min(maxHop + 1.2, growthRef.current + delta * playbackSpeed * 0.85);
+      if (growthRef.current >= maxHop + 1.15 && !completedNotifiedRef.current) {
+        completedNotifiedRef.current = true;
+        onPlaybackComplete?.();
+      }
+    }
+
+    const p = growthRef.current;
+    const pulse = isPlaying ? 1 + 0.1 * Math.sin(state.clock.elapsedTime * 4) : 1;
+
+    // Animate nodes
+    for (const type of NODE_TYPES) {
+      const mesh = meshRefs.current[type];
+      const items = groupedByType[type];
+      if (!mesh || items.length === 0) continue;
+      for (let idx = 0; idx < items.length; idx++) {
+        const {node, position, baseRadius} = items[idx];
+        const lower = node.address.toLowerCase();
+        const isSelected = selectedNodeId?.toLowerCase() === lower;
+        let scale = 0;
+        if (node.hop_number === 0) {
+          scale = baseRadius * pulse;
+        } else {
+          const t = (p - (node.hop_number - 0.35)) / 0.45;
+          scale = t <= 0 ? 0.0001 : baseRadius * easeOutCubic(t);
+        }
+        if (isSelected && scale > 0.01) scale *= 1.35;
+        dummyObj.position.set(position[0], position[1], position[2]);
+        dummyObj.scale.setScalar(scale);
+        dummyObj.updateMatrix();
+        mesh.setMatrixAt(idx, dummyObj.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // Animate edges extending smoothly from parent -> child
+    const geom = edgeGeomRef.current;
+    if (geom && visibleEdges.length > 0) {
+      const posAttr = geom.getAttribute('position') as THREE.BufferAttribute;
+      const arr = posAttr.array as Float32Array;
+      for (let i = 0; i < visibleEdges.length; i++) {
+        const edge = visibleEdges[i];
+        const a = posMap.get(edge.from.toLowerCase())!;
+        const b = posMap.get(edge.to.toLowerCase())!;
+        const edgeT = easeOutCubic((p - edge.hop_number) / 0.55);
+        const off = i * 6;
+        arr[off] = a[0];
+        arr[off + 1] = a[1];
+        arr[off + 2] = a[2];
+        arr[off + 3] = a[0] + (b[0] - a[0]) * edgeT;
+        arr[off + 4] = a[1] + (b[1] - a[1]) * edgeT;
+        arr[off + 5] = a[2] + (b[2] - a[2]) * edgeT;
+      }
+      posAttr.needsUpdate = true;
+    }
+
+    // Auto-Camera choreography: Hop 0 zoom in -> frontier tracking -> final full-tree zoom out
+    if (autoCamera && isPlaying && controlsRef.current) {
+      const hopSpacing = maxHop > 5 ? 9.0 : 8.0;
+      if (p < 0.7) {
+        targetLookAt.set(0, 0, 0);
+        targetCamPos.set(-4, 4, 14);
+      } else if (p < maxHop + 0.6) {
+        const activeX = Math.min(maxHop, p) * hopSpacing;
+        targetLookAt.set(activeX * 0.72, 0, 0);
+        targetCamPos.set(activeX * 0.55 - 8, 10 + p * 1.6, 22 + p * 4.5);
+      } else {
+        targetLookAt.set(treeCenterX, 0, 0);
+        targetCamPos.set(treeCenterX, 16, treeSpan * 0.98);
+      }
+      const lerpAlpha = Math.min(1, delta * 2.5);
+      camera.position.lerp(targetCamPos, lerpAlpha);
+      controlsRef.current.target.lerp(targetLookAt, lerpAlpha);
+      controlsRef.current.update();
+    }
+  });
+
+  const activeHighlight = useMemo(() => {
+    const out: PositionedNode[] = [...labelNodes];
+    const seen = new Set(out.map(x => x.node.address.toLowerCase()));
+    if (hoveredNode) {
+      const p = posMap.get(hoveredNode.address.toLowerCase());
+      if (p && !seen.has(hoveredNode.address.toLowerCase())) {
+        out.push({node: hoveredNode, position: p, baseRadius: 0.5});
+        seen.add(hoveredNode.address.toLowerCase());
+      }
+    }
+    if (selectedNodeId) {
+      const p = posMap.get(selectedNodeId.toLowerCase());
+      const found = nodes.find(n => n.address.toLowerCase() === selectedNodeId.toLowerCase());
+      if (p && found && !seen.has(selectedNodeId.toLowerCase())) {
+        out.push({node: found, position: p, baseRadius: 0.5});
+      }
+    }
+    return out;
+  }, [labelNodes, hoveredNode, selectedNodeId, posMap, nodes]);
+
+  return (
+    <>
+      <OrbitControls
+        ref={controlsRef}
+        enableDamping
+        dampingFactor={0.08}
+        minDistance={6}
+        maxDistance={220}
+        onStart={() => onUserCameraControl?.()}
+      />
+
+      {visibleEdges.length > 0 && (
+        <lineSegments
+          geometry={edgeGeometry}
+          onClick={(e: ThreeEvent<MouseEvent>) => {
+            e.stopPropagation();
+            if (e.index !== undefined) {
+              const edgeIdx = Math.floor(e.index / 2);
+              if (visibleEdges[edgeIdx]) onSelectEdge(visibleEdges[edgeIdx]);
+            }
+          }}
+        >
+          <lineBasicMaterial
+            vertexColors
+            transparent
+            opacity={focusedNodeIds ? 0.3 : nodes.length > 400 ? 0.38 : 0.76}
+          />
+        </lineSegments>
+      )}
+
+      {NODE_TYPES.map(type => {
+        const items = groupedByType[type];
+        if (items.length === 0) return null;
+        return (
+          <instancedMesh
+            key={type}
+            ref={el => {
+              meshRefs.current[type] = el;
+            }}
+            args={[undefined, undefined, items.length]}
+            onClick={(e: ThreeEvent<MouseEvent>) => {
+              e.stopPropagation();
+              if (e.instanceId !== undefined && items[e.instanceId]) {
+                onSelectNode(items[e.instanceId].node);
+              }
+            }}
+            onPointerMove={(e: ThreeEvent<PointerEvent>) => {
+              e.stopPropagation();
+              if (e.instanceId !== undefined && items[e.instanceId]) {
+                setHoveredNode(items[e.instanceId].node);
+                document.body.style.cursor = 'pointer';
+              }
+            }}
+            onPointerOut={() => {
+              setHoveredNode(null);
+              document.body.style.cursor = 'auto';
+            }}
+          >
+            <sphereGeometry args={[1, 14, 14]} />
+            <meshStandardMaterial roughness={0.35} metalness={0.15} />
+          </instancedMesh>
+        );
+      })}
+
+      {activeHighlight.slice(0, 24).map(({node, position}) => {
+        const isSelected = selectedNodeId?.toLowerCase() === node.address.toLowerCase();
+        return (
+          <group key={node.id} position={position}>
+            {isSelected && (
+              <mesh rotation={[Math.PI / 2, 0, 0]}>
+                <ringGeometry args={[0.9, 1.15, 32]} />
+                <meshBasicMaterial color="#d1b782" side={THREE.DoubleSide} />
+              </mesh>
+            )}
+            <Html position={[0, 1.0, 0]} center distanceFactor={28} style={{pointerEvents: 'none'}}>
+              <div
+                style={{
+                  background: 'rgba(17, 19, 24, 0.94)',
+                  border: `1px solid ${isSelected ? '#d1b782' : 'rgba(237,232,222,0.2)'}`,
+                  borderRadius: '4px',
+                  padding: '2px 6px',
+                  color: '#ede8de',
+                  fontSize: '11px',
+                  fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {node.exit ? `${node.exit.name} · ` : node.boundary ? `${node.boundary.kind} · ` : ''}
+                {short(node.address)}
+              </div>
+            </Html>
+          </group>
+        );
+      })}
+    </>
+  );
+};
+````
+
 ## File: new-ui/src/InvestigationApp.tsx
 ````typescript
 import {useEffect, useMemo, useRef, useState} from 'react';
@@ -12051,6 +12471,9 @@ import {
   Download,
   FileText,
   History,
+  Maximize2,
+  Minimize2,
+  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -12141,6 +12564,11 @@ export default function InvestigationApp() {
   const [selectedEdge, setSelectedEdge] = useState<GraphEdgeData | null>(null);
   const [viewMode, setViewMode] = useState<'3D' | '2D'>('3D');
   const [resetViewTrigger, setResetViewTrigger] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState<0.5 | 1 | 2 | 4>(1);
+  const [replayTrigger, setReplayTrigger] = useState(0);
+  const [autoCamera, setAutoCamera] = useState(true);
+  const [presentationMode, setPresentationMode] = useState(false);
 
   const csrf = useRef('');
   const selection = useRef<string | null>(null);
@@ -12197,6 +12625,8 @@ export default function InvestigationApp() {
     setSelectedNode(null);
     setSelectedEdge(null);
     setFocusedFindingIdx(null);
+    setIsPlaying(false);
+    setReplayTrigger(0);
     if (!selected) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -12527,8 +12957,9 @@ export default function InvestigationApp() {
         </div>
       )}
 
-      <div className="workspace">
-        <aside>
+      <div className={'workspace ' + (presentationMode ? 'presentation' : '')}>
+        {!presentationMode && (
+          <aside>
           <div className="section-head">
             <h2>Cases</h2>
             <button onClick={() => refresh().catch(e => setError(e.message))} title="Refresh case list">
@@ -12598,6 +13029,7 @@ export default function InvestigationApp() {
             </>
           )}
         </aside>
+        )}
 
         <main>
           {detail && (
@@ -12651,38 +13083,40 @@ export default function InvestigationApp() {
 
               {result ? (
                 <>
-                  <section className="kpi-grid" aria-label="Case summary metrics">
-                    <div className="kpi-card">
-                      <p className="kpi-label">Traced amount</p>
-                      <p className="kpi-value">
-                        {formatUnits(result.principal_raw, result.decimals ?? 18)}
-                      </p>
-                      <p className="kpi-sub">
-                        {result.asset || 'native'} ({result.decimals ?? 18} decimals)
-                      </p>
-                    </div>
-                    <div className="kpi-card">
-                      <p className="kpi-label">Addresses examined</p>
-                      <p className="kpi-value">{result.nodes.length}</p>
-                      <p className="kpi-sub">Observed in scope</p>
-                    </div>
-                    <div className="kpi-card">
-                      <p className="kpi-label">Observed transfers</p>
-                      <p className="kpi-value">{result.edges.length}</p>
-                      <p className="kpi-sub">
-                        Hops {mappedGraph.minHop}–{mappedGraph.maxHop}
-                      </p>
-                    </div>
-                    <div className="kpi-card">
-                      <p className="kpi-label">Exits / Boundaries</p>
-                      <p className="kpi-value">
-                        {result.exits.length} / {result.boundaries.length}
-                      </p>
-                      <p className="kpi-sub">
-                        {result.exits.length > 0 ? 'VASP reached' : 'Unresolved'}
-                      </p>
-                    </div>
-                  </section>
+                  {!presentationMode && (
+                    <section className="kpi-grid" aria-label="Case summary metrics">
+                      <div className="kpi-card">
+                        <p className="kpi-label">Traced amount</p>
+                        <p className="kpi-value">
+                          {formatUnits(result.principal_raw, result.decimals ?? 18)}
+                        </p>
+                        <p className="kpi-sub">
+                          {result.asset || 'native'} ({result.decimals ?? 18} decimals)
+                        </p>
+                      </div>
+                      <div className="kpi-card">
+                        <p className="kpi-label">Addresses examined</p>
+                        <p className="kpi-value">{result.nodes.length}</p>
+                        <p className="kpi-sub">Observed in scope</p>
+                      </div>
+                      <div className="kpi-card">
+                        <p className="kpi-label">Observed transfers</p>
+                        <p className="kpi-value">{result.edges.length}</p>
+                        <p className="kpi-sub">
+                          Hops {mappedGraph.minHop}–{mappedGraph.maxHop}
+                        </p>
+                      </div>
+                      <div className="kpi-card">
+                        <p className="kpi-label">Exits / Boundaries</p>
+                        <p className="kpi-value">
+                          {result.exits.length} / {result.boundaries.length}
+                        </p>
+                        <p className="kpi-sub">
+                          {result.exits.length > 0 ? 'VASP reached' : 'Unresolved'}
+                        </p>
+                      </div>
+                    </section>
+                  )}
 
                   <div className={'graph-split ' + (hasInspector ? 'with-inspector' : '')}>
                     <div className="graph-panel">
@@ -12752,12 +13186,71 @@ export default function InvestigationApp() {
                             setSelectedNode(null);
                             setSelectedEdge(null);
                           }}
+                          isPlaying={isPlaying}
+                          playbackSpeed={playbackSpeed}
+                          replayTrigger={replayTrigger}
+                          autoCamera={autoCamera}
+                          onUserCameraControl={() => setAutoCamera(false)}
+                          onPlaybackComplete={() => setIsPlaying(false)}
+                          presentationMode={presentationMode}
                         />
                       ) : (
                         <TransferGraph
                           nodes={result.nodes}
                           edges={result.edges.filter(e => e.hop_number <= visibleHop)}
                         />
+                      )}
+
+                      {viewMode === '3D' && mappedGraph.nodes.length > 0 && (
+                        <div className="replay-bar" aria-label="3D tree replay controls">
+                          <button
+                            className="primary"
+                            onClick={() => {
+                              if (!isPlaying && replayTrigger === 0) {
+                                setVisibleHop(mappedGraph.maxHop);
+                                setAutoCamera(true);
+                                setReplayTrigger(t => t + 1);
+                                setIsPlaying(true);
+                              } else {
+                                setIsPlaying(p => !p);
+                              }
+                            }}
+                          >
+                            {isPlaying ? <Pause size={16} strokeWidth={1.5} /> : <Play size={16} strokeWidth={1.5} />}
+                            {isPlaying ? 'Pause' : 'Play'}
+                          </button>
+                          <button
+                            onClick={() => {
+                              setVisibleHop(mappedGraph.maxHop);
+                              setAutoCamera(true);
+                              setReplayTrigger(t => t + 1);
+                              setIsPlaying(true);
+                            }}
+                          >
+                            <RotateCcw size={16} strokeWidth={1.5} />
+                            Replay
+                          </button>
+                          <select
+                            aria-label="Playback speed"
+                            value={playbackSpeed}
+                            onChange={e => setPlaybackSpeed(Number(e.target.value) as 0.5 | 1 | 2 | 4)}
+                          >
+                            <option value={0.5}>0.5x</option>
+                            <option value={1}>1x</option>
+                            <option value={2}>2x</option>
+                            <option value={4}>4x</option>
+                          </select>
+                          <button
+                            className={autoCamera ? 'primary' : ''}
+                            onClick={() => setAutoCamera(a => !a)}
+                          >
+                            Auto-Camera: {autoCamera ? 'On' : 'Off'}
+                          </button>
+                          <button onClick={() => setPresentationMode(m => !m)}>
+                            {presentationMode ? <Minimize2 size={16} strokeWidth={1.5} /> : <Maximize2 size={16} strokeWidth={1.5} />}
+                            {presentationMode ? 'Exit Presentation' : 'Presentation Mode'}
+                          </button>
+                        </div>
                       )}
 
                       {mappedGraph.maxHop > mappedGraph.minHop && (
@@ -13328,204 +13821,6 @@ function EvidenceInspection({detail}: {detail: any}) {
     </article>
   );
 }
-````
-
-## File: docker-compose.yml
-````yaml
-include:
-  - path: ./docker/compose.investigation.yml
-    project_directory: ./docker
-````
-
-## File: backend/investigation/store.py
-````python
-import hashlib
-import json
-import os
-import time
-import uuid
-from sqlalchemy import Column, String, Integer, Float, JSON, Text, create_engine, event
-from sqlalchemy.orm import declarative_base, sessionmaker
-
-Base = declarative_base()
-_raw_db_url = next(
-    (os.getenv(k, '').strip() for k in ('DATABASE_URL', 'TRACEX_DATABASE_URL', 'TRACEX_POSTGRES_URL', 'POSTGRES_URL') if '://' in os.getenv(k, '')),
-    '',
-)
-if _raw_db_url.startswith('postgres://'):
-    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgres://'):]
-elif _raw_db_url.startswith('postgresql+psycopg://'):
-    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql+psycopg://'):]
-elif _raw_db_url.startswith('postgresql://'):
-    _raw_db_url = 'postgresql+psycopg2://' + _raw_db_url[len('postgresql://'):]
-if '://' not in _raw_db_url:
-    _raw_db_url = 'sqlite:////tmp/cryptofraud.db' if os.getenv('VERCEL') else 'sqlite:///./cryptofraud.db'
-DATABASE_URL = _raw_db_url
-engine = create_engine(DATABASE_URL, pool_pre_ping=True,
-                       connect_args={'check_same_thread': False, 'timeout': 30} if DATABASE_URL.startswith('sqlite') else {})
-if DATABASE_URL.startswith('sqlite'):
-    @event.listens_for(engine, 'connect')
-    def sqlite_config(connection, _):
-        connection.execute('PRAGMA journal_mode=WAL')
-        connection.execute('PRAGMA busy_timeout=30000')
-Session = sessionmaker(engine, expire_on_commit=False)
-
-def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
-
-class User(Base):
-    __tablename__ = 'investigation_users'
-    username = Column(String, primary_key=True)
-    password_hash = Column(String, nullable=False)
-    role = Column(String, nullable=False, default='INVESTIGATOR')
-    disabled = Column(Integer, default=0)
-
-class LoginSession(Base):
-    __tablename__ = 'investigation_sessions'
-    token_hash = Column(String, primary_key=True)
-    username = Column(String, nullable=False, index=True)
-    expires = Column(Float, nullable=False)
-
-class Case(Base):
-    __tablename__ = 'investigation_cases'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    owner = Column(String, nullable=False, index=True)
-    reference = Column(String, nullable=False)
-    mode = Column(String, nullable=False)
-    request = Column(JSON, nullable=False)
-    status = Column(String, nullable=False, default='queued')
-    result = Column(JSON, nullable=True)
-    error = Column(Text, nullable=True)
-    created = Column(Float, default=time.time)
-    lease_until = Column(Float, default=0)
-    lease_token = Column(String, nullable=True)
-    attempts = Column(Integer, default=0)
-
-class AuditEvent(Base):
-    __tablename__ = 'investigation_audit'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    case_id = Column(String, index=True, nullable=False)
-    actor = Column(String, nullable=False)
-    action = Column(String, nullable=False)
-    timestamp = Column(Float, default=time.time)
-    details = Column(JSON, nullable=False)
-    content_hash = Column(String, nullable=False)
-
-class Evidence(Base):
-    __tablename__ = 'investigation_evidence'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    content = Column(JSON, nullable=False)
-    captured = Column(Float, default=time.time)
-
-class Export(Base):
-    __tablename__ = 'investigation_exports'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    manifest = Column(JSON, nullable=False)
-    bundle = Column(JSON, nullable=False)
-
-class Label(Base):
-    __tablename__ = 'investigation_labels'
-    id = Column(String, primary_key=True)
-    chain = Column(String, nullable=False)
-    address = Column(String, nullable=False)
-    name = Column(String, nullable=False)
-    kind = Column(String, nullable=False)
-    source = Column(String, nullable=False)
-    verified_at = Column(String, nullable=False)
-    details = Column(JSON, nullable=False)
-
-class LoginAttempt(Base):
-    __tablename__ = 'investigation_login_attempts'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    key = Column(String, nullable=False, index=True)
-    timestamp = Column(Float, default=time.time)
-
-class WorkerHeartbeat(Base):
-    __tablename__ = 'investigation_worker_heartbeat'
-    id = Column(String, primary_key=True)
-    updated = Column(Float, nullable=False)
-
-class TraceWork(Base):
-    """Additive schema: durable run metadata, independent of worker leases."""
-    __tablename__ = 'investigation_trace_work'
-    case_id = Column(String, primary_key=True)
-    payload = Column(JSON, nullable=False)
-
-class RetentionControl(Base):
-    __tablename__ = 'investigation_retention'
-    case_id = Column(String, primary_key=True)
-    hold = Column(Integer, nullable=False, default=1)
-    reason = Column(Text, nullable=False)
-
-def audit(db, case_id, actor, action, details):
-    record = {'case_id': case_id, 'actor': actor, 'action': action, 'details': details, 'timestamp': time.time()}
-    db.add(AuditEvent(**record, content_hash=digest(record)))
-
-def initialize():
-    Base.metadata.create_all(engine)
-
-class Complaint(Base):
-    __tablename__ = 'investigation_complaints'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    owner = Column(String, nullable=False, index=True)
-    payload = Column(JSON, nullable=False)
-    candidates = Column(JSON, default=list)
-    limitations = Column(JSON, default=list)
-    created = Column(Float, default=time.time)
-    status = Column(String, default='searching')
-
-class LabelVersion(Base):
-    __tablename__ = 'investigation_label_versions'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    label_id = Column(String, nullable=False, index=True)
-    payload = Column(JSON, nullable=False)
-    reviewer = Column(String, nullable=False)
-    created = Column(Float, default=time.time)
-    sha256 = Column(String, nullable=False)
-
-class RegistryImport(Base):
-    __tablename__ = 'investigation_registry_imports'
-    id = Column(String, primary_key=True)
-    owner = Column(String, nullable=False)
-    payload = Column(JSON, nullable=False)
-    sha256 = Column(String, nullable=False)
-    expires = Column(Float, nullable=False)
-    approved_at = Column(Float, nullable=True)
-
-class Watch(Base):
-    __tablename__ = 'investigation_watches'
-    case_id = Column(String, primary_key=True)
-    owner = Column(String, nullable=False)
-    enabled = Column(Integer, default=1)
-    interval = Column(Integer, default=300)
-    next_run = Column(Float, default=time.time)
-    lease = Column(String, nullable=True)
-    last_case_id = Column(String, nullable=True)
-    state = Column(JSON, default=dict)
-
-class Alert(Base):
-    __tablename__ = 'investigation_alerts'
-    id = Column(String, primary_key=True)
-    case_id = Column(String, nullable=False, index=True)
-    kind = Column(String, nullable=False)
-    payload = Column(JSON, nullable=False)
-    created = Column(Float, default=time.time)
-    acknowledged_by = Column(String, nullable=True)
-
-class CaseReview(Base):
-    __tablename__ = 'investigation_reviews'
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
-    case_id = Column(String, nullable=False, index=True)
-    actor = Column(String, nullable=False)
-    decision = Column(String, nullable=False)
-    note = Column(Text, nullable=False)
-    result_sha256 = Column(String, nullable=False)
-    created = Column(Float, default=time.time)
 ````
 
 ## File: new-ui/package.json

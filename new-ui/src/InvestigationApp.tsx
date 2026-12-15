@@ -3,6 +3,9 @@ import {
   Download,
   FileText,
   History,
+  Maximize2,
+  Minimize2,
+  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -93,6 +96,11 @@ export default function InvestigationApp() {
   const [selectedEdge, setSelectedEdge] = useState<GraphEdgeData | null>(null);
   const [viewMode, setViewMode] = useState<'3D' | '2D'>('3D');
   const [resetViewTrigger, setResetViewTrigger] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState<0.5 | 1 | 2 | 4>(1);
+  const [replayTrigger, setReplayTrigger] = useState(0);
+  const [autoCamera, setAutoCamera] = useState(true);
+  const [presentationMode, setPresentationMode] = useState(false);
 
   const csrf = useRef('');
   const selection = useRef<string | null>(null);
@@ -149,6 +157,8 @@ export default function InvestigationApp() {
     setSelectedNode(null);
     setSelectedEdge(null);
     setFocusedFindingIdx(null);
+    setIsPlaying(false);
+    setReplayTrigger(0);
     if (!selected) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -479,8 +489,9 @@ export default function InvestigationApp() {
         </div>
       )}
 
-      <div className="workspace">
-        <aside>
+      <div className={'workspace ' + (presentationMode ? 'presentation' : '')}>
+        {!presentationMode && (
+          <aside>
           <div className="section-head">
             <h2>Cases</h2>
             <button onClick={() => refresh().catch(e => setError(e.message))} title="Refresh case list">
@@ -550,6 +561,7 @@ export default function InvestigationApp() {
             </>
           )}
         </aside>
+        )}
 
         <main>
           {detail && (
@@ -603,38 +615,40 @@ export default function InvestigationApp() {
 
               {result ? (
                 <>
-                  <section className="kpi-grid" aria-label="Case summary metrics">
-                    <div className="kpi-card">
-                      <p className="kpi-label">Traced amount</p>
-                      <p className="kpi-value">
-                        {formatUnits(result.principal_raw, result.decimals ?? 18)}
-                      </p>
-                      <p className="kpi-sub">
-                        {result.asset || 'native'} ({result.decimals ?? 18} decimals)
-                      </p>
-                    </div>
-                    <div className="kpi-card">
-                      <p className="kpi-label">Addresses examined</p>
-                      <p className="kpi-value">{result.nodes.length}</p>
-                      <p className="kpi-sub">Observed in scope</p>
-                    </div>
-                    <div className="kpi-card">
-                      <p className="kpi-label">Observed transfers</p>
-                      <p className="kpi-value">{result.edges.length}</p>
-                      <p className="kpi-sub">
-                        Hops {mappedGraph.minHop}–{mappedGraph.maxHop}
-                      </p>
-                    </div>
-                    <div className="kpi-card">
-                      <p className="kpi-label">Exits / Boundaries</p>
-                      <p className="kpi-value">
-                        {result.exits.length} / {result.boundaries.length}
-                      </p>
-                      <p className="kpi-sub">
-                        {result.exits.length > 0 ? 'VASP reached' : 'Unresolved'}
-                      </p>
-                    </div>
-                  </section>
+                  {!presentationMode && (
+                    <section className="kpi-grid" aria-label="Case summary metrics">
+                      <div className="kpi-card">
+                        <p className="kpi-label">Traced amount</p>
+                        <p className="kpi-value">
+                          {formatUnits(result.principal_raw, result.decimals ?? 18)}
+                        </p>
+                        <p className="kpi-sub">
+                          {result.asset || 'native'} ({result.decimals ?? 18} decimals)
+                        </p>
+                      </div>
+                      <div className="kpi-card">
+                        <p className="kpi-label">Addresses examined</p>
+                        <p className="kpi-value">{result.nodes.length}</p>
+                        <p className="kpi-sub">Observed in scope</p>
+                      </div>
+                      <div className="kpi-card">
+                        <p className="kpi-label">Observed transfers</p>
+                        <p className="kpi-value">{result.edges.length}</p>
+                        <p className="kpi-sub">
+                          Hops {mappedGraph.minHop}–{mappedGraph.maxHop}
+                        </p>
+                      </div>
+                      <div className="kpi-card">
+                        <p className="kpi-label">Exits / Boundaries</p>
+                        <p className="kpi-value">
+                          {result.exits.length} / {result.boundaries.length}
+                        </p>
+                        <p className="kpi-sub">
+                          {result.exits.length > 0 ? 'VASP reached' : 'Unresolved'}
+                        </p>
+                      </div>
+                    </section>
+                  )}
 
                   <div className={'graph-split ' + (hasInspector ? 'with-inspector' : '')}>
                     <div className="graph-panel">
@@ -704,12 +718,71 @@ export default function InvestigationApp() {
                             setSelectedNode(null);
                             setSelectedEdge(null);
                           }}
+                          isPlaying={isPlaying}
+                          playbackSpeed={playbackSpeed}
+                          replayTrigger={replayTrigger}
+                          autoCamera={autoCamera}
+                          onUserCameraControl={() => setAutoCamera(false)}
+                          onPlaybackComplete={() => setIsPlaying(false)}
+                          presentationMode={presentationMode}
                         />
                       ) : (
                         <TransferGraph
                           nodes={result.nodes}
                           edges={result.edges.filter(e => e.hop_number <= visibleHop)}
                         />
+                      )}
+
+                      {viewMode === '3D' && mappedGraph.nodes.length > 0 && (
+                        <div className="replay-bar" aria-label="3D tree replay controls">
+                          <button
+                            className="primary"
+                            onClick={() => {
+                              if (!isPlaying && replayTrigger === 0) {
+                                setVisibleHop(mappedGraph.maxHop);
+                                setAutoCamera(true);
+                                setReplayTrigger(t => t + 1);
+                                setIsPlaying(true);
+                              } else {
+                                setIsPlaying(p => !p);
+                              }
+                            }}
+                          >
+                            {isPlaying ? <Pause size={16} strokeWidth={1.5} /> : <Play size={16} strokeWidth={1.5} />}
+                            {isPlaying ? 'Pause' : 'Play'}
+                          </button>
+                          <button
+                            onClick={() => {
+                              setVisibleHop(mappedGraph.maxHop);
+                              setAutoCamera(true);
+                              setReplayTrigger(t => t + 1);
+                              setIsPlaying(true);
+                            }}
+                          >
+                            <RotateCcw size={16} strokeWidth={1.5} />
+                            Replay
+                          </button>
+                          <select
+                            aria-label="Playback speed"
+                            value={playbackSpeed}
+                            onChange={e => setPlaybackSpeed(Number(e.target.value) as 0.5 | 1 | 2 | 4)}
+                          >
+                            <option value={0.5}>0.5x</option>
+                            <option value={1}>1x</option>
+                            <option value={2}>2x</option>
+                            <option value={4}>4x</option>
+                          </select>
+                          <button
+                            className={autoCamera ? 'primary' : ''}
+                            onClick={() => setAutoCamera(a => !a)}
+                          >
+                            Auto-Camera: {autoCamera ? 'On' : 'Off'}
+                          </button>
+                          <button onClick={() => setPresentationMode(m => !m)}>
+                            {presentationMode ? <Minimize2 size={16} strokeWidth={1.5} /> : <Maximize2 size={16} strokeWidth={1.5} />}
+                            {presentationMode ? 'Exit Presentation' : 'Presentation Mode'}
+                          </button>
+                        </div>
                       )}
 
                       {mappedGraph.maxHop > mappedGraph.minHop && (
