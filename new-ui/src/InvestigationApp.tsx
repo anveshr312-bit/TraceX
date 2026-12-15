@@ -2,6 +2,7 @@ import {useEffect, useRef, useState} from 'react';
 import {Download, FileText, History, Play, RefreshCw, RotateCcw, Upload, X} from 'lucide-react';
 import './investigation.css';
 import {ComplaintIntake, RegistryPanel, CaseWorkflow} from './WorkflowPanels';
+import {ForensicCanvas3D} from './components/studio/ForensicCanvas3D';
 
 type Event = {
   id: string;
@@ -632,7 +633,13 @@ export default function InvestigationApp() {
                   )}
 
                   <h3>Observed transfer graph</h3>
-                  <TransferGraph nodes={result.nodes} edges={result.edges} />
+                  <TraceGraphPanel
+                    nodes={result.nodes}
+                    edges={result.edges}
+                    exits={result.exits}
+                    boundaries={result.boundaries}
+                    onInspectEvidence={(eid: string) => action(`/cases/${active.id}/evidence/${eid}`)}
+                  />
                   <p className="muted">
                     Edges are transfers, not proof of common ownership. Amounts below are exact; no fiat conversion or account balance is inferred.
                   </p>
@@ -859,7 +866,217 @@ export default function InvestigationApp() {
   );
 }
 
-function TransferGraph({nodes, edges}: {nodes: string[]; edges: Event[]}) {
+function TraceGraphPanel({
+  nodes,
+  edges,
+  exits,
+  boundaries,
+  onInspectEvidence,
+}: {
+  nodes: string[];
+  edges: Event[];
+  exits: any[];
+  boundaries: any[];
+  onInspectEvidence: (id: string) => void;
+}) {
+  const maxHop = edges.length > 0 ? Math.max(...edges.map(e => e.hop_number)) : 0;
+  const [viewMode, setViewMode] = useState<'3D' | '2D'>('3D');
+  const [visibleHop, setVisibleHop] = useState<number>(maxHop);
+  const [resetViewTrigger, setResetViewTrigger] = useState(0);
+  const [selectedAddress, setSelectedAddress] = useState<string | null>(null);
+  const [selectedEdge, setSelectedEdge] = useState<Event | null>(null);
+
+  useEffect(() => {
+    setVisibleHop(maxHop);
+    setSelectedAddress(null);
+    setSelectedEdge(null);
+  }, [maxHop, nodes.length, edges.length]);
+
+  const selectedNodeInfo = selectedAddress
+    ? (() => {
+        const lower = selectedAddress.toLowerCase();
+        const incoming = edges.filter(e => e.to.toLowerCase() === lower);
+        const outgoing = edges.filter(e => e.from.toLowerCase() === lower);
+        const exitMatch = (exits || []).find(x => String(x.address || '').toLowerCase() === lower);
+        const boundaryMatch = (boundaries || []).find(b => String(b.address || '').toLowerCase() === lower);
+        const minHop =
+          edges.length > 0 && edges[0].from.toLowerCase() === lower
+            ? 0
+            : incoming.length > 0
+            ? Math.min(...incoming.map(e => e.hop_number + 1))
+            : outgoing.length > 0
+            ? Math.min(...outgoing.map(e => e.hop_number))
+            : 0;
+        const evidenceIds = Array.from(new Set([...incoming, ...outgoing].map(e => e.evidence_id)));
+        return {incoming, outgoing, exitMatch, boundaryMatch, minHop, evidenceIds};
+      })()
+    : null;
+
+  return (
+    <div className="graph-panel">
+      <div className="graph-toolbar">
+        <div className="graph-legend">
+          <span className="legend-item">
+            <span className="legend-swatch" style={{background: '#e5484d'}} />
+            Origin
+          </span>
+          <span className="legend-item">
+            <span className="legend-swatch" style={{background: '#79a6bf'}} />
+            Observed
+          </span>
+          <span className="legend-item">
+            <span className="legend-swatch" style={{background: '#d1b782'}} />
+            Boundary
+          </span>
+          <span className="legend-item">
+            <span className="legend-swatch" style={{background: '#4cc38a'}} />
+            VASP Exit
+          </span>
+          <span className="muted">
+            {nodes.length} addresses · {edges.length} transfers
+          </span>
+        </div>
+        <div className="btn-row" style={{margin: 0}}>
+          <button
+            className={viewMode === '3D' ? 'primary' : ''}
+            onClick={() => setViewMode(v => (v === '3D' ? '2D' : '3D'))}
+          >
+            {viewMode === '3D' ? 'Switch to 2D' : 'Switch to 3D'}
+          </button>
+          {viewMode === '3D' && (
+            <button onClick={() => setResetViewTrigger(t => t + 1)}>
+              <RotateCcw size={16} strokeWidth={1.5} />
+              Reset camera
+            </button>
+          )}
+        </div>
+      </div>
+
+      {viewMode === '3D' ? (
+        <ForensicCanvas3D
+          nodes={nodes}
+          edges={edges}
+          exits={exits}
+          boundaries={boundaries}
+          visibleHop={visibleHop}
+          selectedAddress={selectedAddress}
+          selectedEdgeId={selectedEdge?.id || null}
+          onSelectNode={addr => {
+            setSelectedEdge(null);
+            setSelectedAddress(addr);
+          }}
+          onSelectEdge={edge => {
+            setSelectedAddress(null);
+            setSelectedEdge(edge);
+          }}
+          resetViewTrigger={resetViewTrigger}
+          onDeselect={() => {
+            setSelectedAddress(null);
+            setSelectedEdge(null);
+          }}
+        />
+      ) : (
+        <TransferGraph nodes={nodes} edges={edges.filter(e => e.hop_number <= visibleHop)} />
+      )}
+
+      {maxHop > 0 && (
+        <div className="hop-bar">
+          <span>
+            Hop filter: 0 → {visibleHop} (of {maxHop})
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={maxHop}
+            step={1}
+            value={visibleHop}
+            onChange={e => setVisibleHop(Number(e.target.value))}
+            aria-label="Filter visible hops"
+          />
+          <button onClick={() => setVisibleHop(maxHop)} disabled={visibleHop === maxHop}>
+            Show all
+          </button>
+        </div>
+      )}
+
+      {selectedAddress && selectedNodeInfo && (
+        <div className="graph-inspector">
+          <div className="inspection-head">
+            <h4>Selected address</h4>
+            <button onClick={() => setSelectedAddress(null)}>
+              <X size={16} strokeWidth={1.5} />
+              Close
+            </button>
+          </div>
+          <dl>
+            <dt>Address</dt>
+            <dd className="address">{selectedAddress}</dd>
+            <dt>Observed hop</dt>
+            <dd>{selectedNodeInfo.minHop}</dd>
+            <dt>Observed transfers</dt>
+            <dd>
+              {selectedNodeInfo.incoming.length} inbound · {selectedNodeInfo.outgoing.length} outbound
+            </dd>
+            <dt>Attribution / status</dt>
+            <dd>
+              {selectedNodeInfo.exitMatch
+                ? `Reviewed VASP: ${selectedNodeInfo.exitMatch.name} (${selectedNodeInfo.exitMatch.kind})`
+                : selectedNodeInfo.boundaryMatch
+                ? `Protocol boundary: ${selectedNodeInfo.boundaryMatch.kind}`
+                : 'Unattributed address'}
+            </dd>
+          </dl>
+          {selectedNodeInfo.evidenceIds.length > 0 && (
+            <div className="btn-row">
+              {selectedNodeInfo.evidenceIds.map(eid => (
+                <button key={eid} onClick={() => onInspectEvidence(eid)}>
+                  Inspect evidence {short(eid)}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {selectedEdge && (
+        <div className="graph-inspector">
+          <div className="inspection-head">
+            <h4>Selected transfer</h4>
+            <button onClick={() => setSelectedEdge(null)}>
+              <X size={16} strokeWidth={1.5} />
+              Close
+            </button>
+          </div>
+          <dl>
+            <dt>From → To</dt>
+            <dd className="address">
+              {selectedEdge.from} → {selectedEdge.to}
+            </dd>
+            <dt>Hop number</dt>
+            <dd>{selectedEdge.hop_number}</dd>
+            <dt>Observed amount</dt>
+            <dd>
+              {selectedEdge.amount} ({selectedEdge.asset})
+            </dd>
+            <dt>Attributed upper bound</dt>
+            <dd>{exact(selectedEdge.attributed_raw, selectedEdge.decimals)}</dd>
+            <dt>Transaction hash</dt>
+            <dd className="address">{selectedEdge.tx_hash}</dd>
+            <dt>Timestamp</dt>
+            <dd>{new Date(selectedEdge.timestamp * 1000).toISOString()}</dd>
+          </dl>
+          <div className="btn-row">
+            <button onClick={() => onInspectEvidence(selectedEdge.evidence_id)}>
+              Inspect evidence {short(selectedEdge.evidence_id)}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TransferGraph({nodes, edges}: {nodes: string[]; edges: Event[]}){
   const visible = nodes.slice(0, 60);
   const cols = 5;
   const colW = 200;

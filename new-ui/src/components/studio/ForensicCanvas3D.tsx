@@ -1,50 +1,39 @@
-import React, { Suspense } from 'react';
-import { Canvas } from '@react-three/fiber';
-import { Stars } from '@react-three/drei';
-import { EffectComposer, Bloom, ChromaticAberration, Noise, Vignette } from '@react-three/postprocessing';
+import React, {Suspense} from 'react';
+import {Canvas} from '@react-three/fiber';
 import * as THREE from 'three';
-import { GraphVisualizer } from './Scene3D';
-import { GraphNodeData, GraphEdgeData, NodeType } from '../../types/graph3d';
+import {CaseEdge, Scene3D} from './Scene3D';
 
 interface ForensicCanvas3DProps {
-  nodes: GraphNodeData[];
-  edges: GraphEdgeData[];
-  selectedNode: GraphNodeData | null;
-  onSelectNode: (node: GraphNodeData) => void;
-  hoveredNodeId: string | null;
-  onHoverNode: (nodeId: string | null) => void;
-  hiddenNodeTypes: Set<NodeType>;
-  timelineBlock: number;
-  focusedNodeIds: string[] | null;
-  dimensionMode: '3D' | '2D';
-  currentHop: number;
-  playbackSpeed: 0.5 | 1 | 2;
+  nodes: string[];
+  edges: CaseEdge[];
+  exits: any[];
+  boundaries: any[];
+  visibleHop: number;
+  selectedAddress: string | null;
+  selectedEdgeId: string | null;
+  onSelectNode: (address: string) => void;
+  onSelectEdge: (edge: CaseEdge) => void;
   resetViewTrigger: number;
   onDeselect?: () => void;
 }
 
-const CHROMATIC_OFFSET = new THREE.Vector2(0.0004, 0.0004);
-
 export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
   nodes,
   edges,
-  selectedNode,
+  exits,
+  boundaries,
+  visibleHop,
+  selectedAddress,
+  selectedEdgeId,
   onSelectNode,
-  hoveredNodeId,
-  onHoverNode,
-  hiddenNodeTypes,
-  timelineBlock,
-  focusedNodeIds,
-  dimensionMode,
-  currentHop,
-  playbackSpeed,
+  onSelectEdge,
   resetViewTrigger,
   onDeselect,
 }) => {
   return (
-    <div className="absolute inset-0 w-full h-full bg-[#020617] overflow-hidden select-none">
+    <div className="canvas-3d-frame">
       <Canvas
-        camera={{ position: [0, 15, 55], fov: 48 }}
+        camera={{position: [0, 10, 32], fov: 46}}
         onPointerMissed={() => onDeselect?.()}
         gl={{
           antialias: true,
@@ -54,56 +43,24 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
         }}
         dpr={[1, 2]}
       >
-        {/* Layer 0: Scene Fog & Stars */}
-        <color attach="background" args={['#020617']} />
-        <fog attach="fog" args={['#020617', 25, 95]} />
+        <color attach="background" args={['#141418']} />
+        <ambientLight intensity={0.65} />
+        <directionalLight position={[12, 20, 16]} intensity={0.75} />
 
-        {/* 3000 tiny white particles, radius 300, depth 100, slow rotation */}
-        <Stars
-          radius={300}
-          depth={100}
-          count={3000}
-          factor={2.5}
-          saturation={0}
-          fade
-          speed={0.3}
-        />
-
-        {/* Requirement 1: Keep ONE ambient light (intensity 0.4) + ONE directional light (intensity 0.6) */}
-        <ambientLight intensity={0.4} />
-        <directionalLight position={[10, 20, 15]} intensity={0.6} />
-
-        {/* Layer 1: 3D Force-Directed Graph */}
         <Suspense fallback={null}>
-          <GraphVisualizer
+          <Scene3D
             nodes={nodes}
             edges={edges}
-            selectedNode={selectedNode}
+            exits={exits}
+            boundaries={boundaries}
+            visibleHop={visibleHop}
+            selectedAddress={selectedAddress}
+            selectedEdgeId={selectedEdgeId}
             onSelectNode={onSelectNode}
-            hoveredNodeId={hoveredNodeId}
-            onHoverNode={onHoverNode}
-            hiddenNodeTypes={hiddenNodeTypes}
-            timelineBlock={timelineBlock}
-            focusedNodeIds={focusedNodeIds}
-            dimensionMode={dimensionMode}
-            currentHop={currentHop}
-            playbackSpeed={playbackSpeed}
+            onSelectEdge={onSelectEdge}
             resetViewTrigger={resetViewTrigger}
           />
         </Suspense>
-
-        {/* Requirement 1: Lower Bloom intensity 1.8 -> 0.6, raise luminanceThreshold 0.2 -> 0.6 */}
-        <EffectComposer>
-          <Bloom
-            luminanceThreshold={0.6}
-            luminanceSmoothing={0.9}
-            intensity={0.6}
-            mipmapBlur
-          />
-          <ChromaticAberration offset={CHROMATIC_OFFSET} />
-          <Noise opacity={0.012} />
-          <Vignette eskil={false} offset={0.1} darkness={0.8} />
-        </EffectComposer>
       </Canvas>
     </div>
   );

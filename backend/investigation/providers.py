@@ -199,8 +199,29 @@ class EVMProvider(Provider):
                 continue
             key = ('decimals', contract, receipt['blockNumber'])
             if key not in self.cache:
-                value, _ = self.rpc('eth_call', [{'to': contract, 'data': '0x313ce567'}, receipt['blockNumber']])
-                self.cache[key] = int(value, 16)
+                try:
+                    value, _ = self.rpc('eth_call', [{'to': contract, 'data': '0x313ce567'}, receipt['blockNumber']])
+                except Unavailable as exc:
+                    if getattr(self, 'focus_asset', None) == contract:
+                        raise
+                    self.reasons.add(f'Skipped ERC-20 log for {contract}: {exc}')
+                    continue
+                dec = None
+                if isinstance(value, str):
+                    clean = value.strip()
+                    if clean.startswith(('0x', '0X')) and len(clean) > 2:
+                        try:
+                            parsed = int(clean, 16)
+                            if 0 <= parsed <= 255:
+                                dec = parsed
+                        except ValueError:
+                            dec = None
+                if dec is None:
+                    if getattr(self, 'focus_asset', None) == contract:
+                        raise Unavailable(f'ERC-20 decimal metadata unavailable for {contract}')
+                    self.reasons.add(f'Skipped ERC-20 log for {contract}: decimal metadata unavailable')
+                    continue
+                self.cache[key] = dec
             output.append(self.event(tx_hash, int(log['logIndex'], 16), '0x'+topics[1][-40:].lower(),
                                      '0x'+topics[2][-40:].lower(), int(log['data'], 16), self.cache[key],
                                      contract, block_num, timestamp, order, eid))

@@ -585,9 +585,14 @@ export function CaseWorkflow({
               <li key={i}>{r.text}</li>
             ))}
           </ul>
-          <a target="_blank" rel="noreferrer" href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${caseId}/report`}>
-            Open printable investigation report
-          </a>
+          <div className="btn-row">
+            <a target="_blank" rel="noreferrer" href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${caseId}/report`}>
+              Open printable investigation report
+            </a>
+            <a target="_blank" rel="noreferrer" href={(import.meta.env.VITE_API_URL || '') + `/api/v1/cases/${caseId}/report.pdf`}>
+              Download static PDF report (pending legal review)
+            </a>
+          </div>
         </>
       ) : (
         <p className="muted">Discovery results appear when tracing finishes.</p>

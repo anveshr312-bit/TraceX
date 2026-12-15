@@ -4,7 +4,7 @@ import uuid
 import html
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 from backend.investigation.auth import current_user, permitted
@@ -229,6 +229,110 @@ def report(case_id:str,user=Depends(current_user)):
         reviews=[{'actor':x.actor,'decision':x.decision,'note':x.note} for x in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id))]
         audit(db,case_id,user.username,'report_generated',{'result_sha256':digest(r),'format':'html'});db.commit()
         return '<!doctype html><html><head><meta charset="utf-8"><title>TraceX investigation report</title><style>body{font:16px system-ui;margin:3em;color:#182230}table{border-collapse:collapse;width:100%;font-size:11px}td,th{border:1px solid #aaa;padding:8px;overflow-wrap:anywhere}h1{font-size:26px}@media print{body{margin:1cm}}</style></head><body><h1>TraceX — unsigned investigation report</h1><p>'+esc(case.reference)+' | '+esc(case.id)+' | '+esc(case.mode)+' | '+esc(case.status)+'</p><p>Owner: '+esc(case.owner)+'; software: '+esc(r['version'])+'</p><p>Result SHA-256: '+digest(r)+'</p><h2>Scope and method</h2><p>'+esc(r['attribution_explanation'])+'</p><p>'+esc('; '.join(r['limitations']))+'</p><h2>Reached VASP endpoints</h2><ul>'+exits+'</ul><p>Customer identity and current account balances are not established. No endpoint listed means unresolved, not absence of VASP involvement.</p><h2>Recommended follow-up</h2><ul>'+recommendations+'</ul><h2>Transfer ledger</h2><p>Attributed values below are integer base units; asset: '+esc(r['asset'])+'; decimals: '+esc(r['decimals'])+'. Do not sum all hops as loss.</p><table><tr><th>Hop</th><th>From</th><th>To</th><th>Observed units</th><th>Attributed base units</th><th>Evidence ID</th></tr>'+rows+'</table><h2>Supervisor reviews</h2><pre>'+esc(reviews)+'</pre><h2>Investigator annotations</h2><pre>'+esc(annotations)+'</pre><h2>Complaint selection</h2><pre>'+esc(case.request.get('complaint','Advanced transaction input'))+'</pre><p>This is not a government certificate, freeze order, ownership determination or legal admissibility claim. Retain the evidence export with this report.</p></body></html>'
+
+def _build_static_pdf(lines: list[str]) -> bytes:
+    """Build a minimal, static, print-ready PDF 1.4 document with no active scripts."""
+    def _pdf_escape(s: str) -> str:
+        ascii_s = s.encode('latin-1', 'replace').decode('latin-1')
+        return ascii_s.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+
+    wrapped: list[str] = []
+    for raw in lines:
+        text = str(raw)
+        if not text:
+            wrapped.append('')
+            continue
+        while len(text) > 92:
+            wrapped.append(text[:92])
+            text = text[92:]
+        wrapped.append(text)
+
+    pages_lines = [wrapped[i:i + 48] for i in range(0, max(1, len(wrapped)), 48)]
+    objects: list[bytes] = []
+    # 1: Catalog, 2: Pages, 3: Font
+    objects.append(b'<< /Type /Catalog /Pages 2 0 R >>')
+    page_ids = []
+    content_start_id = 4
+    for idx in range(len(pages_lines)):
+        page_ids.append(content_start_id + idx * 2)
+    kids = ' '.join(f'{pid} 0 R' for pid in page_ids).encode()
+    objects.append(b'<< /Type /Pages /Kids [ ' + kids + b' ] /Count ' + str(len(page_ids)).encode() + b' >>')
+    objects.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
+
+    for page_chunk in pages_lines:
+        page_id = len(objects) + 1
+        content_id = page_id + 1
+        stream_cmds = ['BT', '/F1 10 Tf', '48 756 Td', '14 TL']
+        for line in page_chunk:
+            stream_cmds.append(f'({_pdf_escape(line)}) Tj T*')
+        stream_cmds.append('ET')
+        stream_bytes = '\n'.join(stream_cmds).encode('latin-1')
+        objects.append(
+            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>'.encode()
+        )
+        objects.append(
+            b'<< /Length ' + str(len(stream_bytes)).encode() + b' >>\nstream\n' + stream_bytes + b'\nendstream'
+        )
+
+    out = bytearray(b'%PDF-1.4\n')
+    offsets = [0]
+    for i, obj in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f'{i} 0 obj\n'.encode())
+        out.extend(obj)
+        out.extend(b'\nendobj\n')
+    xref_pos = len(out)
+    out.extend(f'xref\n0 {len(objects) + 1}\n0000000000 65535 f \n'.encode())
+    for off in offsets[1:]:
+        out.extend(f'{off:010d} 00000 n \n'.encode())
+    out.extend(f'trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n'.encode())
+    return bytes(out)
+
+@router.get('/cases/{case_id}/report.pdf')
+def report_pdf(case_id: str, user=Depends(current_user)):
+    from backend.investigation.discovery import discovery
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if not case.result or case.status not in ('partial', 'completed'):
+            raise HTTPException(409, 'Finished investigation result required')
+        r = case.result
+        d = discovery(r)
+        lines = [
+            'TRACEX - UNSIGNED INVESTIGATION REPORT & DRAFT NOTICE (PENDING LEGAL SIGN-OFF)',
+            f'Reference: {case.reference} | Case ID: {case.id}',
+            f'Mode: {case.mode} | Status: {case.status} | Owner: {case.owner}',
+            f'Engine: {r["version"]} | Result SHA-256: {digest(r)}',
+            'NCRP / SAHYOG Integration: NOT CONNECTED (PENDING approved access and schema)',
+            'Legal Review: PENDING | Statutory Signatory: NONE (Unsigned Draft)',
+            '',
+            'SCOPE AND METHOD:',
+            r['attribution_explanation'],
+        ]
+        if r['limitations']:
+            lines.append('LIMITATIONS: ' + '; '.join(r['limitations']))
+        lines.append('')
+        lines.append('REACHED VASP ENDPOINTS:')
+        if d['endpoints']:
+            for x in d['endpoints']:
+                lines.append(f"- {x['name']} | {x['amount']} {x['asset']} | {x['address']} | Source: {x['source']}")
+        else:
+            lines.append('- None established in this scope (unresolved; not proof of absence).')
+        lines.append('')
+        lines.append(f"TRANSFER LEDGER (Asset: {r['asset']}, Decimals: {r['decimals']}):")
+        for e in r['edges']:
+            lines.append(
+                f"Hop {e['hop_number']}: {e['from']} -> {e['to']} | Obs: {e['amount']} | Attr(raw): {e['attributed_raw']} | Ev: {e['evidence_id']}"
+            )
+        lines.append('')
+        lines.append('DISCLAIMER: Not a freeze order, BSA Section 63 certificate, or legal admissibility claim.')
+        pdf_bytes = _build_static_pdf(lines)
+        audit(db, case_id, user.username, 'report_generated', {'result_sha256': digest(r), 'format': 'pdf'})
+        db.commit()
+        return Response(
+            content=pdf_bytes,
+            media_type='application/pdf',
+            headers={'Content-Disposition': f'attachment; filename="tracex_{case.id}_report.pdf"'},
+        )
 
 @router.get('/cases/{case_id}/discovery')
 def vasp_discovery(case_id:str,user=Depends(current_user)):

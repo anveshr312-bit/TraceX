@@ -467,6 +467,81 @@
   margin: 12px 0;
 }
 
+.ix .graph-panel {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  overflow: hidden;
+  margin: 12px 0;
+}
+
+.ix .graph-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--hairline);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.ix .graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ix .legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ix .legend-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  display: inline-block;
+}
+
+.ix .canvas-3d-frame {
+  position: relative;
+  width: 100%;
+  height: 460px;
+  background: #141418;
+}
+
+.ix .hop-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--hairline);
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ix .hop-bar input[type='range'] {
+  flex: 1 1 180px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  accent-color: var(--accent);
+}
+
+.ix .graph-inspector {
+  padding: 16px 20px;
+  border-top: 1px solid var(--hairline);
+  background: #1a1918;
+}
+
 .ix .graph svg {
   display: block;
   width: 100%;
