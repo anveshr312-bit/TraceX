@@ -20,6 +20,16 @@ if '*' in ORIGINS:
 @asynccontextmanager
 async def lifespan(app):
     initialize()
+    admin_user = os.getenv('TRACEX_BOOTSTRAP_ADMIN_USER', '').strip()
+    admin_pass = os.getenv('TRACEX_BOOTSTRAP_ADMIN_PASSWORD', '')
+    if admin_user and len(admin_pass) >= 14:
+        from backend.investigation.store import User, audit
+        from backend.investigation.auth import password_hash
+        with Session() as db:
+            if not db.get(User, admin_user):
+                db.add(User(username=admin_user, password_hash=password_hash(admin_pass), role='ADMIN', disabled=0))
+                audit(db, 'system', 'bootstrap', 'user_provisioned', {'username': admin_user, 'role': 'ADMIN'})
+                db.commit()
     yield
 
 app = FastAPI(title='TraceX investigation service', version='3.2', lifespan=lifespan)
