@@ -1,0 +1,63 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tracex
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your private environment}
+      POSTGRES_DB: tracex
+    volumes:
+      - investigation_data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U tracex -d tracex"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  backend:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.backend
+    restart: unless-stopped
+    environment: &backend_environment
+      DATABASE_URL: postgresql://tracex:${POSTGRES_PASSWORD}@postgres:5432/tracex
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
+      ETH_RPC_URL: ${ETH_RPC_URL:-}
+      POLYGON_RPC_URL: ${POLYGON_RPC_URL:-}
+      BSC_RPC_URL: ${BSC_RPC_URL:-}
+      ETHERSCAN_API_KEY: ${ETHERSCAN_API_KEY:-}
+      TRONGRID_API_KEY: ${TRONGRID_API_KEY:-}
+      CCTP_V1_TRANSMITTERS: ${CCTP_V1_TRANSMITTERS:-}
+      V2_POOL_REGISTRY: ${V2_POOL_REGISTRY:-}
+      EVM_CONFIRMATIONS: ${EVM_CONFIRMATIONS:-12}
+      TRACEX_MAX_WORK_SLICES: ${TRACEX_MAX_WORK_SLICES:-20}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, -f, http://localhost:8000/api/health]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.backend
+    restart: unless-stopped
+    command: [python, -m, backend.investigation.worker]
+    environment: *backend_environment
+    depends_on:
+      backend:
+        condition: service_healthy
+  frontend:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+volumes:
+  investigation_data:

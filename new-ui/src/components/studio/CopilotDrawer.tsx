@@ -30,7 +30,7 @@ function getHighRisk(nodes: GraphNodeData[], top = 5): GraphNodeData[] {
 }
 
 function getTotalEth(edges: GraphEdgeData[]): number {
-  return edges.reduce((s, e) => s + toEth(e.value || '0'), 0);
+  return edges.reduce((s, e) => s + e.taintAmount, 0);
 }
 
 function answerQuery(
@@ -65,10 +65,10 @@ function answerQuery(
     }
     const top = highRisk[0];
     const list = highRisk.map((n, i) =>
-      `${i + 1}. ${n.label || fmt(n.address)}\n   ${n.address}\n   Risk: ${Math.round((n.riskScore ?? 0) * 100)}%  |  Hop ${(n as any).hopIndex ?? '?'}`
+      `${i + 1}. ${n.label || fmt(n.address)}\n   ${n.address}\n   Risk: ${Math.round((n.riskScore ?? 0))}%  |  Hop ${(n as any).hopIndex ?? '?'}`
     ).join('\n\n');
     return {
-      text: `Top suspicious wallets (live on-chain data):\n\n${list}\n\n**Most suspicious: ${top.label || fmt(top.address)}**\nAddress: ${top.address}\nRisk score: ${Math.round((top.riskScore ?? 0) * 100)}%`,
+      text: `Top suspicious wallets (live on-chain data):\n\n${list}\n\n**Most suspicious: ${top.label || fmt(top.address)}**\nAddress: ${top.address}\nRisk score: ${Math.round((top.riskScore ?? 0))}%`,
       isDisclaimer: false,
     };
   }
@@ -79,8 +79,8 @@ function answerQuery(
       return { text: `No VASP exits identified yet in this trace (${nodes.length} nodes). The trace may not have completed Hop 4.`, isDisclaimer: false };
     }
     const list = exits.map(n => {
-      const inflow = edges.filter(e => e.to === n.id || e.toAddress === n.address);
-      const totalIn = inflow.reduce((s, e) => s + toEth(e.value || '0'), 0);
+      const inflow = edges.filter(e => e.target === n.id);
+      const totalIn = inflow.reduce((s, e) => s + e.taintAmount, 0);
       return `• ${n.label || fmt(n.address)}\n  ${n.address}\n  Inflow: ${totalIn.toFixed(4)} ETH`;
     }).join('\n\n');
     return {
@@ -123,7 +123,7 @@ function answerQuery(
 
   // Default
   return {
-    text: `Analysis of "${query}" against live graph:\n\n• Wallets: ${nodes.length} | Transactions: ${edges.length} | ETH: ${totalEth.toFixed(4)}\n• Top risk: ${highRisk[0] ? `${highRisk[0].label || fmt(highRisk[0].address)} (${Math.round((highRisk[0].riskScore ?? 0) * 100)}%)` : 'N/A'}\n• VASP exits: ${exits.length}\n\nTry: "most suspicious wallet", "exchange exits", "fund movement", or "how many wallets".`,
+    text: `Analysis of "${query}" against live graph:\n\n• Wallets: ${nodes.length} | Transactions: ${edges.length} | ETH: ${totalEth.toFixed(4)}\n• Top risk: ${highRisk[0] ? `${highRisk[0].label || fmt(highRisk[0].address)} (${Math.round((highRisk[0].riskScore ?? 0))}%)` : 'N/A'}\n• VASP exits: ${exits.length}\n\nTry: "most suspicious wallet", "exchange exits", "fund movement", or "how many wallets".`,
     isDisclaimer: false,
   };
 }
