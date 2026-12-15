@@ -63,3 +63,7 @@ TraceX_Person*_*.md
 
 # AI Studio raw export (code is integrated into new-ui/)
 tracex-ai-studio-export/
+.audit/
+*.db-wal
+*.db-shm
+*.backup

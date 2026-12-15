@@ -1,0 +1,12 @@
+.git
+.env*
+.audit
+.venv
+**/node_modules
+**/__pycache__
+**/.pytest_cache
+**/dist
+*.db*
+*.backup
+*.zip
+AUDIT_REPORT.md

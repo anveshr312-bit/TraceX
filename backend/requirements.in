@@ -1,0 +1,10 @@
+fastapi>=0.141.1,<1
+uvicorn[standard]>=0.52.4,<1
+sqlalchemy>=2.0.52,<3
+psycopg2-binary>=2.9.9
+requests>=2.34.2,<3
+pydantic>=2.13.5,<3
+python-dotenv>=1.2.3,<2
+eth-abi>=6,<7
+eth-utils>=6,<7
+eth-hash[pycryptodome]>=0.8,<1
