@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ApiError, apiClient } from './api/client';
 import { AdminToolsModal } from './components/AdminToolsModal';
 import { AnalyticsPanel } from './components/AnalyticsPanel';
@@ -153,9 +153,11 @@ export default function App() {
   }, [user]);
 
   // Poll active case while queued or running
+  const activeStatus = activeCaseDetail?.status;
   useEffect(() => {
-    if (!user || !activeCaseId || !activeCaseDetail) return;
-    if (activeCaseDetail.status !== 'queued' && activeCaseDetail.status !== 'running') return;
+    if (!user || !activeCaseId || (activeStatus !== 'queued' && activeStatus !== 'running')) {
+      return;
+    }
 
     const timer = window.setInterval(async () => {
       try {
@@ -167,7 +169,7 @@ export default function App() {
       }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [user, activeCaseId, activeCaseDetail]);
+  }, [user, activeCaseId, activeStatus]);
 
   // Escape exits presentation mode or closes transient drawers cleanly
   useEffect(() => {
@@ -657,33 +659,85 @@ export default function App() {
       </div>
 
       {/* Modals */}
-      <NewCaseModal
-        open={newCaseOpen}
-        onClose={() => setNewCaseOpen(false)}
-        onCaseCreated={handleCaseCreated}
-      />
+      <ModalErrorBoundary onDismiss={() => setNewCaseOpen(false)}>
+        <NewCaseModal
+          open={newCaseOpen}
+          onClose={() => setNewCaseOpen(false)}
+          onCaseCreated={handleCaseCreated}
+        />
+      </ModalErrorBoundary>
 
-      <AdminToolsModal
-        open={adminToolsOpen}
-        user={user}
-        activeCase={activeCaseDetail}
-        onClose={() => setAdminToolsOpen(false)}
-        onCaseUpdated={handleCaseUpdated}
-      />
+      <ModalErrorBoundary onDismiss={() => setAdminToolsOpen(false)}>
+        <AdminToolsModal
+          open={adminToolsOpen}
+          user={user}
+          activeCase={activeCaseDetail}
+          onClose={() => setAdminToolsOpen(false)}
+          onCaseUpdated={handleCaseUpdated}
+        />
+      </ModalErrorBoundary>
 
-      <HtmlReportModal
-        open={reportHtml !== null}
-        html={reportHtml ?? ''}
-        caseReference={activeCaseDetail?.reference ?? ''}
-        onClose={() => setReportHtml(null)}
-      />
+      <ModalErrorBoundary onDismiss={() => setReportHtml(null)}>
+        <HtmlReportModal
+          open={reportHtml !== null}
+          html={reportHtml ?? ''}
+          caseReference={activeCaseDetail?.reference ?? ''}
+          onClose={() => setReportHtml(null)}
+        />
+      </ModalErrorBoundary>
 
-      <VerifyEvidenceModal
-        open={verifyOpen}
-        caseId={activeCaseId}
-        caseReference={activeCaseDetail?.reference ?? ''}
-        onClose={() => setVerifyOpen(false)}
-      />
+      <ModalErrorBoundary onDismiss={() => setVerifyOpen(false)}>
+        <VerifyEvidenceModal
+          open={verifyOpen}
+          caseId={activeCaseId}
+          caseReference={activeCaseDetail?.reference ?? ''}
+          onClose={() => setVerifyOpen(false)}
+        />
+      </ModalErrorBoundary>
     </div>
   );
+}
+
+class ModalErrorBoundary extends Component<
+  { children: ReactNode; onDismiss: () => void },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: ReactNode; onDismiss: () => void }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || 'Unexpected render error.' };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[var(--danger)]/40 bg-[var(--surface)] p-5 shadow-xl">
+            <div className="text-[14px] font-semibold text-[var(--danger)]">
+              Dialog Render Error
+            </div>
+            <p className="mt-1.5 text-[12px] text-[var(--text-muted)] break-words">
+              {this.state.message}
+            </p>
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  this.setState({ hasError: false, message: '' });
+                  this.props.onDismiss();
+                }}
+                className="rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-1.5 text-[12px] font-medium text-[var(--text)] hover:bg-[var(--surface-hover)]"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }

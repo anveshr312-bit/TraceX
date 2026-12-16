@@ -264,14 +264,34 @@ export function ForensicsNetworkCanvas({
   });
 
   const playbackHopRef = useRef<number>(999);
+  const lastDisplayHopRef = useRef<number>(0);
+  const lastDisplayHopTimeRef = useRef<number>(0);
   const replayCamActiveRef = useRef<boolean>(false);
   const isPlayingRef = useRef(false);
+  const butterflyProgressRef = useRef(1);
   const speedRef = useRef(1);
   const viewModeRef = useRef<'2d' | '3d'>('2d');
   const requestDrawRef = useRef<() => void>(() => {});
   const lastCaseIdRef = useRef<string | null>(null);
+  const projectedNodesPoolRef = useRef<
+    Map<
+      string,
+      {
+        sx: number;
+        sy: number;
+        gx: number;
+        gy: number;
+        depth: number;
+        persp: number;
+        wz: number;
+      }
+    >
+  >(new Map());
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverPosRef = useRef<{ sx: number; sy: number } | null>(null);
 
   isPlayingRef.current = isPlaying;
+  butterflyProgressRef.current = butterflyProgress;
   speedRef.current = speed;
   viewModeRef.current = viewMode;
 
@@ -685,8 +705,12 @@ export function ForensicsNetworkCanvas({
         const nextHop = playbackHopRef.current + dt * speedRef.current * 0.9;
         if (nextHop >= curScene.maxHop) {
           playbackHopRef.current = curScene.maxHop;
+          isPlayingRef.current = false;
+          lastDisplayHopRef.current = curScene.maxHop;
+          lastDisplayHopTimeRef.current = now;
           setDisplayHop(curScene.maxHop);
           setIsPlaying(false);
+          stillAnimating = true; // Render one final settled frame with full labels
           if (replayCamActiveRef.current) {
             replayCamActiveRef.current = false;
             fitOverviewCamera(false);
@@ -694,7 +718,11 @@ export function ForensicsNetworkCanvas({
         } else {
           playbackHopRef.current = nextHop;
           const rounded = Math.min(curScene.maxHop, Math.floor(nextHop + 0.35));
-          setDisplayHop((prev) => (prev !== rounded ? rounded : prev));
+          if (rounded !== lastDisplayHopRef.current && now - lastDisplayHopTimeRef.current >= 150) {
+            lastDisplayHopRef.current = rounded;
+            lastDisplayHopTimeRef.current = now;
+            setDisplayHop(rounded);
+          }
           stillAnimating = true;
 
           // Smooth cinematic camera dolly & angle carry tracking the advancing hop wavefront
@@ -869,20 +897,11 @@ export function ForensicsNetworkCanvas({
         return cached;
       };
 
-      // Compute projected 3D coordinates for every active node
-      const projectedNodes = new Map<
-        string,
-        {
-          sx: number;
-          sy: number;
-          gx: number;
-          gy: number;
-          depth: number;
-          persp: number;
-          wz: number;
-        }
-      >();
-      const nextHitMap = new Map<string, { sx: number; sy: number; r: number; depth: number }>();
+      // Compute projected 3D coordinates for every active node (reuse pre-allocated Maps)
+      const projectedNodes = projectedNodesPoolRef.current;
+      projectedNodes.clear();
+      const nextHitMap = projectedPosRef.current;
+      nextHitMap.clear();
 
       for (const node of curScene.nodes) {
         const anim = animMap.get(node.id);
@@ -967,12 +986,13 @@ export function ForensicsNetworkCanvas({
         ctx.restore();
       }
 
-      // 1. Draw Edges (batched settled paths when dense > 400 + smooth de Casteljau animated flow lines)
+      // 1. Draw Edges (batched settled paths when dense > 400 or fast-playing > 250 + smooth animated flow lines)
       ctx.lineCap = 'round';
       const denseScene = curScene.nodes.length > 400;
+      const fastPlayback = isPlayingRef.current && curScene.nodes.length > 250;
       const tracerTips: Array<{ x: number; y: number; alpha: number }> = [];
 
-      if (denseScene && curMode === 'overview') {
+      if ((denseScene || fastPlayback) && curMode === 'overview') {
         // Batch already-settled hops for 60fps
         ctx.globalAlpha = 0.2;
         ctx.strokeStyle = COLOR_EDGE;
@@ -1137,8 +1157,8 @@ export function ForensicsNetworkCanvas({
         }
       }
 
-      // 1b. Draw 3D Elevation Stems & Ground Anchor Shadows onto z=0 plane
-      if (is3DActive && curMode !== 'focused') {
+      // 1b. Draw 3D Elevation Stems & Ground Anchor Shadows onto z=0 plane (skip during fast playback on large scenes)
+      if (is3DActive && curMode !== 'focused' && !fastPlayback) {
         const denseAll = curScene.nodes.length > 300;
         for (const node of curScene.nodes) {
           const nodeRev = getNodeReveal(node.hop);
@@ -1379,8 +1399,23 @@ export function ForensicsNetworkCanvas({
         }
       }
 
-      // 3. Collision-filtered selective labels (10.5px Plus Jakarta Sans, generous spacing & legibility halo)
+      // 3. Collision-filtered selective labels (skip collision-checked labels during fast playback on large scenes)
       if (curMode !== 'focused') {
+        if (fastPlayback) {
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.font = '500 10.5px "Plus Jakarta Sans", sans-serif';
+          let drawn = 0;
+          for (const lbl of labelCandidates) {
+            if (lbl.priority < 78) continue;
+            if (drawn >= 12 && lbl.priority < 95) continue;
+            drawn += 1;
+            const y1 = lbl.sy + lbl.r + 5;
+            ctx.globalAlpha = Math.min(1, lbl.opacity * 0.94);
+            ctx.fillStyle = COLOR_TEXT_LIGHT;
+            ctx.fillText(lbl.text, lbl.sx, y1);
+          }
+        } else {
         labelCandidates.sort((a, b) => b.priority - a.priority);
         const labelsToCheck = denseScene ? labelCandidates.slice(0, 28) : labelCandidates;
         const maxLabels = denseScene ? 7 : 36;
@@ -1452,6 +1487,7 @@ export function ForensicsNetworkCanvas({
             ctx.fillText(lbl.subtext, lbl.sx, y1 + 13);
           }
         }
+        }
       }
 
       ctx.globalAlpha = 1;
@@ -1474,8 +1510,12 @@ export function ForensicsNetworkCanvas({
 
     return () => {
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (hoverRafRef.current) {
+        window.cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
     };
-  }, [size, isPlaying, interactionMode, butterflyProgress]);
+  }, [size, interactionMode]);
 
   // Trigger canvas redraw when hover state changes
   useEffect(() => {
@@ -1572,28 +1612,38 @@ export function ForensicsNetworkCanvas({
           camRef.current.panX = pointerRef.current.startPanX + dx;
           camRef.current.panY = pointerRef.current.startPanY + dy;
         }
-        setHoveredNode(null);
+        if (hoverIdRef.current !== null) {
+          hoverIdRef.current = null;
+          setHoveredNode(null);
+        }
         requestDrawRef.current();
       }
       return;
     }
 
-    const hit = hitTestSceneNode(sx, sy);
-    const nextHoverId = hit?.id ?? null;
-    if (hoverIdRef.current !== nextHoverId) {
+    pendingHoverPosRef.current = { sx, sy };
+    if (hoverRafRef.current !== null) return;
+    hoverRafRef.current = window.requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      const pos = pendingHoverPosRef.current;
+      if (!pos || pointerRef.current.dragging) return;
+      const hit = hitTestSceneNode(pos.sx, pos.sy);
+      const nextHoverId = hit?.id ?? null;
+      if (hoverIdRef.current === nextHoverId) return;
       hoverIdRef.current = nextHoverId;
       requestDrawRef.current();
-    }
-    if (hit) {
-      const proj = projectedPosRef.current.get(hit.id);
-      const anim = animNodesRef.current.get(hit.id);
-      const cam = camRef.current;
-      const nodeSx = proj ? proj.sx : size.width * 0.5 + cam.panX + (anim ? anim.x : hit.x) * cam.zoom;
-      const nodeSy = proj ? proj.sy : size.height * 0.5 + cam.panY + (anim ? anim.y : hit.y) * cam.zoom;
-      setHoveredNode({ node: hit, sx: nodeSx, sy: nodeSy });
-    } else {
-      setHoveredNode(null);
-    }
+      if (hit) {
+        const proj = projectedPosRef.current.get(hit.id);
+        const anim = animNodesRef.current.get(hit.id);
+        const cam = camRef.current;
+        const { width, height } = sizeRef.current;
+        const nodeSx = proj ? proj.sx : width * 0.5 + cam.panX + (anim ? anim.x : hit.x) * cam.zoom;
+        const nodeSy = proj ? proj.sy : height * 0.5 + cam.panY + (anim ? anim.y : hit.y) * cam.zoom;
+        setHoveredNode({ node: hit, sx: nodeSx, sy: nodeSy });
+      } else {
+        setHoveredNode(null);
+      }
+    });
   };
 
   const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -1657,13 +1707,18 @@ export function ForensicsNetworkCanvas({
     if (!scene) return;
     if (isPlaying) {
       replayCamActiveRef.current = false;
+      isPlayingRef.current = false;
       setIsPlaying(false);
+      requestDrawRef.current();
     } else {
       if (playbackHopRef.current >= scene.maxHop - 0.05) {
         playbackHopRef.current = 0.02;
+        lastDisplayHopRef.current = 0;
+        lastDisplayHopTimeRef.current = performance.now();
         setDisplayHop(0);
       }
       replayCamActiveRef.current = true;
+      isPlayingRef.current = true;
       setIsPlaying(true);
       requestDrawRef.current();
     }
@@ -1672,7 +1727,10 @@ export function ForensicsNetworkCanvas({
   const handleReplay = () => {
     if (!scene) return;
     playbackHopRef.current = 0.02;
+    lastDisplayHopRef.current = 0;
+    lastDisplayHopTimeRef.current = performance.now();
     replayCamActiveRef.current = true;
+    isPlayingRef.current = true;
     setDisplayHop(0);
     setIsPlaying(true);
     requestDrawRef.current();

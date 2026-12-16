@@ -509,11 +509,19 @@ interface SimLink extends SimulationLinkDatum<SimNode> {
  * - For large investigations (> 130 wallets): aggregates dense downstream subtrees into cluster nodes
  *   displaying constituent wallet counts, expandable smoothly on click or semantic zoom.
  */
+const sceneLayoutCache = new WeakMap<ForensicNetwork, Map<string, VisibleNetworkScene>>();
+
 export function buildVisibleNetworkScene(
   network: ForensicNetwork,
   expandedClusterIds: Set<string>,
   forceShowAll = false
 ): VisibleNetworkScene {
+  const cacheKey = `${forceShowAll ? 'all' : 'cluster'}:${Array.from(expandedClusterIds).sort().join('|')}`;
+  let perNetworkCache = sceneLayoutCache.get(network);
+  const cachedScene = perNetworkCache?.get(cacheKey);
+  if (cachedScene) {
+    return cachedScene;
+  }
   const { wallets, edges, originIndex, maxHop } = network;
   const isLargeGraph = wallets.length > 130 && !forceShowAll;
 
@@ -870,7 +878,7 @@ export function buildVisibleNetworkScene(
       'collide',
       forceCollide<SimNode>((d) =>
         d.radius + (isDenseFullScene ? 7.5 : d.radius >= 14 ? 26 : 13)
-      ).iterations(isDenseFullScene ? 1 : 3)
+      ).iterations(sceneNodes.length > 250 ? 1 : 3)
     )
     .force(
       'x',
@@ -886,7 +894,7 @@ export function buildVisibleNetworkScene(
     )
     .stop();
 
-  const ticks = isDenseFullScene ? 55 : sceneNodes.length > 100 ? 175 : 210;
+  const ticks = sceneNodes.length > 250 ? 35 : sceneNodes.length > 100 ? 140 : 180;
   for (let i = 0; i < ticks; i++) {
     sim.tick();
   }
@@ -922,7 +930,7 @@ export function buildVisibleNetworkScene(
     }
   });
 
-  return {
+  const resultScene: VisibleNetworkScene = {
     nodes: sceneNodes,
     edges: sceneEdges,
     nodeById,
@@ -933,6 +941,16 @@ export function buildVisibleNetworkScene(
     ).length,
     maxHop,
   };
+  if (!perNetworkCache) {
+    perNetworkCache = new Map();
+    sceneLayoutCache.set(network, perNetworkCache);
+  }
+  if (perNetworkCache.size >= 12) {
+    const firstKey = perNetworkCache.keys().next().value;
+    if (firstKey !== undefined) perNetworkCache.delete(firstKey);
+  }
+  perNetworkCache.set(cacheKey, resultScene);
+  return resultScene;
 }
 
 /**

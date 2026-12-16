@@ -9,6 +9,32 @@ import type {
 } from '../types/forensics';
 import { truncateHex } from '../utils/formatters';
 
+function formatAuditTimestamp(ts: unknown): string {
+  if (ts === null || ts === undefined || ts === '') return '—';
+  try {
+    if (typeof ts === 'number') {
+      if (!Number.isFinite(ts)) return '—';
+      const ms = ts > 1e12 ? ts : ts * 1000;
+      const d = new Date(ms);
+      if (Number.isNaN(d.getTime())) return '—';
+      return d.toISOString().slice(0, 19).replace('T', ' ');
+    }
+    const str = String(ts).trim();
+    if (!str) return '—';
+    const num = Number(str);
+    if (Number.isFinite(num) && /^\d+(\.\d+)?$/.test(str)) {
+      const ms = num > 1e12 ? num : num * 1000;
+      const d = new Date(ms);
+      if (!Number.isNaN(d.getTime())) {
+        return d.toISOString().slice(0, 19).replace('T', ' ');
+      }
+    }
+    return str.slice(0, 19).replace('T', ' ') || '—';
+  } catch {
+    return '—';
+  }
+}
+
 interface AdminToolsModalProps {
   open: boolean;
   user: AuthUser;
@@ -58,8 +84,8 @@ export function AdminToolsModal({
         apiClient.listRegistry().catch(() => []),
         activeCase ? apiClient.getCaseAudit(activeCase.id).catch(() => []) : Promise.resolve([]),
       ]);
-      setRegistryLabels(labels);
-      setAuditEntries(audit);
+      setRegistryLabels(Array.isArray(labels) ? labels : []);
+      setAuditEntries(Array.isArray(audit) ? audit : []);
     } finally {
       setLoading(false);
     }
@@ -67,7 +93,7 @@ export function AdminToolsModal({
 
   if (!open) return null;
 
-  const isAdmin = user.role.toUpperCase() === 'ADMIN';
+  const isAdmin = (user?.role || '').toUpperCase() === 'ADMIN';
 
   const runCaseAction = async (label: string, fn: () => Promise<CaseRecord>) => {
     setError(null);
@@ -78,7 +104,7 @@ export function AdminToolsModal({
       onCaseUpdated(updated);
       if (activeCase) {
         const audit = await apiClient.getCaseAudit(activeCase.id).catch(() => []);
-        setAuditEntries(audit);
+        setAuditEntries(Array.isArray(audit) ? audit : []);
       }
       setFeedback(`${label} completed.`);
     } catch (err) {
@@ -94,8 +120,8 @@ export function AdminToolsModal({
     setLoading(true);
     try {
       const res = await apiClient.seedStarterRegistry();
-      setRegistryLabels(res.labels);
-      setFeedback(`Seeded ${res.seeded} starter reviewed registry entries.`);
+      setRegistryLabels(Array.isArray(res?.labels) ? res.labels : []);
+      setFeedback(`Seeded ${res?.seeded ?? 0} starter reviewed registry entries.`);
     } catch (err) {
       setError(err instanceof ApiError ? err.detail : 'Failed to seed starter registry.');
     } finally {
@@ -302,21 +328,19 @@ export function AdminToolsModal({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[var(--border-subtle)] bg-[var(--background)]">
-                            {auditEntries.map((entry, idx) => (
-                              <tr key={entry.id || idx} className="text-[11.5px]">
+                            {(Array.isArray(auditEntries) ? auditEntries : []).map((entry, idx) => (
+                              <tr key={entry?.id || idx} className="text-[11.5px]">
                                 <td className="px-3 py-2 font-numeric text-[var(--text-muted)] whitespace-nowrap">
-                                  {typeof entry.timestamp === 'number'
-                                    ? new Date(entry.timestamp * 1000).toISOString().slice(0, 19).replace('T', ' ')
-                                    : String(entry.timestamp || '').slice(0, 19).replace('T', ' ')}
+                                  {formatAuditTimestamp(entry?.timestamp)}
                                 </td>
-                                <td className="px-3 py-2 text-[var(--text)] font-medium">{String(entry.actor || '')}</td>
+                                <td className="px-3 py-2 text-[var(--text)] font-medium">{String(entry?.actor || '—')}</td>
                                 <td className="px-3 py-2 font-numeric font-semibold text-[var(--primary-deep)]">
-                                  {String(entry.action || '')}
+                                  {String(entry?.action || '—')}
                                 </td>
                                 <td className="px-3 py-2 text-[var(--text-muted)] break-all max-w-[260px]">
-                                  {typeof entry.details === 'string'
+                                  {typeof entry?.details === 'string'
                                     ? entry.details
-                                    : entry.details
+                                    : entry?.details
                                     ? JSON.stringify(entry.details)
                                     : '—'}
                                 </td>
@@ -413,7 +437,7 @@ export function AdminToolsModal({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-subtle)] bg-[var(--background)]">
-                    {registryLabels.length === 0 ? (
+                    {!Array.isArray(registryLabels) || registryLabels.length === 0 ? (
                       <tr>
                         <td colSpan={4} className="px-3 py-4 text-center text-[var(--text-muted)]">
                           No reviewed registry labels loaded.
@@ -421,13 +445,13 @@ export function AdminToolsModal({
                       </tr>
                     ) : (
                       registryLabels.map((item, idx) => (
-                        <tr key={item.id || `${item.address}-${idx}`} className="text-[11.5px]">
+                        <tr key={item?.id || `${item?.address || 'addr'}-${idx}`} className="text-[11.5px]">
                           <td className="px-3 py-2 font-numeric text-[var(--text)]">
-                            {truncateHex(item.address, 10, 6)}
+                            {truncateHex(item?.address || '', 10, 6)}
                           </td>
-                          <td className="px-3 py-2 text-[var(--text)] font-medium">{item.name}</td>
-                          <td className="px-3 py-2 text-[var(--primary-deep)] font-semibold">{item.kind}</td>
-                          <td className="px-3 py-2 text-[var(--text-muted)]">{item.source}</td>
+                          <td className="px-3 py-2 text-[var(--text)] font-medium">{item?.name || '—'}</td>
+                          <td className="px-3 py-2 text-[var(--primary-deep)] font-semibold">{item?.kind || '—'}</td>
+                          <td className="px-3 py-2 text-[var(--text-muted)]">{item?.source || '—'}</td>
                         </tr>
                       ))
                     )}
