@@ -106,6 +106,67 @@ def test_starter_registry_seed_and_pdf_report():
         pdf_resp = client.get(f'/api/v1/cases/{case_id}/report.pdf')
         assert pdf_resp.status_code == 200
         assert pdf_resp.headers['content-type'] == 'application/pdf'
-        assert pdf_resp.content.startswith(b'%PDF-1.4')
-        assert b'PENDING' in pdf_resp.content
-        assert b'NOT CONNECTED' in pdf_resp.content
+        pdf = pdf_resp.content
+        assert pdf.startswith(b'%PDF-1.4')
+        for forbidden in (b'/JavaScript', b'/JS', b'/Launch', b'/OpenAction', b'/AA', b'/AcroForm'):
+            assert forbidden not in pdf
+        for expected in (
+            b'1. Administrative and Case Identification',
+            b'2. Scope, Methodology, and Attribution Model',
+            b'3. Investigation Coverage and Explicit Limitations',
+            b'4. Reached Service Endpoints and Protocol Boundaries',
+            b'5. Deterministic Pattern Observations',
+            b'6. Chronological Multi-Hop Transfer Ledger',
+            b'7. Evidence Integrity and Verification Procedure',
+            b'Appendix A: Draft Electronic Evidence Certificate',
+            b'Part A',
+            b'Part B',
+            b'Legal Review: PENDING',
+            b'NCRP / SAHYOG Integration: NOT CONNECTED',
+            b'None established in this scope',
+            b'Page 1 of ',
+        ):
+            assert expected in pdf
+
+        html_resp = client.get(f'/api/v1/cases/{case_id}/report')
+        assert html_resp.status_code == 200
+        assert 'Appendix A: Draft Electronic Evidence Certificate' in html_resp.text
+        assert '7. Evidence Integrity and Verification Procedure' in html_resp.text
+        assert 'None established in this scope' in html_resp.text
+
+        # Also verify partial INVESTIGATION case renders cleanly
+        from backend.investigation.store import Case
+        with Session() as db:
+            pcase = Case(
+                owner='admin_gaps',
+                reference='PARTIAL-RPT-001',
+                mode='INVESTIGATION',
+                request={'chain': 'ETH', 'tx_hash': '0x' + '2' * 64, 'max_hops': 5, 'max_nodes': 100, 'max_pages': 5},
+                status='partial',
+                result={
+                    'version': 'tracex-investigation-3.2',
+                    'chain': 'ETH',
+                    'asset': 'native',
+                    'principal_raw': '1000000000000000000',
+                    'decimals': 18,
+                    'coverage': 'partial',
+                    'limitations': ['Page budget reached'],
+                    'incident': {'tx_hash': '0x' + '2' * 64, 'event_index': -1},
+                    'nodes': ['0x' + 'a' * 40],
+                    'edges': [],
+                    'exits': [],
+                    'boundaries': [],
+                    'findings': [],
+                    'stopped_branches': [],
+                    'attribution_method': 'tracked_funds_first_upper_bound',
+                    'attribution_explanation': 'Partial test.',
+                },
+            )
+            db.add(pcase)
+            db.commit()
+            pid = pcase.id
+
+        partial_pdf = client.get(f'/api/v1/cases/{pid}/report.pdf')
+        assert partial_pdf.status_code == 200
+        assert b'PARTIAL COVERAGE' in partial_pdf.content
+        assert b'Appendix A: Draft Electronic Evidence Certificate' in partial_pdf.content

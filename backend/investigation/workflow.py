@@ -2,11 +2,12 @@
 import time
 import uuid
 import html
+from datetime import datetime, timezone
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import select
+from sqlalchemy import select, func
 from backend.investigation.auth import current_user, permitted
 from backend.investigation.store import Session, Complaint, Case, Evidence, User, CaseReview, Watch, Alert, Label, LabelVersion, audit, digest
 from backend.investigation.intake import Intake, discover
@@ -213,62 +214,408 @@ def registry_history(label_id:str,user=Depends(current_user)):
 def integrations(user=Depends(current_user)):
     return {'NCRP':'Not connected: approved access and agreed schema required','SAHYOG':'Not connected: approved access and agreed schema required','authorized_import':'POST /api/v1/complaints with source_system=authorized_import and external_reference; same permissions and human confirmation as manual intake. This is not an approved NCRP/SAHYOG connector.'}
 
-@router.get('/cases/{case_id}/report',response_class=HTMLResponse)
-def report(case_id:str,user=Depends(current_user)):
-    from backend.investigation.discovery import discovery
-    from backend.investigation.store import AuditEvent
-    esc=lambda x:html.escape(str(x))
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        if not case.result or case.status not in ('partial','completed'):raise HTTPException(409,'Finished investigation result required')
-        r=case.result;d=discovery(r)
-        rows=''.join('<tr>'+''.join('<td>'+esc(v)+'</td>' for v in [e['hop_number'],e['from'],e['to'],e['amount'],e['attributed_raw'],e['evidence_id']])+'</tr>' for e in r['edges'])
-        exits=''.join('<li>'+esc(x['name'])+' — '+esc(x['amount'])+' '+esc(x['asset'])+'; source: '+esc(x['source'])+'</li>' for x in d['endpoints'])
-        recommendations=''.join('<li>'+esc(x['text'])+'</li>' for x in d['recommendations'])
-        annotations=[{'actor':x.actor,'timestamp':x.timestamp,**x.details} for x in db.scalars(select(AuditEvent).where(AuditEvent.case_id==case_id,AuditEvent.action=='annotation'))]
-        reviews=[{'actor':x.actor,'decision':x.decision,'note':x.note} for x in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id))]
-        audit(db,case_id,user.username,'report_generated',{'result_sha256':digest(r),'format':'html'});db.commit()
-        return '<!doctype html><html><head><meta charset="utf-8"><title>TraceX investigation report</title><style>body{font:16px system-ui;margin:3em;color:#182230}table{border-collapse:collapse;width:100%;font-size:11px}td,th{border:1px solid #aaa;padding:8px;overflow-wrap:anywhere}h1{font-size:26px}@media print{body{margin:1cm}}</style></head><body><h1>TraceX — unsigned investigation report</h1><p>'+esc(case.reference)+' | '+esc(case.id)+' | '+esc(case.mode)+' | '+esc(case.status)+'</p><p>Owner: '+esc(case.owner)+'; software: '+esc(r['version'])+'</p><p>Result SHA-256: '+digest(r)+'</p><h2>Scope and method</h2><p>'+esc(r['attribution_explanation'])+'</p><p>'+esc('; '.join(r['limitations']))+'</p><h2>Reached VASP endpoints</h2><ul>'+exits+'</ul><p>Customer identity and current account balances are not established. No endpoint listed means unresolved, not absence of VASP involvement.</p><h2>Recommended follow-up</h2><ul>'+recommendations+'</ul><h2>Transfer ledger</h2><p>Attributed values below are integer base units; asset: '+esc(r['asset'])+'; decimals: '+esc(r['decimals'])+'. Do not sum all hops as loss.</p><table><tr><th>Hop</th><th>From</th><th>To</th><th>Observed units</th><th>Attributed base units</th><th>Evidence ID</th></tr>'+rows+'</table><h2>Supervisor reviews</h2><pre>'+esc(reviews)+'</pre><h2>Investigator annotations</h2><pre>'+esc(annotations)+'</pre><h2>Complaint selection</h2><pre>'+esc(case.request.get('complaint','Advanced transaction input'))+'</pre><p>This is not a government certificate, freeze order, ownership determination or legal admissibility claim. Retain the evidence export with this report.</p></body></html>'
+def _utc_fmt(ts) -> str:
+    if ts is None:
+        return 'Not bounded'
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    except (ValueError, TypeError, OSError):
+        return str(ts)
 
-def _build_static_pdf(lines: list[str]) -> bytes:
-    """Build a minimal, static, print-ready PDF 1.4 document with no active scripts."""
-    def _pdf_escape(s: str) -> str:
-        ascii_s = s.encode('latin-1', 'replace').decode('latin-1')
+
+def _report_context(db, case):
+    from backend.investigation.discovery import discovery
+    from backend.investigation.engine import amount as fmt_amount
+    from backend.investigation.store import AuditEvent, Evidence, TraceWork
+
+    r = case.result or {}
+    d = discovery(r)
+    result_sha256 = digest(r)
+    sha_short = result_sha256[:16]
+    incident = r.get('incident') or {}
+    req = case.request or {}
+    exec_req = r.get('execution_request') or req
+    decimals = int(r.get('decimals', 18) or 0)
+    principal_raw = str(r.get('principal_raw', '0'))
+    principal_formatted = fmt_amount(principal_raw, decimals)
+    work = db.get(TraceWork, case.id)
+    saved_responses = (
+        work.payload.get('saved_responses')
+        if work and work.payload
+        else db.scalar(select(func.count()).select_from(Evidence).where(Evidence.case_id == case.id)) or 0
+    )
+    chain = r.get('chain') or req.get('chain') or 'ETH'
+    if case.mode == 'DEMONSTRATION':
+        provider_sources = 'Synthetic DemoProvider fixture (no external chain queries)'
+        legal_banner = 'SIMULATED DEMONSTRATION'
+    elif r.get('coverage') == 'partial':
+        provider_sources = 'TronGrid API' if chain == 'TRON' else 'Configured EVM JSON-RPC, Etherscan V2'
+        legal_banner = 'PARTIAL COVERAGE'
+    else:
+        provider_sources = 'TronGrid API' if chain == 'TRON' else 'Configured EVM JSON-RPC, Etherscan V2'
+        legal_banner = 'COMPLETE WITHIN SCOPE'
+
+    annotations = [
+        {'actor': x.actor, 'timestamp': x.timestamp, **x.details}
+        for x in db.scalars(select(AuditEvent).where(AuditEvent.case_id == case.id, AuditEvent.action == 'annotation'))
+    ]
+    reviews = [
+        {'actor': x.actor, 'decision': x.decision, 'note': x.note}
+        for x in db.scalars(select(CaseReview).where(CaseReview.case_id == case.id))
+    ]
+    return {
+        'case': case,
+        'r': r,
+        'd': d,
+        'result_sha256': result_sha256,
+        'sha_short': sha_short,
+        'legal_banner': legal_banner,
+        'coverage': r.get('coverage', 'partial'),
+        'chain': chain,
+        'asset': r.get('asset', 'native'),
+        'decimals': decimals,
+        'principal_raw': principal_raw,
+        'principal_formatted': principal_formatted,
+        'incident_tx_hash': incident.get('tx_hash') or req.get('tx_hash') or 'Unavailable',
+        'incident_event_index': incident.get('event_index', req.get('event_index', -1)),
+        'end_timestamp_utc': _utc_fmt(exec_req.get('end_timestamp')),
+        'created_at_utc': _utc_fmt(case.created),
+        'generated_at_utc': _utc_fmt(time.time()),
+        'saved_responses_count': saved_responses,
+        'provider_sources': provider_sources,
+        'annotations': annotations,
+        'reviews': reviews,
+    }
+
+
+@router.get('/cases/{case_id}/report', response_class=HTMLResponse)
+def report(case_id: str, user=Depends(current_user)):
+    esc = lambda x: html.escape(str(x))
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if not case.result or case.status not in ('partial', 'completed'):
+            raise HTTPException(409, 'Finished investigation result required')
+        ctx = _report_context(db, case)
+        r = ctx['r']
+        req = case.request or {}
+        audit(db, case_id, user.username, 'report_generated', {'result_sha256': ctx['result_sha256'], 'format': 'html'})
+        db.commit()
+
+        limitations = r.get('limitations') or []
+        limitations_html = (
+            ''.join(f'<li>{esc(x)}</li>' for x in limitations)
+            if limitations
+            else '<li>None recorded within configured scope.</li>'
+        )
+        stopped = r.get('stopped_branches') or []
+        stopped_rows = (
+            ''.join(
+                f"<tr><td>{esc(b.get('address',''))}</td><td>{esc(b.get('code',''))}</td>"
+                f"<td>{esc(b.get('explanation',''))}</td><td>{esc(b.get('event_id') or 'N/A')}</td></tr>"
+                for b in stopped
+            )
+            if stopped
+            else '<tr><td colspan="4">None established in this scope.</td></tr>'
+        )
+        exits = r.get('exits') or []
+        exit_rows = (
+            ''.join(
+                f"<tr><td>{esc(x.get('address',''))}</td><td>{esc(x.get('name',''))}</td><td>{esc(x.get('kind','EXCHANGE'))}</td>"
+                f"<td>{esc(x.get('source',''))}</td><td>{esc((x.get('details') or {}).get('compliance_contact','Not recorded'))} "
+                f"({esc((x.get('details') or {}).get('contact_review_status','review_required'))})</td></tr>"
+                for x in exits
+            )
+            if exits
+            else '<tr><td colspan="5">None established in this scope (unresolved; not proof of absence).</td></tr>'
+        )
+        boundaries = r.get('boundaries') or []
+        boundary_rows = (
+            ''.join(
+                f"<tr><td>{esc(b.get('address',''))}</td><td>{esc(b.get('kind',''))}</td>"
+                f"<td>{esc(b.get('source',''))}</td><td>{esc(b.get('status','unresolved'))} (protocol review required)</td></tr>"
+                for b in boundaries
+            )
+            if boundaries
+            else '<tr><td colspan="4">None established in this scope.</td></tr>'
+        )
+        findings = r.get('findings') or []
+        finding_rows = (
+            ''.join(
+                f"<tr><td>{esc(f.get('rule',''))}</td><td>{esc(f.get('classification',''))}</td>"
+                f"<td>{esc(f.get('address',''))}</td><td>{esc(f.get('explanation',''))}</td>"
+                f"<td>{esc(', '.join(f.get('evidence_ids') or []))}</td></tr>"
+                for f in findings
+            )
+            if findings
+            else '<tr><td colspan="5">None established in this scope.</td></tr>'
+        )
+        edges = r.get('edges') or []
+        edge_rows = (
+            ''.join(
+                f"<tr><td>Hop {esc(e.get('hop_number',0))}</td><td>{esc(e.get('from',''))}</td><td>{esc(e.get('to',''))}</td>"
+                f"<td>{esc(e.get('amount','0'))} {esc(ctx['asset'])}</td><td>{esc(e.get('attributed_raw','0'))}</td>"
+                f"<td>{esc(e.get('tx_hash',''))} / {esc(e.get('evidence_id',''))}</td></tr>"
+                for e in edges
+            )
+            if edges
+            else '<tr><td colspan="6">None established in this scope.</td></tr>'
+        )
+
+        return (
+            '<!doctype html><html><head><meta charset="utf-8">'
+            '<title>TraceX Blockchain Forensics Investigation Report</title>'
+            '<style>'
+            '@page{size:A4;margin:20mm 16mm}'
+            'body{font:13px/1.45 system-ui,-apple-system,sans-serif;color:#111827;margin:24px auto;max-width:1040px}'
+            '.hdr{font-size:10px;color:#4b5563;border-bottom:1px solid #d1d5db;padding-bottom:6px;margin-bottom:14px}'
+            '.ftr{font-size:10px;color:#4b5563;border-top:1px solid #d1d5db;padding-top:6px;margin-top:20px}'
+            '.banner{border:2px solid #92400e;background:#fffbeb;padding:12px 14px;margin:12px 0 18px}'
+            '.banner strong{display:block;font-size:13px;color:#78350f;margin-bottom:4px}'
+            'h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:20px 0 8px;border-bottom:1px solid #e5e7eb;padding-bottom:4px}'
+            'h3{font-size:13px;margin:14px 0 6px}'
+            'table{border-collapse:collapse;width:100%;font-size:11px;margin:8px 0 14px}'
+            'th,td{border:1px solid #9ca3af;padding:6px 8px;text-align:left;vertical-align:top;overflow-wrap:anywhere}'
+            'th{background:#f3f4f6;font-weight:600}.kpi th,.kpi td{text-align:center;width:25%}'
+            '.kpi td{font-size:16px;font-weight:600}.appendix{page-break-before:always;margin-top:28px}'
+            '</style></head><body>'
+            '<div class="hdr">TRACEX DIGITAL FORENSICS — CASE REPORT (SWGDE 18-Q-002 + BSA SEC. 63 DRAFT)</div>'
+            '<h1>TRACEX BLOCKCHAIN FORENSICS INVESTIGATION REPORT</h1>'
+            '<p>Technical Fund-Flow Reconstruction and Evidence Preservation Record (Structured per SWGDE 18-Q-002 with Draft BSA Section 63 Appendix)</p>'
+            f'<div class="banner"><strong>LEGAL &amp; OPERATIONAL STATUS: {esc(ctx["legal_banner"])} (UNSIGNED TECHNICAL DRAFT)</strong>'
+            f'Mode: {esc(case.mode)} | Coverage: {esc(ctx["coverage"])} | Legal Review: PENDING | Statutory Signatory: NONE (Unsigned Draft) | NCRP / SAHYOG Integration: NOT CONNECTED<br>'
+            'Notice: This technical report is not a judicial freeze order, is not a signed BSA Section 63 certificate, and does not establish legal guilt or customer KYC identity.</div>'
+            '<h2>1. Administrative and Case Identification</h2>'
+            '<p>This section records the administrative identifiers, target network parameters, and cryptographic fingerprints bound to this automated investigation run.</p>'
+            '<table>'
+            f'<tr><th>Case Reference</th><td>{esc(case.reference)}</td></tr>'
+            f'<tr><th>Case UUID</th><td>{esc(case.id)}</td></tr>'
+            f'<tr><th>Assigned Investigator</th><td>{esc(case.owner)}</td></tr>'
+            f'<tr><th>Engine &amp; Software Version</th><td>{esc(r.get("version",""))}</td></tr>'
+            f'<tr><th>Execution Mode</th><td>{esc(case.mode)}</td></tr>'
+            f'<tr><th>Blockchain Network &amp; Asset</th><td>{esc(ctx["chain"])} | Asset: {esc(ctx["asset"])} (Decimals: {esc(ctx["decimals"])})</td></tr>'
+            f'<tr><th>Root Incident TX Hash</th><td>{esc(ctx["incident_tx_hash"])} (Event Index: {esc(ctx["incident_event_index"])})</td></tr>'
+            f'<tr><th>Reported Principal Amount</th><td>{esc(ctx["principal_formatted"])} (Raw: {esc(ctx["principal_raw"])})</td></tr>'
+            f'<tr><th>Configured Budgets</th><td>Max Hops: {esc(req.get("max_hops",""))} | Max Addresses: {esc(req.get("max_nodes",""))} | Max Pages: {esc(req.get("max_pages",""))}</td></tr>'
+            f'<tr><th>Observation Window End (UTC)</th><td>{esc(ctx["end_timestamp_utc"])}</td></tr>'
+            f'<tr><th>Report Generated (UTC)</th><td>{esc(ctx["generated_at_utc"])}</td></tr>'
+            f'<tr><th>Result SHA-256 Digest</th><td>{esc(ctx["result_sha256"])}</td></tr>'
+            '</table>'
+            '<h2>2. Scope, Methodology, and Attribution Model</h2>'
+            f'<p>TraceX reconstructs downstream cryptocurrency movements using a bounded chronological graph traversal starting from the confirmed incident transfer. Only the single reported asset ({esc(ctx["asset"])}) is followed; quantities are computed in integer base units without floating-point rounding or unverified fiat conversions.</p>'
+            f'<p><strong>Allocation Method ({esc(r.get("attribution_method",""))}):</strong> {esc(r.get("attribution_explanation",""))} Address attribution relies strictly on operator-reviewed entries in the active label registry (investigation_labels) with recorded source URLs and verification dates; exchange identities are never inferred solely from transaction heuristics.</p>'
+            '<h2>3. Investigation Coverage and Explicit Limitations</h2>'
+            f'<p>Coverage status for this run is <strong>{esc(ctx["coverage"])}</strong>. Missing provider history, exhausted budgets, and unfollowed protocol boundaries are reported explicitly below rather than omitted.</p>'
+            '<table class="kpi"><tr><th>Addresses Examined</th><th>Observed Transfers</th><th>Reached VASP Exits</th><th>Unresolved Boundaries</th></tr>'
+            f'<tr><td>{len(r.get("nodes") or [])}</td><td>{len(edges)}</td><td>{len(exits)}</td><td>{len(boundaries)}</td></tr></table>'
+            f'<h3>3.1 Recorded Coverage Limitations</h3><ul>{limitations_html}</ul>'
+            '<h3>3.2 Stopped Traversal Branches</h3>'
+            f'<table><tr><th>Wallet / Contract Address</th><th>Stop Reason Code</th><th>Explanation</th><th>Transfer / Event ID</th></tr>{stopped_rows}</table>'
+            '<h2>4. Reached Service Endpoints and Protocol Boundaries</h2>'
+            '<p>An exchange address attribution identifies a sourced service endpoint on the ledger; it does not establish a customer KYC identity or account balance without formal VASP compliance verification.</p>'
+            f'<h3>4.1 Reached VASP / Exchange Endpoints ({len(exits)})</h3>'
+            f'<table><tr><th>Deposit Address</th><th>Entity / VASP Name</th><th>Kind</th><th>Registry Source</th><th>Compliance Contact / Review</th></tr>{exit_rows}</table>'
+            f'<h3>4.2 Unresolved Protocol Boundaries — Mixers &amp; Bridges ({len(boundaries)})</h3>'
+            f'<table><tr><th>Contract Address</th><th>Boundary Kind</th><th>Registry Source</th><th>Resolution Status</th></tr>{boundary_rows}</table>'
+            '<h2>5. Deterministic Pattern Observations</h2>'
+            '<p>The findings below are generated deterministically from observed transfer topology. They represent investigative observations and inferences for analyst triage, not automated determinations of guilt.</p>'
+            f'<table><tr><th>Rule</th><th>Classification</th><th>Address</th><th>Explanation</th><th>Supporting Evidence IDs</th></tr>{finding_rows}</table>'
+            '<h2>6. Chronological Multi-Hop Transfer Ledger</h2>'
+            '<p>Each row below represents a preserved on-chain transfer event ordered chronologically. Attributed amounts reflect the tracked_funds_first_upper_bound allocation across hops.</p>'
+            f'<table><tr><th>Hop</th><th>From Address</th><th>To Address</th><th>Observed Amount</th><th>Attributed (Raw)</th><th>TX Hash / Evidence ID</th></tr>{edge_rows}</table>'
+            '<h2>7. Evidence Integrity and Verification Procedure</h2>'
+            f'<p>All raw JSON-RPC, historical index, and receipt responses captured during this run are stored immutably and hashed with SHA-256. The integrity of any exported evidence bundle can be independently verified against the server-retained manifest via POST /api/v1/cases/{esc(case.id)}/evidence/verify.</p>'
+            '<table>'
+            f'<tr><th>Canonical Result SHA-256</th><td>{esc(ctx["result_sha256"])}</td></tr>'
+            f'<tr><th>Preserved Provider Responses</th><td>{esc(ctx["saved_responses_count"])}</td></tr>'
+            f'<tr><th>Export Manifest Verification</th><td>POST /api/v1/cases/{esc(case.id)}/evidence/verify</td></tr>'
+            f'<tr><th>Audit Log Endpoint</th><td>GET /api/v1/cases/{esc(case.id)}/audit</td></tr>'
+            '</table>'
+            '<div class="appendix">'
+            '<h2>Appendix A: Draft Electronic Evidence Certificate (BSA Section 63)</h2>'
+            '<p><strong>DRAFT ONLY — UNSIGNED:</strong> Prepared for review under Section 63(4)(c) of the Bharatiya Sakshya Adhiniyam, 2023. This appendix has no legal effect until verified, completed, and signed by the custodian and an authorized expert.</p>'
+            '<h3>Part A — Electronic Record Identification (System Pre-Filled Draft)</h3>'
+            '<table>'
+            f'<tr><th>System / Software</th><td>TraceX Automated Forensics Platform ({esc(r.get("version",""))})</td></tr>'
+            f'<tr><th>Case Reference / UUID</th><td>{esc(case.reference)} ({esc(case.id)})</td></tr>'
+            f'<tr><th>Data Sources Queried</th><td>{esc(ctx["provider_sources"])}</td></tr>'
+            f'<tr><th>Capture Timeframe (UTC)</th><td>{esc(ctx["created_at_utc"])} to {esc(ctx["end_timestamp_utc"])}</td></tr>'
+            f'<tr><th>Output File / Result SHA-256</th><td>{esc(ctx["result_sha256"])}</td></tr>'
+            '<tr><th>Name &amp; Designation of Submitting Officer</th><td>________________________________________ (Pending)</td></tr>'
+            '<tr><th>Date &amp; Signature (Part A)</th><td>________________________________________ (Unsigned Draft)</td></tr>'
+            '</table>'
+            '<h3>Part B — Technical Expert Certification (To Be Completed Manually)</h3>'
+            '<table>'
+            '<tr><th>Certifying Expert Name</th><td>________________________________________</td></tr>'
+            '<tr><th>Designation &amp; Organization</th><td>________________________________________</td></tr>'
+            '<tr><th>Verification Method Used</th><td>SHA-256 digest verification against preserved provider responses</td></tr>'
+            '<tr><th>Remarks / Qualifications</th><td>________________________________________</td></tr>'
+            '<tr><th>Date, Place &amp; Official Seal</th><td>________________________________________ (Pending Statutory Signatory)</td></tr>'
+            '</table>'
+            '</div>'
+            f'<div class="ftr">Case ID: {esc(case.id)} | Result SHA-256: {esc(ctx["sha_short"])}</div>'
+            '</body></html>'
+        )
+
+
+def _build_structured_pdf(sections: list[dict], appendix_items: list[dict], header_text: str, case_id: str, sha_short: str) -> bytes:
+    """Build a static, print-ready PDF 1.4 report with vector borders, running header/footer (Page X of Y), and zero active scripts."""
+    def _esc(s: str) -> str:
+        ascii_s = str(s).encode('latin-1', 'replace').decode('latin-1')
         return ascii_s.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
 
-    wrapped: list[str] = []
-    for raw in lines:
-        text = str(raw)
+    def _wrap(text: str, width: int) -> list[str]:
         if not text:
-            wrapped.append('')
-            continue
-        while len(text) > 92:
-            wrapped.append(text[:92])
-            text = text[92:]
-        wrapped.append(text)
+            return ['']
+        out_lines: list[str] = []
+        for para in str(text).splitlines() or ['']:
+            if not para:
+                out_lines.append('')
+                continue
+            cur = para
+            while len(cur) > width:
+                out_lines.append(cur[:width])
+                cur = cur[width:]
+            out_lines.append(cur)
+        return out_lines
 
-    pages_lines = [wrapped[i:i + 48] for i in range(0, max(1, len(wrapped)), 48)]
-    objects: list[bytes] = []
-    # 1: Catalog, 2: Pages, 3: Font
-    objects.append(b'<< /Type /Catalog /Pages 2 0 R >>')
-    page_ids = []
-    content_start_id = 4
-    for idx in range(len(pages_lines)):
-        page_ids.append(content_start_id + idx * 2)
+    pages: list[list[str]] = [[]]
+    y_cursor = [736.0]
+    MARGIN_X = 42.0
+    CONTENT_W = 528.0
+    BOTTOM_Y = 56.0
+
+    def new_page():
+        pages.append([])
+        y_cursor[0] = 736.0
+
+    def ensure(h: float):
+        if y_cursor[0] - h < BOTTOM_Y:
+            new_page()
+
+    def draw_text(x: float, y: float, text: str, bold: bool = False, size: float = 9.0):
+        font = '/F2' if bold else '/F1'
+        pages[-1].append(f'BT {font} {size:.1f} Tf {x:.1f} {y:.1f} Td ({_esc(text)}) Tj ET')
+
+    def draw_items(items: list[dict]):
+        for item in items:
+            kind = item['type']
+            if kind == 'title':
+                ensure(34)
+                draw_text(MARGIN_X, y_cursor[0], item['text'], bold=True, size=14.0)
+                y_cursor[0] -= 16
+                if item.get('sub'):
+                    for ln in _wrap(item['sub'], 96):
+                        ensure(12)
+                        draw_text(MARGIN_X, y_cursor[0], ln, bold=False, size=8.5)
+                        y_cursor[0] -= 11
+                y_cursor[0] -= 4
+            elif kind == 'banner':
+                lines = _wrap(item['text'], 94)
+                box_h = 12 + len(lines) * 11
+                ensure(box_h + 8)
+                top = y_cursor[0] + 6
+                pages[-1].append(f'0.6 w {MARGIN_X:.1f} {top - box_h:.1f} {CONTENT_W:.1f} {box_h:.1f} re S')
+                ty = y_cursor[0] - 5
+                for i, ln in enumerate(lines):
+                    draw_text(MARGIN_X + 6, ty, ln, bold=(i == 0), size=8.5)
+                    ty -= 11
+                y_cursor[0] = top - box_h - 10
+            elif kind == 'heading':
+                ensure(24)
+                y_cursor[0] -= 4
+                draw_text(MARGIN_X, y_cursor[0], item['text'], bold=True, size=11.0)
+                pages[-1].append(
+                    f'0.5 w {MARGIN_X:.1f} {y_cursor[0] - 4:.1f} m {MARGIN_X + CONTENT_W:.1f} {y_cursor[0] - 4:.1f} l S'
+                )
+                y_cursor[0] -= 16
+            elif kind == 'subheading':
+                ensure(18)
+                draw_text(MARGIN_X, y_cursor[0], item['text'], bold=True, size=9.5)
+                y_cursor[0] -= 13
+            elif kind == 'para':
+                for ln in _wrap(item['text'], 98):
+                    ensure(12)
+                    draw_text(MARGIN_X, y_cursor[0], ln, bold=False, size=8.5)
+                    y_cursor[0] -= 11
+                y_cursor[0] -= 3
+            elif kind == 'bullets':
+                for b in item['items']:
+                    wrapped = _wrap(f'- {b}', 95)
+                    ensure(len(wrapped) * 11 + 2)
+                    for ln in wrapped:
+                        draw_text(MARGIN_X + 6, y_cursor[0], ln, bold=False, size=8.5)
+                        y_cursor[0] -= 11
+                y_cursor[0] -= 4
+            elif kind == 'table':
+                cols = item['cols']
+                rows = item['rows']
+                col_widths = [CONTENT_W * w for _, w in cols]
+                hdr_lines = [_wrap(h, max(8, int(w / 5.2))) for (h, _), w in zip(cols, col_widths)]
+                hdr_h = 8 + max(len(ls) for ls in hdr_lines) * 10
+                ensure(hdr_h + 14)
+                cx = MARGIN_X
+                top = y_cursor[0] + 6
+                for (ls, cw) in zip(hdr_lines, col_widths):
+                    pages[-1].append(f'0.4 w {cx:.1f} {top - hdr_h:.1f} {cw:.1f} {hdr_h:.1f} re S')
+                    ly = top - 11
+                    for ln in ls:
+                        draw_text(cx + 3, ly, ln, bold=True, size=8.0)
+                        ly -= 10
+                    cx += cw
+                y_cursor[0] = top - hdr_h
+                for row in rows:
+                    cell_lines = [_wrap(str(val), max(8, int(w / 5.0))) for val, w in zip(row, col_widths)]
+                    row_h = 7 + max(len(ls) for ls in cell_lines) * 10
+                    if y_cursor[0] - row_h < BOTTOM_Y:
+                        new_page()
+                        cx = MARGIN_X
+                        top = y_cursor[0] + 6
+                        for (ls, cw) in zip(hdr_lines, col_widths):
+                            pages[-1].append(f'0.4 w {cx:.1f} {top - hdr_h:.1f} {cw:.1f} {hdr_h:.1f} re S')
+                            ly = top - 11
+                            for ln in ls:
+                                draw_text(cx + 3, ly, ln, bold=True, size=8.0)
+                                ly -= 10
+                            cx += cw
+                        y_cursor[0] = top - hdr_h
+                    cx = MARGIN_X
+                    row_top = y_cursor[0]
+                    for ls, cw in zip(cell_lines, col_widths):
+                        pages[-1].append(f'0.4 w {cx:.1f} {row_top - row_h:.1f} {cw:.1f} {row_h:.1f} re S')
+                        ly = row_top - 10
+                        for ln in ls:
+                            draw_text(cx + 3, ly, ln, bold=False, size=7.8)
+                            ly -= 10
+                        cx += cw
+                    y_cursor[0] = row_top - row_h
+                y_cursor[0] -= 10
+
+    draw_items(sections)
+    new_page()
+    draw_items(appendix_items)
+
+    total_pages = len(pages)
+    objects: list[bytes] = [b'<< /Type /Catalog /Pages 2 0 R >>']
+    page_ids = [5 + idx * 2 for idx in range(total_pages)]
     kids = ' '.join(f'{pid} 0 R' for pid in page_ids).encode()
-    objects.append(b'<< /Type /Pages /Kids [ ' + kids + b' ] /Count ' + str(len(page_ids)).encode() + b' >>')
+    objects.append(b'<< /Type /Pages /Kids [ ' + kids + b' ] /Count ' + str(total_pages).encode() + b' >>')
     objects.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
+    objects.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>')
 
-    for page_chunk in pages_lines:
-        page_id = len(objects) + 1
-        content_id = page_id + 1
-        stream_cmds = ['BT', '/F1 10 Tf', '48 756 Td', '14 TL']
-        for line in page_chunk:
-            stream_cmds.append(f'({_pdf_escape(line)}) Tj T*')
-        stream_cmds.append('ET')
-        stream_bytes = '\n'.join(stream_cmds).encode('latin-1')
+    for p_idx, cmds in enumerate(pages, start=1):
+        hdr_cmd = (
+            f'BT /F1 7.5 Tf {MARGIN_X:.1f} 768.0 Td ({_esc(header_text)}) Tj ET\n'
+            f'0.4 w {MARGIN_X:.1f} 762.0 m {MARGIN_X + CONTENT_W:.1f} 762.0 l S'
+        )
+        ftr_text = f'Case ID: {case_id}  |  Result SHA-256: {sha_short}  |  Page {p_idx} of {total_pages}'
+        ftr_cmd = (
+            f'0.4 w {MARGIN_X:.1f} 42.0 m {MARGIN_X + CONTENT_W:.1f} 42.0 l S\n'
+            f'BT /F1 7.5 Tf {MARGIN_X:.1f} 30.0 Td ({_esc(ftr_text)}) Tj ET'
+        )
+        stream_bytes = '\n'.join([hdr_cmd, *cmds, ftr_cmd]).encode('latin-1')
+        content_id = 5 + (p_idx - 1) * 2 + 1
         objects.append(
-            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>'.encode()
+            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>'.encode()
         )
         objects.append(
             b'<< /Length ' + str(len(stream_bytes)).encode() + b' >>\nstream\n' + stream_bytes + b'\nendstream'
@@ -288,45 +635,183 @@ def _build_static_pdf(lines: list[str]) -> bytes:
     out.extend(f'trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n'.encode())
     return bytes(out)
 
+
 @router.get('/cases/{case_id}/report.pdf')
 def report_pdf(case_id: str, user=Depends(current_user)):
-    from backend.investigation.discovery import discovery
     with Session() as db:
         case = permitted(db, case_id, user)
         if not case.result or case.status not in ('partial', 'completed'):
             raise HTTPException(409, 'Finished investigation result required')
-        r = case.result
-        d = discovery(r)
-        lines = [
-            'TRACEX - UNSIGNED INVESTIGATION REPORT & DRAFT NOTICE (PENDING LEGAL SIGN-OFF)',
-            f'Reference: {case.reference} | Case ID: {case.id}',
-            f'Mode: {case.mode} | Status: {case.status} | Owner: {case.owner}',
-            f'Engine: {r["version"]} | Result SHA-256: {digest(r)}',
-            'NCRP / SAHYOG Integration: NOT CONNECTED (PENDING approved access and schema)',
-            'Legal Review: PENDING | Statutory Signatory: NONE (Unsigned Draft)',
-            '',
-            'SCOPE AND METHOD:',
-            r['attribution_explanation'],
+        ctx = _report_context(db, case)
+        r = ctx['r']
+        req = case.request or {}
+        exits = r.get('exits') or []
+        boundaries = r.get('boundaries') or []
+        findings = r.get('findings') or []
+        edges = r.get('edges') or []
+        stopped = r.get('stopped_branches') or []
+        limitations = r.get('limitations') or ['None recorded within configured scope.']
+
+        sections = [
+            {
+                'type': 'title',
+                'text': 'TRACEX BLOCKCHAIN FORENSICS INVESTIGATION REPORT',
+                'sub': 'Technical Fund-Flow Reconstruction and Evidence Preservation Record (Structured per SWGDE 18-Q-002 with Draft BSA Section 63 Appendix)',
+            },
+            {
+                'type': 'banner',
+                'text': (
+                    f"LEGAL & OPERATIONAL STATUS: {ctx['legal_banner']} (UNSIGNED TECHNICAL DRAFT)\n"
+                    f"Mode: {case.mode} | Coverage: {ctx['coverage']} | Legal Review: PENDING | Statutory Signatory: NONE (Unsigned Draft) | NCRP / SAHYOG Integration: NOT CONNECTED\n"
+                    'Notice: This technical report is not a judicial freeze order, is not a signed BSA Section 63 certificate, and does not establish legal guilt or customer KYC identity.'
+                ),
+            },
+            {'type': 'heading', 'text': '1. Administrative and Case Identification'},
+            {'type': 'para', 'text': 'This section records the administrative identifiers, target network parameters, and cryptographic fingerprints bound to this automated investigation run.'},
+            {
+                'type': 'table',
+                'cols': [('Field', 0.34), ('Recorded Value', 0.66)],
+                'rows': [
+                    ['Case Reference', case.reference],
+                    ['Case UUID', case.id],
+                    ['Assigned Investigator', case.owner],
+                    ['Engine & Software Version', r.get('version', '')],
+                    ['Execution Mode', case.mode],
+                    ['Blockchain Network & Asset', f"{ctx['chain']} | Asset: {ctx['asset']} (Decimals: {ctx['decimals']})"],
+                    ['Root Incident TX Hash', f"{ctx['incident_tx_hash']} (Event Index: {ctx['incident_event_index']})"],
+                    ['Reported Principal Amount', f"{ctx['principal_formatted']} (Raw: {ctx['principal_raw']})"],
+                    ['Configured Budgets', f"Max Hops: {req.get('max_hops','')} | Max Addresses: {req.get('max_nodes','')} | Max Pages: {req.get('max_pages','')}"],
+                    ['Observation Window End (UTC)', ctx['end_timestamp_utc']],
+                    ['Report Generated (UTC)', ctx['generated_at_utc']],
+                    ['Result SHA-256 Digest', ctx['result_sha256']],
+                ],
+            },
+            {'type': 'heading', 'text': '2. Scope, Methodology, and Attribution Model'},
+            {
+                'type': 'para',
+                'text': f"TraceX reconstructs downstream cryptocurrency movements using a bounded chronological graph traversal starting from the confirmed incident transfer. Only the single reported asset ({ctx['asset']}) is followed; quantities are computed in integer base units without floating-point rounding or unverified fiat conversions.",
+            },
+            {
+                'type': 'para',
+                'text': f"Allocation Method ({r.get('attribution_method','')}): {r.get('attribution_explanation','')} Address attribution relies strictly on operator-reviewed entries in the active label registry (investigation_labels) with recorded source URLs and verification dates; exchange identities are never inferred solely from transaction heuristics.",
+            },
+            {'type': 'heading', 'text': '3. Investigation Coverage and Explicit Limitations'},
+            {'type': 'para', 'text': f"Coverage status for this run is {ctx['coverage']}. Missing provider history, exhausted budgets, and unfollowed protocol boundaries are reported explicitly below rather than omitted."},
+            {
+                'type': 'table',
+                'cols': [('Addresses Examined', 0.25), ('Observed Transfers', 0.25), ('Reached VASP Exits', 0.25), ('Unresolved Boundaries', 0.25)],
+                'rows': [[len(r.get('nodes') or []), len(edges), len(exits), len(boundaries)]],
+            },
+            {'type': 'subheading', 'text': '3.1 Recorded Coverage Limitations'},
+            {'type': 'bullets', 'items': limitations},
+            {'type': 'subheading', 'text': '3.2 Stopped Traversal Branches'},
+            {
+                'type': 'table',
+                'cols': [('Wallet / Contract Address', 0.28), ('Stop Reason Code', 0.18), ('Explanation', 0.34), ('Transfer / Event ID', 0.20)],
+                'rows': [
+                    [b.get('address', ''), b.get('code', ''), b.get('explanation', ''), b.get('event_id') or 'N/A']
+                    for b in stopped
+                ] if stopped else [['None established in this scope.', '-', '-', '-']],
+            },
+            {'type': 'heading', 'text': '4. Reached Service Endpoints and Protocol Boundaries'},
+            {'type': 'para', 'text': 'An exchange address attribution identifies a sourced service endpoint on the ledger; it does not establish a customer KYC identity or account balance without formal VASP compliance verification.'},
+            {'type': 'subheading', 'text': f'4.1 Reached VASP / Exchange Endpoints ({len(exits)})'},
+            {
+                'type': 'table',
+                'cols': [('Deposit Address', 0.24), ('Entity / VASP Name', 0.20), ('Kind', 0.10), ('Registry Source', 0.24), ('Compliance Contact', 0.22)],
+                'rows': [
+                    [
+                        x.get('address', ''),
+                        x.get('name', ''),
+                        x.get('kind', 'EXCHANGE'),
+                        x.get('source', ''),
+                        f"{(x.get('details') or {}).get('compliance_contact','Not recorded')} ({(x.get('details') or {}).get('contact_review_status','review_required')})",
+                    ]
+                    for x in exits
+                ] if exits else [['None established in this scope (unresolved; not proof of absence).', '-', '-', '-', '-']],
+            },
+            {'type': 'subheading', 'text': f'4.2 Unresolved Protocol Boundaries — Mixers & Bridges ({len(boundaries)})'},
+            {
+                'type': 'table',
+                'cols': [('Contract Address', 0.30), ('Boundary Kind', 0.16), ('Registry Source', 0.30), ('Resolution Status', 0.24)],
+                'rows': [
+                    [b.get('address', ''), b.get('kind', ''), b.get('source', ''), f"{b.get('status','unresolved')} (protocol review required)"]
+                    for b in boundaries
+                ] if boundaries else [['None established in this scope.', '-', '-', '-']],
+            },
+            {'type': 'heading', 'text': '5. Deterministic Pattern Observations'},
+            {'type': 'para', 'text': 'The findings below are generated deterministically from observed transfer topology. They represent investigative observations and inferences for analyst triage, not automated determinations of guilt.'},
+            {
+                'type': 'table',
+                'cols': [('Rule', 0.15), ('Classification', 0.13), ('Address', 0.22), ('Explanation', 0.32), ('Evidence IDs', 0.18)],
+                'rows': [
+                    [f.get('rule', ''), f.get('classification', ''), f.get('address', ''), f.get('explanation', ''), ', '.join(f.get('evidence_ids') or [])]
+                    for f in findings
+                ] if findings else [['None established in this scope.', '-', '-', '-', '-']],
+            },
+            {'type': 'heading', 'text': '6. Chronological Multi-Hop Transfer Ledger'},
+            {'type': 'para', 'text': 'Each row below represents a preserved on-chain transfer event ordered chronologically. Attributed amounts reflect the tracked_funds_first_upper_bound allocation across hops.'},
+            {
+                'type': 'table',
+                'cols': [('Hop', 0.08), ('From Address', 0.21), ('To Address', 0.21), ('Observed Amount', 0.16), ('Attr (Raw)', 0.12), ('TX Hash / Evidence ID', 0.22)],
+                'rows': [
+                    [f"Hop {e.get('hop_number',0)}", e.get('from', ''), e.get('to', ''), f"{e.get('amount','0')} {ctx['asset']}", e.get('attributed_raw', '0'), f"{e.get('tx_hash','')} / {e.get('evidence_id','')}"]
+                    for e in edges[:250]
+                ] if edges else [['-', 'None established in this scope.', '-', '-', '-', '-']],
+            },
+            {'type': 'heading', 'text': '7. Evidence Integrity and Verification Procedure'},
+            {'type': 'para', 'text': f"All raw JSON-RPC, historical index, and receipt responses captured during this run are stored immutably and hashed with SHA-256. The integrity of any exported evidence bundle can be independently verified against the server-retained manifest via POST /api/v1/cases/{case.id}/evidence/verify."},
+            {
+                'type': 'table',
+                'cols': [('Verification Field', 0.34), ('Value / Endpoint', 0.66)],
+                'rows': [
+                    ['Canonical Result SHA-256', ctx['result_sha256']],
+                    ['Preserved Provider Responses', ctx['saved_responses_count']],
+                    ['Export Manifest Verification', f'POST /api/v1/cases/{case.id}/evidence/verify'],
+                    ['Audit Log Endpoint', f'GET /api/v1/cases/{case.id}/audit'],
+                ],
+            },
         ]
-        if r['limitations']:
-            lines.append('LIMITATIONS: ' + '; '.join(r['limitations']))
-        lines.append('')
-        lines.append('REACHED VASP ENDPOINTS:')
-        if d['endpoints']:
-            for x in d['endpoints']:
-                lines.append(f"- {x['name']} | {x['amount']} {x['asset']} | {x['address']} | Source: {x['source']}")
-        else:
-            lines.append('- None established in this scope (unresolved; not proof of absence).')
-        lines.append('')
-        lines.append(f"TRANSFER LEDGER (Asset: {r['asset']}, Decimals: {r['decimals']}):")
-        for e in r['edges']:
-            lines.append(
-                f"Hop {e['hop_number']}: {e['from']} -> {e['to']} | Obs: {e['amount']} | Attr(raw): {e['attributed_raw']} | Ev: {e['evidence_id']}"
-            )
-        lines.append('')
-        lines.append('DISCLAIMER: Not a freeze order, BSA Section 63 certificate, or legal admissibility claim.')
-        pdf_bytes = _build_static_pdf(lines)
-        audit(db, case_id, user.username, 'report_generated', {'result_sha256': digest(r), 'format': 'pdf'})
+
+        appendix_items = [
+            {'type': 'heading', 'text': 'Appendix A: Draft Electronic Evidence Certificate (BSA Section 63)'},
+            {'type': 'para', 'text': 'DRAFT ONLY — UNSIGNED: Prepared for review under Section 63(4)(c) of the Bharatiya Sakshya Adhiniyam, 2023. This appendix has no legal effect until verified, completed, and signed by the custodian and an authorized expert.'},
+            {'type': 'subheading', 'text': 'Part A — Electronic Record Identification (System Pre-Filled Draft)'},
+            {
+                'type': 'table',
+                'cols': [('Certificate Field', 0.36), ('Pre-Filled / Pending Value', 0.64)],
+                'rows': [
+                    ['System / Software', f"TraceX Automated Forensics Platform ({r.get('version','')})"],
+                    ['Case Reference / UUID', f'{case.reference} ({case.id})'],
+                    ['Data Sources Queried', ctx['provider_sources']],
+                    ['Capture Timeframe (UTC)', f"{ctx['created_at_utc']} to {ctx['end_timestamp_utc']}"],
+                    ['Output File / Result SHA-256', ctx['result_sha256']],
+                    ['Name & Designation of Submitting Officer', '________________________________________ (Pending)'],
+                    ['Date & Signature (Part A)', '________________________________________ (Unsigned Draft)'],
+                ],
+            },
+            {'type': 'subheading', 'text': 'Part B — Technical Expert Certification (To Be Completed Manually)'},
+            {
+                'type': 'table',
+                'cols': [('Certification Field', 0.36), ('Manual Entry', 0.64)],
+                'rows': [
+                    ['Certifying Expert Name', '________________________________________'],
+                    ['Designation & Organization', '________________________________________'],
+                    ['Verification Method Used', 'SHA-256 digest verification against preserved provider responses'],
+                    ['Remarks / Qualifications', '________________________________________'],
+                    ['Date, Place & Official Seal', '________________________________________ (Pending Statutory Signatory)'],
+                ],
+            },
+        ]
+
+        pdf_bytes = _build_structured_pdf(
+            sections,
+            appendix_items,
+            'TRACEX DIGITAL FORENSICS — CASE REPORT (SWGDE 18-Q-002 + BSA SEC. 63 DRAFT)',
+            case.id,
+            ctx['sha_short'],
+        )
+        audit(db, case_id, user.username, 'report_generated', {'result_sha256': ctx['result_sha256'], 'format': 'pdf'})
         db.commit()
         return Response(
             content=pdf_bytes,
