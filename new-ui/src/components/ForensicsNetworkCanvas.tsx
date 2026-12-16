@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer
 import { quadtree } from 'd3-quadtree';
 import {
   ArrowLeft,
+  Box,
   Crosshair,
   Layers,
   Minimize2,
@@ -22,6 +23,11 @@ import {
   type SceneNode,
   type VisibleNetworkScene,
 } from '../engine/networkModel';
+import {
+  computeNodePlaneElevation,
+  projectWorldPoint,
+  type Camera3DPose,
+} from '../engine/projection3d';
 import type {
   ContextualBranchCategory,
   GraphInteractionMode,
@@ -36,6 +42,7 @@ interface ForensicsNetworkCanvasProps {
   network: ForensicNetwork | null;
   scene: VisibleNetworkScene | null;
   roleFilter: RoleVisibilityFilter;
+  roleCounts: Record<NodeRole, number>;
   highlightedAddresses: Set<string>;
   interactionMode: GraphInteractionMode;
   layoutMode: WorkspaceLayoutMode;
@@ -43,7 +50,10 @@ interface ForensicsNetworkCanvasProps {
   focusedCategory: ContextualBranchCategory | null;
   selectedEdgeId: string | null;
   expandedWings: { left: boolean; right: boolean };
+  forceShowAll: boolean;
   isPresenting: boolean;
+  onToggleRole: (role: NodeRole) => void;
+  onToggleForceShowAll: () => void;
   onSelectWallet: (address: string) => void;
   onClearSelection: () => void;
   onExpandCluster: (clusterId: string) => void;
@@ -56,16 +66,23 @@ interface ForensicsNetworkCanvasProps {
 }
 
 const ROLE_COLORS: Record<NodeRole, string> = {
-  origin: '#A4EDF5',
-  intermediate: '#579D91',
-  boundary: '#D9A62D',
-  exit: '#C16D7B',
+  origin: '#F6F2FF',
+  intermediate: '#8C66E3',
+  boundary: '#C8B4F5',
+  exit: '#E3BE66',
 };
 
-const CANVAS_BG = '#151A24';
-const COLOR_ACCENT = '#009DFF';
-const COLOR_EDGE = '#657185';
-const COLOR_BORDER = '#303949';
+const CANVAS_BG = '#0E0A17';
+const CANVAS_SURFACE = '#181229';
+const COLOR_PRIMARY = '#8C66E3';
+const COLOR_ACCENT = '#E3BE66';
+const COLOR_EDGE = '#5E4B8E';
+const COLOR_EDGE_ACTIVE = '#B89CF0';
+const COLOR_BORDER = '#2A2044';
+const COLOR_GRID = '#201836';
+const COLOR_GRID_AXIS = '#3B2C61';
+const COLOR_TEXT_LIGHT = '#F6F2FF';
+const COLOR_TEXT_MUTED = '#B5A7D9';
 
 /**
  * Exact solver for CSS cubic-bezier(0.22, 1, 0.36, 1) used for major graph transitions.
@@ -119,22 +136,32 @@ interface CameraState {
   panX: number;
   panY: number;
   zoom: number;
+  pitch: number;
+  yaw: number;
   startPanX: number;
   startPanY: number;
   startZoom: number;
+  startPitch: number;
+  startYaw: number;
   targetPanX: number;
   targetPanY: number;
   targetZoom: number;
+  targetPitch: number;
+  targetYaw: number;
   startTime: number;
   duration: number;
   animating: boolean;
 }
+
+const DEFAULT_3D_PITCH = 0.68;
+const DEFAULT_3D_YAW = -0.20;
 
 export function ForensicsNetworkCanvas({
   caseId,
   network,
   scene,
   roleFilter,
+  roleCounts,
   highlightedAddresses,
   interactionMode,
   layoutMode,
@@ -142,7 +169,10 @@ export function ForensicsNetworkCanvas({
   focusedCategory,
   selectedEdgeId,
   expandedWings,
+  forceShowAll,
   isPresenting,
+  onToggleRole,
+  onToggleForceShowAll,
   onSelectWallet,
   onClearSelection,
   onExpandCluster,
@@ -159,6 +189,7 @@ export function ForensicsNetworkCanvas({
   const butterflyLayerRef = useRef<HTMLDivElement | null>(null);
 
   const [size, setSize] = useState({ width: 1200, height: 760 });
+  const [viewMode, setViewMode] = useState<'2d' | '3d'>('2d');
   const [hoveredNode, setHoveredNode] = useState<{
     node: SceneNode;
     sx: number;
@@ -179,12 +210,18 @@ export function ForensicsNetworkCanvas({
     panX: 0,
     panY: 0,
     zoom: 1,
+    pitch: 0,
+    yaw: 0,
     startPanX: 0,
     startPanY: 0,
     startZoom: 1,
+    startPitch: 0,
+    startYaw: 0,
     targetPanX: 0,
     targetPanY: 0,
     targetZoom: 1,
+    targetPitch: 0,
+    targetYaw: 0,
     startTime: 0,
     duration: 0,
     animating: false,
@@ -201,23 +238,42 @@ export function ForensicsNetworkCanvas({
 
   const hoverIdRef = useRef<string | null>(null);
   const hoverAnimRef = useRef<Map<string, number>>(new Map()); // nodeId -> 0..1 hover factor
+  const projectedPosRef = useRef<Map<string, { sx: number; sy: number; r: number; depth: number }>>(
+    new Map()
+  );
   const pointerRef = useRef<{
     dragging: boolean;
     moved: boolean;
+    orbiting: boolean;
     startX: number;
     startY: number;
     startPanX: number;
     startPanY: number;
-  }>({ dragging: false, moved: false, startX: 0, startY: 0, startPanX: 0, startPanY: 0 });
+    startPitch: number;
+    startYaw: number;
+  }>({
+    dragging: false,
+    moved: false,
+    orbiting: false,
+    startX: 0,
+    startY: 0,
+    startPanX: 0,
+    startPanY: 0,
+    startPitch: 0,
+    startYaw: 0,
+  });
 
   const playbackHopRef = useRef<number>(999);
+  const replayCamActiveRef = useRef<boolean>(false);
   const isPlayingRef = useRef(false);
   const speedRef = useRef(1);
+  const viewModeRef = useRef<'2d' | '3d'>('2d');
   const requestDrawRef = useRef<() => void>(() => {});
   const lastCaseIdRef = useRef<string | null>(null);
 
   isPlayingRef.current = isPlaying;
   speedRef.current = speed;
+  viewModeRef.current = viewMode;
 
   // Derived contextual branches for selected wallet
   const contextualBranches = useMemo<ContextualBranchItem[]>(() => {
@@ -265,20 +321,42 @@ export function ForensicsNetworkCanvas({
       .addAll(scene.nodes);
   }, [scene]);
 
-  // Helper to smoothly animate camera to target pan/zoom
-  const animateCameraTo = (targetPanX: number, targetPanY: number, targetZoom: number, duration = 320) => {
+  // Helper to smoothly animate camera to target pan/zoom/pitch/yaw
+  const animateCameraTo = (
+    targetPanX: number,
+    targetPanY: number,
+    targetZoom: number,
+    duration = 320,
+    targetPitch?: number,
+    targetYaw?: number
+  ) => {
     const cam = camRef.current;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     cam.startPanX = cam.panX;
     cam.startPanY = cam.panY;
     cam.startZoom = cam.zoom;
+    cam.startPitch = cam.pitch;
+    cam.startYaw = cam.yaw;
     cam.targetPanX = targetPanX;
     cam.targetPanY = targetPanY;
     cam.targetZoom = Math.max(0.28, Math.min(4.2, targetZoom));
+    cam.targetPitch = targetPitch !== undefined ? targetPitch : cam.pitch;
+    cam.targetYaw = targetYaw !== undefined ? targetYaw : cam.yaw;
     cam.startTime = performance.now();
     cam.duration = reduced ? 1 : duration;
     cam.animating = true;
     requestDrawRef.current();
+  };
+
+  const handleSwitchViewMode = (nextMode: '2d' | '3d') => {
+    if (nextMode === viewMode) return;
+    setViewMode(nextMode);
+    const cam = camRef.current;
+    if (nextMode === '3d') {
+      animateCameraTo(cam.panX, cam.panY + 18, Math.min(cam.zoom, 1.05), 580, DEFAULT_3D_PITCH, DEFAULT_3D_YAW);
+    } else {
+      animateCameraTo(cam.panX, cam.panY - 18, cam.zoom, 520, 0, 0);
+    }
   };
 
   const fitOverviewCamera = (immediate = false) => {
@@ -298,22 +376,28 @@ export function ForensicsNetworkCanvas({
     const cx = (minX + maxX) * 0.5;
     const cy = (minY + maxY) * 0.5;
     const { width, height } = sizeRef.current;
-    const targetZoom = Math.min(1.45, Math.max(0.45, Math.min((width - 80) / spanW, (height - 96) / spanH)));
+    const targetZoom = Math.min(1.45, Math.max(0.28, Math.min((width - 80) / spanW, (height - 96) / spanH)));
     const targetPanX = -cx * targetZoom;
-    const targetPanY = -cy * targetZoom;
+    const targetPanY = -cy * targetZoom + (viewModeRef.current === '3d' ? 22 : 0);
+    const targetPitch = viewModeRef.current === '3d' ? DEFAULT_3D_PITCH : 0;
+    const targetYaw = viewModeRef.current === '3d' ? DEFAULT_3D_YAW : 0;
 
     if (immediate) {
       const cam = camRef.current;
       cam.panX = targetPanX;
       cam.panY = targetPanY;
       cam.zoom = targetZoom;
+      cam.pitch = targetPitch;
+      cam.yaw = targetYaw;
       cam.targetPanX = targetPanX;
       cam.targetPanY = targetPanY;
       cam.targetZoom = targetZoom;
+      cam.targetPitch = targetPitch;
+      cam.targetYaw = targetYaw;
       cam.animating = false;
       requestDrawRef.current();
     } else {
-      animateCameraTo(targetPanX, targetPanY, targetZoom, 320);
+      animateCameraTo(targetPanX, targetPanY, targetZoom, 460, targetPitch, targetYaw);
     }
   };
 
@@ -333,19 +417,32 @@ export function ForensicsNetworkCanvas({
     return () => ro.disconnect();
   }, []);
 
-  // Reset camera & playback cleanly only when caseId changes
+  const lastForceShowAllRef = useRef(forceShowAll);
+  const lastExpandedCountRef = useRef(0);
+
+  // Reset camera & playback cleanly when caseId changes; smoothly refit when toggling Expand All or opening clusters
   useEffect(() => {
     if (!scene || !caseId) return;
     if (lastCaseIdRef.current !== caseId) {
       lastCaseIdRef.current = caseId;
+      lastForceShowAllRef.current = forceShowAll;
+      lastExpandedCountRef.current = scene.expandedClusters;
       animNodesRef.current.clear();
       playbackHopRef.current = scene.maxHop;
+      replayCamActiveRef.current = false;
       setDisplayHop(scene.maxHop);
       setIsPlaying(false);
       fitOverviewCamera(true);
+    } else if (
+      lastForceShowAllRef.current !== forceShowAll ||
+      lastExpandedCountRef.current !== scene.expandedClusters
+    ) {
+      lastForceShowAllRef.current = forceShowAll;
+      lastExpandedCountRef.current = scene.expandedClusters;
+      fitOverviewCamera(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [caseId, scene]);
+  }, [caseId, scene, forceShowAll]);
 
   // Synchronize node animation targets whenever scene, interactionMode, selection, or filters change
   useEffect(() => {
@@ -382,7 +479,6 @@ export function ForensicsNetworkCanvas({
 
     for (const node of scene.nodes) {
       const roleVisible = roleFilter[node.role];
-      const hopVisible = node.hop <= Math.floor(playbackHopRef.current + 0.01);
       const isSelected = node.id === selectedSceneId;
       const isNeighbor = neighborIds.has(node.id);
       const hasHighlightFilter = highlightedAddresses.size > 0;
@@ -401,7 +497,7 @@ export function ForensicsNetworkCanvas({
       }
 
       let tOpacity = 1;
-      if (!hopVisible || !roleVisible) {
+      if (!roleVisible) {
         tOpacity = 0.05;
       } else if (interactionMode === 'focused') {
         tOpacity = 0.05;
@@ -583,29 +679,123 @@ export function ForensicsNetworkCanvas({
 
       let stillAnimating = false;
 
-      // Advance hop playback if playing
+      // Advance continuous cinematic hop playback & camera carry
+      const cam = camRef.current;
       if (isPlayingRef.current) {
-        const nextHop = playbackHopRef.current + dt * speedRef.current * 1.15;
+        const nextHop = playbackHopRef.current + dt * speedRef.current * 0.56;
         if (nextHop >= curScene.maxHop) {
           playbackHopRef.current = curScene.maxHop;
           setDisplayHop(curScene.maxHop);
           setIsPlaying(false);
+          if (replayCamActiveRef.current) {
+            replayCamActiveRef.current = false;
+            fitOverviewCamera(false);
+          }
         } else {
           playbackHopRef.current = nextHop;
-          const rounded = Math.floor(nextHop);
+          const rounded = Math.min(curScene.maxHop, Math.floor(nextHop + 0.35));
           setDisplayHop((prev) => (prev !== rounded ? rounded : prev));
           stillAnimating = true;
+
+          // Smooth cinematic camera dolly & angle carry tracking the advancing hop wavefront
+          if (replayCamActiveRef.current && interactionModeRef.current !== 'focused') {
+            const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+            if (!reduced) {
+              // Compute full bounds to derive settled fitZoom
+              let minX = Infinity;
+              let maxX = -Infinity;
+              let minY = Infinity;
+              let maxY = -Infinity;
+              let wSum = 0;
+              let fxSum = 0;
+              let fySum = 0;
+
+              for (const n of curScene.nodes) {
+                if (n.x - n.radius < minX) minX = n.x - n.radius;
+                if (n.x + n.radius > maxX) maxX = n.x + n.radius;
+                if (n.y - n.radius < minY) minY = n.y - n.radius;
+                if (n.y + n.radius > maxY) maxY = n.y + n.radius;
+
+                // Focus weight peaks gently near the active wavefront (nextHop) while keeping earlier hops anchored
+                if (n.hop <= nextHop + 0.35) {
+                  const distFromWave = Math.abs(n.hop - nextHop);
+                  const w =
+                    n.hop === 0
+                      ? Math.max(0.25, 1.4 - nextHop * 0.35)
+                      : Math.exp(-distFromWave * 0.95) * (n.isCluster ? 1.5 : 1);
+                  fxSum += n.x * w;
+                  fySum += n.y * w;
+                  wSum += w;
+                }
+              }
+
+              const spanW = Math.max(200, maxX - minX + 120);
+              const spanH = Math.max(160, maxY - minY + 120);
+              const fitZoom = Math.min(
+                1.35,
+                Math.max(0.28, Math.min((width - 80) / spanW, (height - 96) / spanH))
+              );
+
+              const progressRatio = Math.min(1, Math.max(0, nextHop / Math.max(1, curScene.maxHop)));
+              const easedProg = easeGraphBezier(progressRatio);
+              const startZoom = Math.min(1.58, fitZoom * 1.48);
+              const targetZoom = startZoom + (fitZoom - startZoom) * easedProg;
+
+              const focusX = wSum > 0 ? fxSum / wSum : 0;
+              const focusY = wSum > 0 ? fySum / wSum : 0;
+
+              let desiredPitch = cam.pitch;
+              let desiredYaw = cam.yaw;
+              if (viewModeRef.current === '3d') {
+                desiredYaw =
+                  -0.42 + Math.sin(progressRatio * Math.PI) * 0.28 + progressRatio * (DEFAULT_3D_YAW + 0.42);
+                desiredPitch = 0.84 - progressRatio * (0.84 - DEFAULT_3D_PITCH);
+              }
+
+              const poseTarget: Camera3DPose = {
+                pitch: desiredPitch,
+                yaw: desiredYaw,
+                focalLength: 1150,
+              };
+              const focusZ =
+                viewModeRef.current === '3d'
+                  ? computeNodePlaneElevation(nextHop, curScene.maxHop, 'intermediate', false)
+                  : 0;
+              const projFocus = projectWorldPoint(
+                focusX,
+                focusY,
+                focusZ,
+                poseTarget,
+                0,
+                0,
+                0,
+                0,
+                targetZoom
+              );
+              const targetPanX = -projFocus.sx;
+              const targetPanY = -projFocus.sy + (viewModeRef.current === '3d' ? 14 : 0);
+
+              const damp = 1 - Math.exp(-dt * 3.8);
+              cam.animating = false;
+              cam.panX += (targetPanX - cam.panX) * damp;
+              cam.panY += (targetPanY - cam.panY) * damp;
+              cam.zoom += (targetZoom - cam.zoom) * damp;
+              cam.pitch += (desiredPitch - cam.pitch) * damp;
+              cam.yaw += (desiredYaw - cam.yaw) * damp;
+            }
+          }
         }
       }
 
-      // Advance camera animation
-      const cam = camRef.current;
+      // Advance camera animation (2D pan/zoom + 3D plane pitch/yaw)
       if (cam.animating) {
         const rawT = Math.min(1, (now - cam.startTime) / Math.max(1, cam.duration));
         const eased = easeGraphBezier(rawT);
         cam.panX = cam.startPanX + (cam.targetPanX - cam.startPanX) * eased;
         cam.panY = cam.startPanY + (cam.targetPanY - cam.startPanY) * eased;
         cam.zoom = cam.startZoom + (cam.targetZoom - cam.startZoom) * eased;
+        cam.pitch = cam.startPitch + (cam.targetPitch - cam.startPitch) * eased;
+        cam.yaw = cam.startYaw + (cam.targetYaw - cam.startYaw) * eased;
         if (rawT < 1) {
           stillAnimating = true;
         } else {
@@ -643,21 +833,79 @@ export function ForensicsNetworkCanvas({
 
       const halfW = width * 0.5;
       const halfH = height * 0.5;
-      const toScreenX = (wx: number) => halfW + cam.panX + wx * cam.zoom;
-      const toScreenY = (wy: number) => halfH + cam.panY + wy * cam.zoom;
+      const pose: Camera3DPose = {
+        pitch: cam.pitch,
+        yaw: cam.yaw,
+        focalLength: 1150,
+      };
+      const is3DActive = Math.abs(cam.pitch) > 0.01;
+      const projectPt = (wx: number, wy: number, wz: number) =>
+        projectWorldPoint(wx, wy, wz, pose, halfW, halfH, cam.panX, cam.panY, cam.zoom);
 
       const curMode = interactionModeRef.current;
       const selAddr = selectedAddressRef.current;
       const selSceneId = selAddr ? curScene.walletToSceneNodeId.get(selAddr.toLowerCase()) || null : null;
-      const curHopLimit = Math.floor(playbackHopRef.current + 0.01);
+      const playHop = playbackHopRef.current;
+      const playbackActive = isPlayingRef.current || playHop < curScene.maxHop - 0.01;
+
+      const getNodeReveal = (hop: number): number => {
+        if (!playbackActive || hop <= 0) return 1;
+        const raw = Math.min(1, Math.max(0, (playHop - (hop - 0.45)) / 0.45));
+        return easeGraphBezier(raw);
+      };
+      const getEdgeReveal = (hop: number): number => {
+        if (!playbackActive || hop <= 0) return 1;
+        const raw = Math.min(1, Math.max(0, (playHop - (hop - 1)) / 0.78));
+        return easeGraphBezier(raw);
+      };
+
+      // Compute projected 3D coordinates for every active node
+      const projectedNodes = new Map<
+        string,
+        {
+          sx: number;
+          sy: number;
+          gx: number;
+          gy: number;
+          depth: number;
+          persp: number;
+          wz: number;
+        }
+      >();
+      const nextHitMap = new Map<string, { sx: number; sy: number; r: number; depth: number }>();
+
+      for (const node of curScene.nodes) {
+        const anim = animMap.get(node.id);
+        if (!anim) continue;
+        const wz = is3DActive
+          ? computeNodePlaneElevation(node.hop, curScene.maxHop, node.role, node.isCluster)
+          : 0;
+        const pt = projectPt(anim.x, anim.y, wz);
+        const ground = is3DActive ? projectPt(anim.x, anim.y, 0) : pt;
+        projectedNodes.set(node.id, {
+          sx: pt.sx,
+          sy: pt.sy,
+          gx: ground.sx,
+          gy: ground.sy,
+          depth: pt.depth,
+          persp: pt.scale,
+          wz,
+        });
+        const zoomScale = Math.min(1.45, Math.max(0.7, Math.sqrt(cam.zoom))) * pt.scale;
+        nextHitMap.set(node.id, {
+          sx: pt.sx,
+          sy: pt.sy,
+          r: anim.r * zoomScale,
+          depth: pt.depth,
+        });
+      }
+      projectedPosRef.current = nextHitMap;
 
       // Update SVG Contextual layer transform in lockstep at 60fps
       if (contextualLayerRef.current && curMode === 'contextual' && selSceneId) {
-        const selAnim = animMap.get(selSceneId);
-        if (selAnim) {
-          const sx = toScreenX(selAnim.x);
-          const sy = toScreenY(selAnim.y);
-          contextualLayerRef.current.style.transform = `translate3d(${sx.toFixed(2)}px, ${sy.toFixed(2)}px, 0)`;
+        const selProj = projectedNodes.get(selSceneId);
+        if (selProj) {
+          contextualLayerRef.current.style.transform = `translate3d(${selProj.sx.toFixed(2)}px, ${selProj.sy.toFixed(2)}px, 0)`;
         }
       }
 
@@ -680,67 +928,251 @@ export function ForensicsNetworkCanvas({
         butterflyLayerRef.current.style.transform = `translate3d(${cx.toFixed(2)}px, ${cy.toFixed(2)}px, 0)`;
       }
 
-      // 1. Draw Edges (gentle curved organic quadratic arcs, muted low-opacity)
+      // 0. Draw Architectural 3D Reference Plane Grid (z = 0) when 3D Plane is active
+      if (is3DActive && curMode !== 'focused') {
+        const gridExtent = curScene.nodes.length > 400 ? 1160 : 740;
+        const step = curScene.nodes.length > 400 ? 190 : 148;
+        const pitchAlpha = Math.min(1, cam.pitch / 0.45);
+        ctx.save();
+        ctx.lineWidth = 1;
+        for (let g = -gridExtent; g <= gridExtent; g += step) {
+          const isAxis = g === 0;
+          ctx.strokeStyle = isAxis ? COLOR_GRID_AXIS : COLOR_GRID;
+          ctx.globalAlpha = (isAxis ? 0.72 : 0.45) * pitchAlpha;
+
+          const p1 = projectPt(g, -gridExtent, 0);
+          const p2 = projectPt(g, gridExtent, 0);
+          ctx.beginPath();
+          ctx.moveTo(p1.sx, p1.sy);
+          ctx.lineTo(p2.sx, p2.sy);
+          ctx.stroke();
+
+          const q1 = projectPt(-gridExtent, g, 0);
+          const q2 = projectPt(gridExtent, g, 0);
+          ctx.beginPath();
+          ctx.moveTo(q1.sx, q1.sy);
+          ctx.lineTo(q2.sx, q2.sy);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 1. Draw Edges (batched settled paths when dense > 400 + smooth de Casteljau animated flow lines)
       ctx.lineCap = 'round';
-      for (const edge of curScene.edges) {
-        if (edge.hop > curHopLimit) continue;
-        const sa = animMap.get(edge.sourceId);
-        const ta = animMap.get(edge.targetId);
-        if (!sa || !ta) continue;
+      const denseScene = curScene.nodes.length > 400;
+      const tracerTips: Array<{ x: number; y: number; alpha: number }> = [];
 
-        const minOp = Math.min(sa.opacity, ta.opacity);
-        if (minOp <= 0.02) continue;
-
-        const sx = toScreenX(sa.x);
-        const sy = toScreenY(sa.y);
-        const tx = toScreenX(ta.x);
-        const ty = toScreenY(ta.y);
-
-        // Viewport culling
-        if (
-          (sx < -80 && tx < -80) ||
-          (sx > width + 80 && tx > width + 80) ||
-          (sy < -80 && ty < -80) ||
-          (sy > height + 80 && ty > height + 80)
-        ) {
-          continue;
-        }
-
-        const isHoverConnected =
-          activeHoverId !== null &&
-          (edge.sourceId === activeHoverId || edge.targetId === activeHoverId);
-        const isSelectedConnected =
-          selSceneId !== null &&
-          (edge.sourceId === selSceneId || edge.targetId === selSceneId);
-
-        let strokeColor = COLOR_EDGE;
-        let alpha = minOp * (curMode === 'focused' ? 0.14 : 0.34);
-        let lineWidth = Math.min(2.2, 0.9 + Math.log10(edge.edgeCount + 1) * 0.65);
-
-        if (isHoverConnected && curMode !== 'focused') {
-          strokeColor = COLOR_ACCENT;
-          alpha = 0.78;
-          lineWidth = Math.max(lineWidth, 1.5);
-        } else if (isSelectedConnected && curMode === 'contextual') {
-          strokeColor = '#929DAF';
-          alpha = 0.56;
-        }
-
-        const dx = tx - sx;
-        const dy = ty - sy;
-        // Subtle organic curvature perpendicular to edge vector
-        const len = Math.hypot(dx, dy) || 1;
-        const curveOffset = Math.min(26, len * 0.11);
-        const mx = (sx + tx) * 0.5 - (dy / len) * curveOffset;
-        const my = (sy + ty) * 0.5 + (dx / len) * curveOffset;
-
-        ctx.globalAlpha = alpha;
-        ctx.strokeStyle = strokeColor;
-        ctx.lineWidth = lineWidth;
+      if (denseScene && curMode === 'overview' && activeHoverId === null) {
+        // Batch already-settled hops for 60fps
+        ctx.globalAlpha = 0.2;
+        ctx.strokeStyle = COLOR_EDGE;
+        ctx.lineWidth = 0.85;
         ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.quadraticCurveTo(mx, my, tx, ty);
+        const activeEdges: typeof curScene.edges = [];
+        for (const edge of curScene.edges) {
+          const rev = getEdgeReveal(edge.hop);
+          if (rev <= 0.01) continue;
+          if (rev < 0.995) {
+            activeEdges.push(edge);
+            continue;
+          }
+          const sa = animMap.get(edge.sourceId);
+          const ta = animMap.get(edge.targetId);
+          const sp = projectedNodes.get(edge.sourceId);
+          const tp = projectedNodes.get(edge.targetId);
+          if (!sa || !ta || !sp || !tp) continue;
+          if (Math.min(sa.opacity, ta.opacity) <= 0.04) continue;
+          const sx = sp.sx;
+          const sy = sp.sy;
+          const tx = tp.sx;
+          const ty = tp.sy;
+          if (
+            (sx < -80 && tx < -80) ||
+            (sx > width + 80 && tx > width + 80) ||
+            (sy < -80 && ty < -80) ||
+            (sy > height + 80 && ty > height + 80)
+          ) {
+            continue;
+          }
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(tx, ty);
+        }
         ctx.stroke();
+
+        // Draw active traveling frontier edges with luminous tip
+        for (const edge of activeEdges) {
+          const rev = getEdgeReveal(edge.hop);
+          const sp = projectedNodes.get(edge.sourceId);
+          const tp = projectedNodes.get(edge.targetId);
+          if (!sp || !tp) continue;
+          const sx = sp.sx;
+          const sy = sp.sy;
+          const tx = tp.sx;
+          const ty = tp.sy;
+          const tipX = sx + (tx - sx) * rev;
+          const tipY = sy + (ty - sy) * rev;
+          ctx.globalAlpha = 0.72;
+          ctx.strokeStyle = COLOR_ACCENT;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(tipX, tipY);
+          ctx.stroke();
+          tracerTips.push({ x: tipX, y: tipY, alpha: 0.9 });
+        }
+      } else {
+        for (const edge of curScene.edges) {
+          const edgeRev = getEdgeReveal(edge.hop);
+          if (edgeRev <= 0.01) continue;
+          const sa = animMap.get(edge.sourceId);
+          const ta = animMap.get(edge.targetId);
+          const sp = projectedNodes.get(edge.sourceId);
+          const tp = projectedNodes.get(edge.targetId);
+          if (!sa || !ta || !sp || !tp) continue;
+
+          const minOp = Math.min(sa.opacity, ta.opacity);
+          if (minOp <= 0.02) continue;
+
+          const sx = sp.sx;
+          const sy = sp.sy;
+          const tx = tp.sx;
+          const ty = tp.sy;
+
+          // Viewport culling
+          if (
+            (sx < -80 && tx < -80) ||
+            (sx > width + 80 && tx > width + 80) ||
+            (sy < -80 && ty < -80) ||
+            (sy > height + 80 && ty > height + 80)
+          ) {
+            continue;
+          }
+
+          const isHoverConnected =
+            activeHoverId !== null &&
+            (edge.sourceId === activeHoverId || edge.targetId === activeHoverId);
+          const isSelectedConnected =
+            selSceneId !== null &&
+            (edge.sourceId === selSceneId || edge.targetId === selSceneId);
+          const isActivelyFlowing = edgeRev < 0.995;
+
+          let strokeColor = isActivelyFlowing ? COLOR_ACCENT : COLOR_EDGE;
+          let alpha =
+            minOp *
+            (isActivelyFlowing
+              ? 0.85
+              : curMode === 'focused'
+              ? 0.14
+              : denseScene
+              ? 0.2
+              : 0.34);
+          let lineWidth = isActivelyFlowing
+            ? 1.9
+            : Math.min(2.2, 0.85 + Math.log10(edge.edgeCount + 1) * 0.65);
+
+          if (isHoverConnected && curMode !== 'focused') {
+            strokeColor = COLOR_ACCENT;
+            alpha = 0.84;
+            lineWidth = Math.max(lineWidth, 1.6);
+          } else if (isSelectedConnected && curMode === 'contextual') {
+            strokeColor = COLOR_EDGE_ACTIVE;
+            alpha = 0.58;
+          }
+
+          const dx = tx - sx;
+          const dy = ty - sy;
+          const len = Math.hypot(dx, dy) || 1;
+          const curveOffset = Math.min(26, len * 0.11);
+          const mx = (sx + tx) * 0.5 - (dy / len) * curveOffset;
+          const my = (sy + ty) * 0.5 + (dx / len) * curveOffset;
+
+          ctx.globalAlpha = alpha;
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = lineWidth;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+
+          if (isActivelyFlowing) {
+            // Exact de Casteljau quadratic Bézier subdivision for continuous flowing stroke
+            const q0x = sx + (mx - sx) * edgeRev;
+            const q0y = sy + (my - sy) * edgeRev;
+            const q1x = mx + (tx - mx) * edgeRev;
+            const q1y = my + (ty - my) * edgeRev;
+            const tipX = q0x + (q1x - q0x) * edgeRev;
+            const tipY = q0y + (q1y - q0y) * edgeRev;
+            ctx.quadraticCurveTo(q0x, q0y, tipX, tipY);
+            ctx.stroke();
+            tracerTips.push({ x: tipX, y: tipY, alpha: 0.95 });
+          } else {
+            ctx.quadraticCurveTo(mx, my, tx, ty);
+            ctx.stroke();
+          }
+        }
+      }
+
+      // Draw crisp glowing leading tracer tips on flowing edges during playback
+      if (tracerTips.length > 0) {
+        for (const tip of tracerTips) {
+          ctx.globalAlpha = tip.alpha * 0.35;
+          ctx.fillStyle = COLOR_ACCENT;
+          ctx.beginPath();
+          ctx.arc(tip.x, tip.y, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.globalAlpha = tip.alpha;
+          ctx.fillStyle = COLOR_TEXT_LIGHT;
+          ctx.beginPath();
+          ctx.arc(tip.x, tip.y, 2.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // 1b. Draw 3D Elevation Stems & Ground Anchor Shadows onto z=0 plane
+      if (is3DActive && curMode !== 'focused') {
+        const denseAll = curScene.nodes.length > 300;
+        for (const node of curScene.nodes) {
+          const nodeRev = getNodeReveal(node.hop);
+          if (nodeRev <= 0.05) continue;
+          const anim = animMap.get(node.id);
+          const proj = projectedNodes.get(node.id);
+          if (!anim || !proj || anim.opacity <= 0.15) continue;
+
+          const isSelected = node.id === selSceneId;
+          const isImportant =
+            isSelected ||
+            node.id === activeHoverId ||
+            node.isCluster ||
+            node.role === 'origin' ||
+            node.role === 'exit' ||
+            node.role === 'boundary' ||
+            node.tier === 'major';
+          if (denseAll && !isImportant) continue;
+
+          ctx.save();
+          ctx.globalAlpha = anim.opacity * nodeRev * (isSelected ? 0.68 : 0.28);
+          ctx.strokeStyle = isSelected ? COLOR_ACCENT : COLOR_EDGE;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(proj.sx, proj.sy);
+          ctx.lineTo(proj.gx, proj.gy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.beginPath();
+          ctx.ellipse(
+            proj.gx,
+            proj.gy,
+            Math.max(2.2, anim.r * 0.45 * proj.persp * nodeRev),
+            Math.max(1.2, anim.r * 0.22 * proj.persp * nodeRev),
+            0,
+            0,
+            Math.PI * 2
+          );
+          ctx.fillStyle = isSelected ? COLOR_ACCENT : COLOR_BORDER;
+          ctx.fill();
+          ctx.restore();
+        }
       }
 
       // 2. Draw Nodes (Clusters, Primary Hubs, Standard & Supporting Wallets)
@@ -752,23 +1184,35 @@ export function ForensicsNetworkCanvas({
         r: number;
         priority: number;
         opacity: number;
-        isMono: boolean;
       }> = [];
       const nodeCircles: Array<{ sx: number; sy: number; r: number }> = [];
 
-      // Sort by size ascending so major/focused entities paint cleanly on top
-      const sortedNodes = [...curScene.nodes].sort((a, b) => a.radius - b.radius);
+      // In 3D mode sort back-to-front by projected depth; in 2D sort by radius ascending
+      const sortedNodes = [...curScene.nodes].sort((a, b) => {
+        if (is3DActive) {
+          const da = projectedNodes.get(a.id)?.depth ?? 0;
+          const db = projectedNodes.get(b.id)?.depth ?? 0;
+          return da - db;
+        }
+        return a.radius - b.radius;
+      });
 
       for (const node of sortedNodes) {
-        if (node.hop > curHopLimit) continue;
+        const nodeRev = getNodeReveal(node.hop);
+        if (nodeRev <= 0.01) continue;
         const anim = animMap.get(node.id);
-        if (!anim || anim.opacity <= 0.01) continue;
+        const proj = projectedNodes.get(node.id);
+        if (!anim || !proj || anim.opacity <= 0.01) continue;
 
-        const sx = toScreenX(anim.x);
-        const sy = toScreenY(anim.y);
+        const sx = proj.sx;
+        const sy = proj.sy;
         const hoverFactor = easeOutQuad(hoverAnimRef.current.get(node.id) ?? 0);
-        const zoomScale = Math.min(1.45, Math.max(0.75, Math.sqrt(cam.zoom)));
-        const r = anim.r * zoomScale + hoverFactor * 2.2;
+        const denseAttenuation =
+          curScene.nodes.length > 400 && node.role === 'intermediate' && !node.isCluster ? 0.54 : 1;
+        const zoomScale =
+          Math.min(1.45, Math.max(0.55, Math.sqrt(cam.zoom))) * proj.persp * denseAttenuation;
+        const bloomScale = 0.28 + 0.72 * nodeRev;
+        const r = Math.max(1.6, (anim.r * zoomScale + hoverFactor * 2.2) * bloomScale);
 
         if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
         nodeCircles.push({ sx, sy, r: node.isCluster ? r + 4 : r });
@@ -778,13 +1222,17 @@ export function ForensicsNetworkCanvas({
           node.address !== null && highlightedRef.current.has(node.address.toLowerCase());
         const baseColor = ROLE_COLORS[node.role];
 
-        ctx.globalAlpha = anim.opacity;
+        const denseRoleAlpha =
+          denseScene && node.role === 'intermediate' && !node.isCluster && !isSelected && hoverFactor < 0.1
+            ? 0.78
+            : 1;
+        ctx.globalAlpha = anim.opacity * nodeRev * denseRoleAlpha;
 
         if (node.isCluster) {
           // Aggregated cluster node: subtle outer dashed contour + crisp inner circle
           ctx.beginPath();
           ctx.arc(sx, sy, r + 3.5, 0, Math.PI * 2);
-          ctx.strokeStyle = hoverFactor > 0.1 ? COLOR_ACCENT : '#303949';
+          ctx.strokeStyle = hoverFactor > 0.1 ? COLOR_ACCENT : COLOR_BORDER;
           ctx.lineWidth = 1.2;
           ctx.setLineDash([3, 3]);
           ctx.stroke();
@@ -792,18 +1240,20 @@ export function ForensicsNetworkCanvas({
 
           ctx.beginPath();
           ctx.arc(sx, sy, r, 0, Math.PI * 2);
-          ctx.fillStyle = '#202735';
+          ctx.fillStyle = CANVAS_SURFACE;
           ctx.fill();
           ctx.lineWidth = 1.6;
           ctx.strokeStyle = baseColor;
           ctx.stroke();
 
-          // Cluster wallet count cleanly centered inside
-          ctx.fillStyle = '#E1E6EF';
-          ctx.font = '600 10.5px "JetBrains Mono", monospace';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(String(node.walletCount), sx, sy + 0.5);
+          // Cluster wallet count cleanly centered inside (non-mono Plus Jakarta Sans)
+          if (nodeRev > 0.45) {
+            ctx.fillStyle = COLOR_TEXT_LIGHT;
+            ctx.font = '600 10.5px "Plus Jakarta Sans", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(node.walletCount), sx, sy + 0.5);
+          }
 
           labelCandidates.push({
             text: node.label,
@@ -812,34 +1262,35 @@ export function ForensicsNetworkCanvas({
             sy,
             r: r + 4,
             priority: hoverFactor > 0.2 ? 95 : 70,
-            opacity: anim.opacity,
-            isMono: false,
+            opacity: anim.opacity * nodeRev,
           });
         } else {
-          // Crisp dark knockout separator ring so overlapping circles stay legible
-          ctx.beginPath();
-          ctx.arc(sx, sy, r + 1.5, 0, Math.PI * 2);
-          ctx.fillStyle = CANVAS_BG;
-          ctx.fill();
+          if (!denseScene || node.role !== 'intermediate' || isSelected || hoverFactor > 0.1) {
+            // Crisp dark knockout separator ring so overlapping circles stay legible
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 1.4, 0, Math.PI * 2);
+            ctx.fillStyle = CANVAS_BG;
+            ctx.fill();
+          }
 
           // Primary circle fill
           ctx.beginPath();
           ctx.arc(sx, sy, r, 0, Math.PI * 2);
-          ctx.fillStyle = isSelected && curMode !== 'overview' ? COLOR_ACCENT : baseColor;
+          ctx.fillStyle = baseColor;
           ctx.fill();
 
           // Restrained selection or finding highlight ring (no glow)
           if (isSelected && curMode !== 'overview') {
             ctx.beginPath();
             ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
-            ctx.strokeStyle = COLOR_ACCENT;
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = node.role === 'exit' ? COLOR_PRIMARY : COLOR_ACCENT;
+            ctx.lineWidth = 1.8;
             ctx.stroke();
           } else if (isHighlighted || hoverFactor > 0.15) {
             ctx.beginPath();
             ctx.arc(sx, sy, r + 3, 0, Math.PI * 2);
-            ctx.strokeStyle = COLOR_ACCENT;
-            ctx.lineWidth = 1.3;
+            ctx.strokeStyle = node.role === 'exit' ? COLOR_TEXT_LIGHT : COLOR_ACCENT;
+            ctx.lineWidth = 1.4;
             ctx.stroke();
           }
 
@@ -853,10 +1304,10 @@ export function ForensicsNetworkCanvas({
               node.role === 'origin' ||
               node.role === 'exit' ||
               node.role === 'boundary' ||
-              node.tier === 'major' ||
-              (node.tier === 'significant' && cam.zoom >= 0.85) ||
-              (node.tier === 'standard' && cam.zoom >= 1.45) ||
-              (node.tier === 'supporting' && cam.zoom >= 2.2));
+              (node.tier === 'major' && curScene.nodes.length < 400) ||
+              (node.tier === 'significant' && cam.zoom >= 0.95 && curScene.nodes.length < 300) ||
+              (node.tier === 'standard' && cam.zoom >= 1.55) ||
+              (node.tier === 'supporting' && cam.zoom >= 2.3));
 
           if (showByLOD && curMode !== 'focused') {
             const priority = isSelected
@@ -879,52 +1330,57 @@ export function ForensicsNetworkCanvas({
               sy,
               r,
               priority,
-              opacity: anim.opacity,
-              isMono: !node.label.includes(' '),
+              opacity: anim.opacity * nodeRev,
             });
           }
         }
       }
 
-      // 3. Collision-filtered selective labels (10.5px, checks both prior labels AND node circles)
+      // 3. Collision-filtered selective labels (10.5px Plus Jakarta Sans, generous spacing & legibility halo)
       if (curMode !== 'focused') {
         labelCandidates.sort((a, b) => b.priority - a.priority);
+        const labelsToCheck = denseScene ? labelCandidates.slice(0, 28) : labelCandidates;
+        const maxLabels = denseScene ? 7 : 36;
         const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
 
-        for (const lbl of labelCandidates) {
+        for (const lbl of labelsToCheck) {
           if (curMode === 'contextual' && lbl.opacity < 0.45) continue;
-          ctx.font = lbl.isMono
-            ? '500 10.5px "JetBrains Mono", monospace'
-            : '500 10.5px "Plus Jakarta Sans", sans-serif';
+          if (lbl.priority < 95 && placedBoxes.length >= maxLabels) continue;
+          ctx.font = '500 10.5px "Plus Jakarta Sans", sans-serif';
           const tw = ctx.measureText(lbl.text).width;
-          const x1 = lbl.sx - tw * 0.5 - 8;
-          const x2 = lbl.sx + tw * 0.5 + 8;
+          const padX = denseScene ? 18 : 10;
+          const padY = denseScene ? 12 : 6;
+          const boxH = lbl.subtext ? 26 : 14;
+          const x1 = lbl.sx - tw * 0.5 - padX;
+          const x2 = lbl.sx + tw * 0.5 + padX;
           const y1 = lbl.sy + lbl.r + 5;
-          const y2 = y1 + (lbl.subtext ? 28 : 17);
+          const y2 = y1 + boxH + padY;
 
           let collides = false;
           if (lbl.priority < 95) {
             for (const b of placedBoxes) {
-              if (x1 < b.x2 && x2 > b.x1 && y1 < b.y2 && y2 > b.y1) {
+              if (x1 < b.x2 && x2 > b.x1 && y1 - padY * 0.5 < b.y2 && y2 > b.y1 - padY * 0.5) {
                 collides = true;
                 break;
               }
             }
             if (!collides) {
-              for (const nc of nodeCircles) {
+              const checkLimit = denseScene ? 80 : nodeCircles.length;
+              for (let i = 0; i < checkLimit; i++) {
+                const nc = nodeCircles[i];
                 if (
                   Math.abs(nc.sx - lbl.sx) < 2 &&
                   Math.abs(nc.sy - lbl.sy) < 2
                 ) {
-                  continue; // own node
+                  continue;
                 }
                 if (
-                  x1 < nc.sx + nc.r + 4 &&
-                  x2 > nc.sx - nc.r - 4 &&
+                  x1 + padX * 0.5 < nc.sx + nc.r + 4 &&
+                  x2 - padX * 0.5 > nc.sx - nc.r - 4 &&
                   y1 < nc.sy + nc.r + 4 &&
-                  y2 > nc.sy - nc.r - 4
+                  y1 + boxH > nc.sy - nc.r - 4
                 ) {
                   collides = true;
                   break;
@@ -935,12 +1391,21 @@ export function ForensicsNetworkCanvas({
           if (collides) continue;
           placedBoxes.push({ x1, y1, x2, y2 });
 
-          ctx.globalAlpha = Math.min(1, lbl.opacity * 0.92);
-          ctx.fillStyle = '#E1E6EF';
+          // Subtle canvas-bg backing keeps labels crisp over edges/dense nodes
+          const pillW = tw + 10;
+          const pillH = lbl.subtext ? 26 : 14;
+          ctx.globalAlpha = Math.min(0.84, lbl.opacity * 0.84);
+          ctx.fillStyle = CANVAS_BG;
+          ctx.beginPath();
+          ctx.roundRect(lbl.sx - pillW * 0.5, y1 - 2, pillW, pillH + 2, 4);
+          ctx.fill();
+
+          ctx.globalAlpha = Math.min(1, lbl.opacity * 0.94);
+          ctx.fillStyle = COLOR_TEXT_LIGHT;
           ctx.fillText(lbl.text, lbl.sx, y1);
           if (lbl.subtext) {
             ctx.font = '400 10px "Plus Jakarta Sans", sans-serif';
-            ctx.fillStyle = '#929DAF';
+            ctx.fillStyle = COLOR_TEXT_MUTED;
             ctx.fillText(lbl.subtext, lbl.sx, y1 + 13);
           }
         }
@@ -974,15 +1439,39 @@ export function ForensicsNetworkCanvas({
     requestDrawRef.current();
   }, [hoveredNode, selectedEdgeId]);
 
-  // Hit-testing helper in world space
+  // Hit-testing helper using 2D/3D projected screen coordinates (depth-sorted so front-most node wins)
   const hitTestSceneNode = (sx: number, sy: number): SceneNode | null => {
-    if (!sceneQuadtree || !scene || interactionMode === 'focused') return null;
+    if (!scene || interactionMode === 'focused') return null;
+    const projMap = projectedPosRef.current;
+
+    if (projMap.size > 0) {
+      let best: SceneNode | null = null;
+      let bestDepth = -Infinity;
+      let bestDist = Infinity;
+      for (const node of scene.nodes) {
+        const p = projMap.get(node.id);
+        if (!p) continue;
+        const anim = animNodesRef.current.get(node.id);
+        if (anim && anim.opacity <= 0.06) continue;
+        const hitR = p.r + 7;
+        const d = Math.hypot(sx - p.sx, sy - p.sy);
+        if (d <= hitR) {
+          if (p.depth > bestDepth + 2 || (Math.abs(p.depth - bestDepth) <= 2 && d < bestDist)) {
+            best = node;
+            bestDepth = p.depth;
+            bestDist = d;
+          }
+        }
+      }
+      return best;
+    }
+
+    if (!sceneQuadtree) return null;
     const cam = camRef.current;
     const { width, height } = sizeRef.current;
     const wx = (sx - width * 0.5 - cam.panX) / cam.zoom;
     const wy = (sy - height * 0.5 - cam.panY) / cam.zoom;
 
-    // Check animated node offsets first so breathing positions match hit detection cleanly
     let best: SceneNode | null = null;
     let bestDist = Infinity;
     for (const node of scene.nodes) {
@@ -1001,13 +1490,18 @@ export function ForensicsNetworkCanvas({
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
+    replayCamActiveRef.current = false;
+    const shouldOrbit = viewModeRef.current === '3d' && !e.shiftKey;
     pointerRef.current = {
       dragging: true,
       moved: false,
+      orbiting: shouldOrbit,
       startX: e.clientX,
       startY: e.clientY,
       startPanX: camRef.current.panX,
       startPanY: camRef.current.panY,
+      startPitch: camRef.current.pitch,
+      startYaw: camRef.current.yaw,
     };
     camRef.current.animating = false;
   };
@@ -1025,8 +1519,16 @@ export function ForensicsNetworkCanvas({
         pointerRef.current.moved = true;
       }
       if (pointerRef.current.moved && interactionMode !== 'focused') {
-        camRef.current.panX = pointerRef.current.startPanX + dx;
-        camRef.current.panY = pointerRef.current.startPanY + dy;
+        if (pointerRef.current.orbiting) {
+          camRef.current.yaw = pointerRef.current.startYaw + dx * 0.0065;
+          camRef.current.pitch = Math.max(
+            0.08,
+            Math.min(1.38, pointerRef.current.startPitch + dy * 0.0055)
+          );
+        } else {
+          camRef.current.panX = pointerRef.current.startPanX + dx;
+          camRef.current.panY = pointerRef.current.startPanY + dy;
+        }
         setHoveredNode(null);
         requestDrawRef.current();
       }
@@ -1040,10 +1542,11 @@ export function ForensicsNetworkCanvas({
       requestDrawRef.current();
     }
     if (hit) {
+      const proj = projectedPosRef.current.get(hit.id);
       const anim = animNodesRef.current.get(hit.id);
       const cam = camRef.current;
-      const nodeSx = size.width * 0.5 + cam.panX + (anim ? anim.x : hit.x) * cam.zoom;
-      const nodeSy = size.height * 0.5 + cam.panY + (anim ? anim.y : hit.y) * cam.zoom;
+      const nodeSx = proj ? proj.sx : size.width * 0.5 + cam.panX + (anim ? anim.x : hit.x) * cam.zoom;
+      const nodeSy = proj ? proj.sy : size.height * 0.5 + cam.panY + (anim ? anim.y : hit.y) * cam.zoom;
       setHoveredNode({ node: hit, sx: nodeSx, sy: nodeSy });
     } else {
       setHoveredNode(null);
@@ -1085,6 +1588,7 @@ export function ForensicsNetworkCanvas({
 
     const cam = camRef.current;
     cam.animating = false;
+    replayCamActiveRef.current = false;
     const factor = e.deltaY < 0 ? 1.11 : 0.9;
     const nextZoom = Math.min(4.2, Math.max(0.28, cam.zoom * factor));
     const ratio = nextZoom / cam.zoom;
@@ -1109,12 +1613,14 @@ export function ForensicsNetworkCanvas({
   const handlePlayToggle = () => {
     if (!scene) return;
     if (isPlaying) {
+      replayCamActiveRef.current = false;
       setIsPlaying(false);
     } else {
-      if (playbackHopRef.current >= scene.maxHop) {
-        playbackHopRef.current = 0;
+      if (playbackHopRef.current >= scene.maxHop - 0.05) {
+        playbackHopRef.current = 0.02;
         setDisplayHop(0);
       }
+      replayCamActiveRef.current = true;
       setIsPlaying(true);
       requestDrawRef.current();
     }
@@ -1122,36 +1628,14 @@ export function ForensicsNetworkCanvas({
 
   const handleReplay = () => {
     if (!scene) return;
-    playbackHopRef.current = 0;
+    playbackHopRef.current = 0.02;
+    replayCamActiveRef.current = true;
     setDisplayHop(0);
     setIsPlaying(true);
     requestDrawRef.current();
   };
 
-  // Update node hop opacities immediately during playback ticks
-  useEffect(() => {
-    if (!scene) return;
-    const now = performance.now();
-    for (const node of scene.nodes) {
-      const anim = animNodesRef.current.get(node.id);
-      if (!anim) continue;
-      const visible = node.hop <= displayHop;
-      if (visible && anim.targetOpacity < 0.5 && roleFilter[node.role]) {
-        anim.startOpacity = anim.opacity;
-        anim.targetOpacity = 1;
-        anim.startTime = now;
-        anim.duration = 280;
-      } else if (!visible && anim.targetOpacity > 0.1) {
-        anim.startOpacity = anim.opacity;
-        anim.targetOpacity = 0.04;
-        anim.startTime = now;
-        anim.duration = 160;
-      }
-    }
-    requestDrawRef.current();
-  }, [displayHop, scene, roleFilter]);
-
-  // Compute directional side and initial screen coords for contextual branches
+  // Compute directional side and initial screen coords for contextual branches (2D & 3D aware)
   const contextualAnchor = useMemo(() => {
     if (!scene || !selectedAddress || interactionMode !== 'contextual') {
       return { dir: 1 as 1 | -1, sx: size.width * 0.5, sy: size.height * 0.5 };
@@ -1159,17 +1643,40 @@ export function ForensicsNetworkCanvas({
     const sid = scene.walletToSceneNodeId.get(selectedAddress.toLowerCase());
     const sn = sid ? scene.nodeById.get(sid) : undefined;
     if (!sn) return { dir: 1 as 1 | -1, sx: size.width * 0.5, sy: size.height * 0.5 };
+
+    const proj = projectedPosRef.current.get(sid!);
+    if (proj) {
+      return {
+        dir: (proj.sx > size.width - 280 ? -1 : 1) as 1 | -1,
+        sx: proj.sx,
+        sy: proj.sy,
+      };
+    }
+
     const anim = animNodesRef.current.get(sid!);
     const wx = anim ? anim.x : sn.x;
     const wy = anim ? anim.y : sn.y;
-    const sx = size.width * 0.5 + camRef.current.panX + wx * camRef.current.zoom;
-    const sy = size.height * 0.5 + camRef.current.panY + wy * camRef.current.zoom;
+    const wz =
+      Math.abs(camRef.current.pitch) > 0.01
+        ? computeNodePlaneElevation(sn.hop, scene.maxHop, sn.role, sn.isCluster)
+        : 0;
+    const pt = projectWorldPoint(
+      wx,
+      wy,
+      wz,
+      { pitch: camRef.current.pitch, yaw: camRef.current.yaw, focalLength: 1150 },
+      size.width * 0.5,
+      size.height * 0.5,
+      camRef.current.panX,
+      camRef.current.panY,
+      camRef.current.zoom
+    );
     return {
-      dir: (sx > size.width - 280 ? -1 : 1) as 1 | -1,
-      sx,
-      sy,
+      dir: (pt.sx > size.width - 280 ? -1 : 1) as 1 | -1,
+      sx: pt.sx,
+      sy: pt.sy,
     };
-  }, [scene, selectedAddress, interactionMode, size.width, size.height]);
+  }, [scene, selectedAddress, interactionMode, size.width, size.height, viewMode]);
   const branchDirection = contextualAnchor.dir;
 
   // All available categories for focused mode top bar switcher
@@ -1179,8 +1686,8 @@ export function ForensicsNetworkCanvas({
   }, [network, selectedAddress, interactionMode]);
 
   const wrapperClass = isPresenting
-    ? 'fixed inset-0 z-40 w-screen h-screen bg-[#151A24] overflow-hidden select-none'
-    : 'relative w-full h-full bg-[#151A24] overflow-hidden select-none';
+    ? 'fixed inset-0 z-40 w-screen h-screen bg-[var(--graph-bg)] overflow-hidden select-none'
+    : 'relative w-full h-full bg-[var(--graph-bg)] overflow-hidden select-none';
 
   return (
     <div
@@ -1189,6 +1696,7 @@ export function ForensicsNetworkCanvas({
       data-testid="graph-stage"
       data-interaction-mode={interactionMode}
       data-layout-mode={layoutMode}
+      data-view-mode={viewMode}
     >
       {/* High-DPI 2D Network Canvas */}
       <canvas
@@ -1214,9 +1722,51 @@ export function ForensicsNetworkCanvas({
       {/* Empty state if no case result */}
       {!scene && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-          <p className="text-[13px] text-[#929DAF]">
+          <p className="text-[13px] text-[var(--graph-muted)]">
             Select an existing case or start a new investigation trace.
           </p>
+        </div>
+      )}
+
+      {/* Top-Left Role Visibility Bar (inside graph viewport, overview & contextual modes) */}
+      {scene && !isPresenting && interactionMode !== 'focused' && (
+        <div
+          className="absolute top-3 left-3 z-20 hidden sm:flex items-center gap-1 bg-[var(--graph-surface)] border border-[var(--graph-border)] rounded-[10px] px-1.5 py-1"
+          role="group"
+          aria-label="Filter node roles"
+        >
+          {(
+            [
+              { role: 'origin', label: 'Origin', color: ROLE_COLORS.origin },
+              { role: 'intermediate', label: 'Intermediate', color: ROLE_COLORS.intermediate },
+              { role: 'boundary', label: 'Boundary', color: ROLE_COLORS.boundary },
+              { role: 'exit', label: 'Exit', color: ROLE_COLORS.exit },
+            ] as const
+          ).map(({ role, label, color }) => {
+            const active = roleFilter[role];
+            const count = roleCounts[role] || 0;
+            return (
+              <button
+                key={role}
+                type="button"
+                onClick={() => onToggleRole(role)}
+                aria-pressed={active}
+                className={`h-6 px-2 inline-flex items-center gap-1.5 rounded-[6px] text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  active
+                    ? 'bg-[var(--graph-surface-elevated)] text-[var(--background)] hover:brightness-110'
+                    : 'bg-transparent text-[var(--graph-muted)] opacity-55 hover:opacity-85'
+                }`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: active ? color : COLOR_BORDER }}
+                  aria-hidden="true"
+                />
+                <span>{label}</span>
+                <span className="tabular-nums text-[var(--graph-muted)]">{count.toLocaleString()}</span>
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -1262,7 +1812,7 @@ export function ForensicsNetworkCanvas({
                   key={branch.category}
                   d={d}
                   fill="none"
-                  stroke={isHover ? COLOR_ACCENT : '#657185'}
+                  stroke={isHover ? COLOR_ACCENT : COLOR_EDGE}
                   strokeWidth={isHover ? 1.6 : 1.25}
                   strokeDasharray="3 3.5"
                   style={{
@@ -1308,19 +1858,19 @@ export function ForensicsNetworkCanvas({
                   transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
                   transitionDelay: `${idx * 25 + 60}ms`,
                 }}
-                className={`pointer-events-auto absolute inline-flex items-center gap-2 px-2 py-1 rounded-[4px] whitespace-nowrap cursor-pointer ${
+                className={`pointer-events-auto absolute inline-flex items-center gap-2 px-2.5 py-1 rounded-[7px] whitespace-nowrap cursor-pointer ${
                   branchDirection === -1 ? 'flex-row-reverse text-right' : 'text-left'
-                } ${isHover ? 'bg-[#242D3B] text-[#E1E6EF]' : 'bg-[#151A24]/90 text-[#E1E6EF] hover:bg-[#242D3B]'}`}
+                } ${isHover ? 'bg-[var(--graph-surface-elevated)] text-[var(--background)]' : 'bg-[var(--graph-surface)] text-[var(--background)] hover:bg-[var(--graph-surface-elevated)]'}`}
               >
                 <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-[#151A24]"
+                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-[var(--text)]"
                   style={{
                     backgroundColor: isHover ? COLOR_ACCENT : branch.accentColor,
                   }}
                   aria-hidden="true"
                 />
                 <span className="text-[11.5px] font-medium">{branch.label}</span>
-                <span className="text-[11px] font-mono-tabular text-[#929DAF]">
+                <span className="text-[11px] tabular-nums text-[var(--graph-muted)]">
                   {branch.count.toLocaleString()}
                 </span>
               </button>
@@ -1335,7 +1885,7 @@ export function ForensicsNetworkCanvas({
           {/* Category Switcher Strip at Top of Focused Graph */}
           {!isPresenting && allFocusedCategories.length > 0 && (
             <div className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
-              <div className="pointer-events-auto flex flex-nowrap items-center gap-1 overflow-x-auto max-w-full bg-[#191F2B] border border-[#303949] rounded-[6px] p-1">
+              <div className="pointer-events-auto flex flex-nowrap items-center gap-1 overflow-x-auto max-w-full bg-[var(--graph-surface)] border border-[var(--graph-border)] rounded-[10px] p-1">
                 {allFocusedCategories.map((cat) => {
                   const active = cat.category === focusedCategory;
                   return (
@@ -1344,14 +1894,14 @@ export function ForensicsNetworkCanvas({
                       type="button"
                       onClick={() => onSelectBranchCategory(cat.category)}
                       aria-pressed={active}
-                      className={`h-7 px-2.5 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-[4px] text-[11px] font-medium transition-colors cursor-pointer ${
+                      className={`h-7 px-2.5 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-[7px] text-[11px] font-medium transition-colors cursor-pointer ${
                         active
-                          ? 'bg-[#293343] text-[#009DFF]'
-                          : 'text-[#929DAF] hover:text-[#E1E6EF] hover:bg-[#242D3B]'
+                          ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                          : 'text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)]'
                       }`}
                     >
                       <span>{cat.label}</span>
-                      <span className="font-mono-tabular text-[10.5px] opacity-80">
+                      <span className="tabular-nums text-[10.5px] opacity-80">
                         {cat.count}
                       </span>
                     </button>
@@ -1363,7 +1913,7 @@ export function ForensicsNetworkCanvas({
                 <button
                   type="button"
                   onClick={onOpenAnalyticsForWallet}
-                  className="pointer-events-auto shrink-0 whitespace-nowrap h-8 px-3 inline-flex items-center gap-1.5 rounded-[4px] bg-[#242D3B] hover:bg-[#293343] border border-[#303949] text-[11.5px] font-medium text-[#E1E6EF] cursor-pointer"
+                  className="pointer-events-auto shrink-0 whitespace-nowrap h-8 px-3 inline-flex items-center gap-1.5 rounded-[8px] bg-[var(--graph-surface)] hover:bg-[var(--graph-surface-elevated)] border border-[var(--graph-border)] text-[11.5px] font-medium text-[var(--background)] cursor-pointer"
                 >
                   <SlidersHorizontal size={13} strokeWidth={1.6} aria-hidden="true" />
                   <span>Open analytics</span>
@@ -1399,9 +1949,9 @@ export function ForensicsNetworkCanvas({
                       hoveredEndpointId === ep.id);
                   const isHovered = hoveredEndpointId === ep.id;
                   const pathD = `M ${ep.anchorX} ${ep.anchorY} C ${ep.c1x} ${ep.c1y}, ${ep.c2x} ${ep.c2y}, ${ep.x} ${ep.y}`;
-                  const stroke = isSelected || isHovered ? COLOR_ACCENT : '#657185';
+                  const stroke = isSelected || isHovered ? COLOR_ACCENT : COLOR_EDGE;
                   const strokeWidth = isSelected ? 2.1 : isHovered ? 1.8 : 1.25;
-                  const opacity = isSelected ? 0.98 : isHovered ? 0.9 : 0.45;
+                  const opacity = isSelected ? 0.98 : isHovered ? 0.9 : 0.52;
 
                   return (
                     <g key={ep.id}>
@@ -1447,9 +1997,9 @@ export function ForensicsNetworkCanvas({
                   cy={0}
                   r={butterfly.centerRadius + 5}
                   fill="none"
-                  stroke={COLOR_ACCENT}
-                  strokeWidth={1.5}
-                  strokeOpacity={0.9}
+                  stroke={butterfly.centerRole === 'exit' ? COLOR_PRIMARY : COLOR_ACCENT}
+                  strokeWidth={1.6}
+                  strokeOpacity={0.92}
                 />
                 <circle
                   cx={0}
@@ -1465,10 +2015,10 @@ export function ForensicsNetworkCanvas({
               <div
                 className="absolute left-0 top-[30px] -translate-x-1/2 text-center whitespace-nowrap pointer-events-none"
               >
-                <div className="text-[11.5px] font-semibold font-mono-tabular text-[#E1E6EF]">
+                <div className="text-[11.5px] font-semibold tabular-nums text-[var(--background)]">
                   {butterfly.centerLabel}
                 </div>
-                <div className="text-[10px] text-[#929DAF]">
+                <div className="text-[10px] text-[var(--graph-muted)]">
                   {butterfly.totalLeftCount} in · {butterfly.totalRightCount} out/linked
                 </div>
               </div>
@@ -1502,12 +2052,12 @@ export function ForensicsNetworkCanvas({
                       opacity: revealOpacity,
                       transitionDelay: `${idx * 18}ms`,
                     }}
-                    className={`pointer-events-auto absolute inline-flex items-center gap-2.5 py-0.5 px-1.5 rounded-[4px] whitespace-nowrap cursor-pointer transition-colors ${
+                    className={`pointer-events-auto absolute inline-flex items-center gap-2.5 py-0.5 px-1.5 rounded-[6px] whitespace-nowrap cursor-pointer transition-colors ${
                       isLeft ? 'flex-row-reverse text-right' : 'text-left'
-                    } ${isSelected || isHovered ? 'bg-[#242D3B]' : 'hover:bg-[#202735]/85'}`}
+                    } ${isSelected || isHovered ? 'bg-[var(--graph-surface-elevated)]' : 'hover:bg-[var(--graph-surface)]'}`}
                   >
                     <span
-                      className="rounded-full shrink-0 border border-[#151A24] transition-transform duration-150"
+                      className="rounded-full shrink-0 border transition-transform duration-150"
                       style={{
                         width: `${ep.radius * 2}px`,
                         height: `${ep.radius * 2}px`,
@@ -1515,9 +2065,9 @@ export function ForensicsNetworkCanvas({
                           isSelected || isHovered
                             ? COLOR_ACCENT
                             : ep.kind === 'group'
-                            ? '#242D3B'
+                            ? CANVAS_SURFACE
                             : ROLE_COLORS[ep.role],
-                        borderColor: ep.kind === 'group' ? '#929DAF' : '#151A24',
+                        borderColor: ep.kind === 'group' ? COLOR_TEXT_MUTED : CANVAS_BG,
                         transform: isHovered ? 'scale(1.16)' : 'scale(1)',
                       }}
                       aria-hidden="true"
@@ -1526,15 +2076,13 @@ export function ForensicsNetworkCanvas({
                       <span
                         className={`block text-[11px] font-medium ${
                           ep.kind === 'group'
-                            ? 'text-[#009DFF]'
-                            : ep.label.startsWith('0x') || ep.label.startsWith('T')
-                            ? 'font-mono-tabular text-[#E1E6EF]'
-                            : 'text-[#E1E6EF]'
+                            ? 'text-[var(--accent)]'
+                            : 'text-[var(--background)]'
                         }`}
                       >
                         {ep.label}
                       </span>
-                      <span className="block text-[10px] font-mono-tabular text-[#929DAF]">
+                      <span className="block text-[10px] tabular-nums text-[var(--graph-muted)]">
                         {ep.sublabel}
                       </span>
                     </span>
@@ -1555,16 +2103,16 @@ export function ForensicsNetworkCanvas({
             top: Math.max(12, Math.min(size.height - 92, hoveredNode.sy - 16)),
             transition: 'opacity 120ms ease-out',
           }}
-          className="pointer-events-none absolute z-20 bg-[#202735] border border-[#303949] rounded-[4px] px-2.5 py-1.5 text-[11px]"
+          className="pointer-events-none absolute z-20 bg-[var(--graph-surface)] border border-[var(--graph-border)] rounded-[8px] px-2.5 py-1.5 text-[11px]"
         >
-          <div className="font-mono-tabular font-medium text-[#E1E6EF]">
+          <div className="tabular-nums font-medium text-[var(--background)]">
             {hoveredNode.node.isCluster
               ? hoveredNode.node.label
               : hoveredNode.node.address
               ? truncateHex(hoveredNode.node.address, 8, 6)
               : hoveredNode.node.label}
           </div>
-          <div className="text-[#929DAF] text-[10.5px]">
+          <div className="text-[var(--graph-muted)] text-[10.5px]">
             {hoveredNode.node.isCluster
               ? `${hoveredNode.node.sublabel || 'Cluster'} · Click to expand`
               : `${hoveredNode.node.role} · Hop ${hoveredNode.node.hop}`}
@@ -1577,7 +2125,7 @@ export function ForensicsNetworkCanvas({
         <div
           role="toolbar"
           aria-label="Graph navigation controls"
-          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 bg-[#242D3B] border border-[#303949] rounded-[6px] px-2 py-1"
+          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-wrap sm:flex-nowrap items-center justify-center gap-1 max-w-[calc(100%-24px)] bg-[var(--graph-surface)] border border-[var(--graph-border)] rounded-[12px] px-2 py-1"
         >
           {isPresenting ? (
             <>
@@ -1585,7 +2133,7 @@ export function ForensicsNetworkCanvas({
                 type="button"
                 onClick={handlePlayToggle}
                 aria-label={isPlaying ? 'Pause growth' : 'Play growth'}
-                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[4px] text-[12px] font-medium text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] font-medium text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
               >
                 {isPlaying ? <Pause size={13} /> : <Play size={13} />}
                 <span>{isPlaying ? 'Pause' : 'Play'}</span>
@@ -1595,29 +2143,29 @@ export function ForensicsNetworkCanvas({
                 type="button"
                 onClick={handleReplay}
                 aria-label="Replay hop growth"
-                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[4px] text-[12px] text-[#929DAF] hover:text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
               >
                 <RotateCcw size={13} />
                 <span>Replay</span>
               </button>
 
-              <span className="h-4 w-px bg-[#303949] mx-0.5" aria-hidden="true" />
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
 
-              <span className="px-2 text-[11px] font-mono-tabular text-[#E1E6EF]">
+              <span className="px-2 text-[11px] tabular-nums text-[var(--background)] whitespace-nowrap">
                 Hop {displayHop} / {scene.maxHop}
               </span>
 
-              <div className="flex items-center gap-0.5 bg-[#191F2B] rounded-[4px] p-0.5 border border-[#303949]">
+              <div className="flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]">
                 {([1, 2, 4] as const).map((s) => (
                   <button
                     key={s}
                     type="button"
                     onClick={() => setSpeed(s)}
                     aria-pressed={speed === s}
-                    className={`h-6 px-2 rounded-[3px] text-[11px] font-mono-tabular cursor-pointer ${
+                    className={`h-6 px-2 rounded-[5px] text-[11px] tabular-nums cursor-pointer ${
                       speed === s
-                        ? 'bg-[#009DFF] text-[#151A24] font-semibold'
-                        : 'text-[#929DAF] hover:text-[#E1E6EF]'
+                        ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                        : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
                     }`}
                   >
                     {s}x
@@ -1625,13 +2173,33 @@ export function ForensicsNetworkCanvas({
                 ))}
               </div>
 
-              <span className="h-4 w-px bg-[#303949] mx-0.5" aria-hidden="true" />
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+
+              <div className="flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]" role="group" aria-label="Graph dimension mode">
+                {(['2d', '3d'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => handleSwitchViewMode(m)}
+                    aria-pressed={viewMode === m}
+                    className={`h-6 px-2 rounded-[5px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                      viewMode === m
+                        ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                        : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                    }`}
+                  >
+                    {m === '2d' ? '2D' : '3D Plane'}
+                  </button>
+                ))}
+              </div>
+
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
 
               <button
                 type="button"
                 onClick={onExitPresentation}
                 aria-label="Exit presentation mode"
-                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[4px] text-[12px] text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
               >
                 <Minimize2 size={13} />
                 <span>Exit</span>
@@ -1642,18 +2210,36 @@ export function ForensicsNetworkCanvas({
               <button
                 type="button"
                 onClick={onClearSelection}
-                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[4px] text-[12px] font-medium text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] font-medium text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
               >
                 <ArrowLeft size={13} />
                 <span>Return to network</span>
               </button>
               {interactionMode === 'contextual' && (
                 <>
-                  <span className="h-4 w-px bg-[#303949] mx-0.5" aria-hidden="true" />
+                  <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+                  <div className="flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]" role="group" aria-label="Graph dimension mode">
+                    {(['2d', '3d'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => handleSwitchViewMode(m)}
+                        aria-pressed={viewMode === m}
+                        className={`h-6 px-2 rounded-[5px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                          viewMode === m
+                            ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                            : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                        }`}
+                      >
+                        {m === '2d' ? '2D' : '3D Plane'}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
                   <button
                     type="button"
                     onClick={onOpenAnalyticsForWallet}
-                    className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[4px] text-[12px] text-[#009DFF] hover:bg-[#293343] cursor-pointer"
+                    className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
                   >
                     <SlidersHorizontal size={13} />
                     <span>Analyze wallet</span>
@@ -1667,7 +2253,7 @@ export function ForensicsNetworkCanvas({
                 type="button"
                 onClick={handlePlayToggle}
                 aria-label={isPlaying ? 'Pause growth' : 'Play growth'}
-                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[4px] text-[12px] font-medium text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] font-medium text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
               >
                 {isPlaying ? <Pause size={13} /> : <Play size={13} />}
                 <span>{isPlaying ? 'Pause' : 'Play'}</span>
@@ -1677,29 +2263,29 @@ export function ForensicsNetworkCanvas({
                 type="button"
                 onClick={handleReplay}
                 aria-label="Replay trace hops"
-                className="h-7 px-2 inline-flex items-center gap-1 rounded-[4px] text-[12px] text-[#929DAF] hover:text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="h-7 px-2 inline-flex items-center gap-1 rounded-[7px] text-[12px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
               >
                 <RotateCcw size={13} />
-                <span>Replay</span>
+                <span className="hidden md:inline">Replay</span>
               </button>
 
-              <span className="h-4 w-px bg-[#303949] mx-0.5" aria-hidden="true" />
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
 
-              <span className="px-1.5 text-[11px] font-mono-tabular text-[#929DAF]">
+              <span className="px-1.5 text-[11px] tabular-nums text-[var(--graph-muted)] whitespace-nowrap">
                 Hop {displayHop}/{scene.maxHop}
               </span>
 
-              <div className="flex items-center gap-0.5 bg-[#191F2B] rounded-[4px] p-0.5 border border-[#303949]">
+              <div className="hidden sm:flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]">
                 {([1, 2, 4] as const).map((s) => (
                   <button
                     key={s}
                     type="button"
                     onClick={() => setSpeed(s)}
                     aria-pressed={speed === s}
-                    className={`h-6 px-1.5 rounded-[3px] text-[11px] font-mono-tabular cursor-pointer ${
+                    className={`h-6 px-1.5 rounded-[5px] text-[11px] tabular-nums cursor-pointer ${
                       speed === s
-                        ? 'bg-[#009DFF] text-[#151A24] font-semibold'
-                        : 'text-[#929DAF] hover:text-[#E1E6EF]'
+                        ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                        : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
                     }`}
                   >
                     {s}x
@@ -1707,7 +2293,64 @@ export function ForensicsNetworkCanvas({
                 ))}
               </div>
 
-              <span className="h-4 w-px bg-[#303949] mx-0.5" aria-hidden="true" />
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+
+              {/* 2D vs 3D Plane Switcher */}
+              <div
+                className="flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]"
+                role="group"
+                aria-label="Graph dimension mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleSwitchViewMode('2d')}
+                  aria-pressed={viewMode === '2d'}
+                  className={`h-6 px-2 rounded-[5px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    viewMode === '2d'
+                      ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                      : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                  }`}
+                >
+                  2D
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchViewMode('3d')}
+                  aria-pressed={viewMode === '3d'}
+                  className={`h-6 px-2 inline-flex items-center gap-1 rounded-[5px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    viewMode === '3d'
+                      ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                      : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                  }`}
+                >
+                  <Box size={11.5} aria-hidden="true" />
+                  <span>3D Plane</span>
+                </button>
+              </div>
+
+              {/* Uncollapse / Expand All wallets vs Clustered toggle */}
+              {(scene.totalClusters > 0 || forceShowAll || (network && network.wallets.length > 48)) && (
+                <button
+                  type="button"
+                  onClick={onToggleForceShowAll}
+                  aria-pressed={forceShowAll}
+                  title={
+                    forceShowAll
+                      ? 'Collapse supporting wallets back into numbered groups'
+                      : 'Expand all wallet groups across the plane'
+                  }
+                  className={`h-7 px-2.5 inline-flex items-center gap-1 rounded-[7px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    forceShowAll
+                      ? 'bg-[var(--accent)] text-[var(--text)] font-semibold'
+                      : 'text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)]'
+                  }`}
+                >
+                  <Layers size={12} aria-hidden="true" />
+                  <span>{forceShowAll ? 'Collapse All' : 'Expand All'}</span>
+                </button>
+              )}
+
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
 
               <button
                 type="button"
@@ -1715,7 +2358,7 @@ export function ForensicsNetworkCanvas({
                   animateCameraTo(camRef.current.panX, camRef.current.panY, camRef.current.zoom * 1.25, 240)
                 }
                 aria-label="Zoom in"
-                className="w-7 h-7 inline-flex items-center justify-center rounded-[4px] text-[#929DAF] hover:text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="w-7 h-7 inline-flex items-center justify-center rounded-[7px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer"
               >
                 <ZoomIn size={13} />
               </button>
@@ -1726,7 +2369,7 @@ export function ForensicsNetworkCanvas({
                   animateCameraTo(camRef.current.panX, camRef.current.panY, camRef.current.zoom * 0.8, 240)
                 }
                 aria-label="Zoom out"
-                className="w-7 h-7 inline-flex items-center justify-center rounded-[4px] text-[#929DAF] hover:text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="w-7 h-7 inline-flex items-center justify-center rounded-[7px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer"
               >
                 <ZoomOut size={13} />
               </button>
@@ -1735,22 +2378,22 @@ export function ForensicsNetworkCanvas({
                 type="button"
                 onClick={() => fitOverviewCamera(false)}
                 aria-label="Fit network to view"
-                className="h-7 px-2 inline-flex items-center gap-1 rounded-[4px] text-[12px] text-[#929DAF] hover:text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+                className="h-7 px-2 inline-flex items-center gap-1 rounded-[7px] text-[12px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
               >
                 <Crosshair size={13} />
-                <span>Fit</span>
+                <span className="hidden sm:inline">Fit</span>
               </button>
 
-              {scene.expandedClusters > 0 && (
+              {!forceShowAll && scene.expandedClusters > 0 && (
                 <>
-                  <span className="h-4 w-px bg-[#303949] mx-0.5" aria-hidden="true" />
+                  <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
                   <button
                     type="button"
                     onClick={onCollapseAllClusters}
-                    className="h-7 px-2 inline-flex items-center gap-1 rounded-[4px] text-[11.5px] text-[#009DFF] hover:bg-[#293343] cursor-pointer"
+                    className="h-7 px-2 inline-flex items-center gap-1 rounded-[7px] text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
                   >
                     <Layers size={13} />
-                    <span>Collapse clusters ({scene.expandedClusters})</span>
+                    <span>Collapse ({scene.expandedClusters})</span>
                   </button>
                 </>
               )}

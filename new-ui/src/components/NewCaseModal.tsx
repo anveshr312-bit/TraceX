@@ -148,23 +148,23 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[var(--text)]/55 backdrop-blur-[2px] flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="new-case-title"
     >
-      <div className="w-full max-w-[460px] bg-[#202735] border border-[#303949] rounded-[6px] overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-[#303949] flex items-center justify-between">
-          <h2 id="new-case-title" className="text-[14px] font-semibold text-[#E1E6EF]">
+      <div className="w-full max-w-[470px] bg-[var(--background)] border border-[var(--border-strong)] rounded-[20px] overflow-hidden shadow-2xl">
+        <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between bg-[var(--surface-card)]">
+          <h2 id="new-case-title" className="font-display text-[17px] font-bold text-[var(--text)]">
             New Forensic Case
           </h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close new case dialog"
-            className="w-7 h-7 inline-flex items-center justify-center rounded-[4px] text-[#929DAF] hover:text-[#E1E6EF] hover:bg-[#293343] cursor-pointer"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
           >
-            <X size={16} strokeWidth={1.6} />
+            <X size={16} strokeWidth={1.8} />
           </button>
         </div>
 
@@ -172,7 +172,7 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
           <div>
             <label
               htmlFor="case-chain"
-              className="block text-[12px] font-medium text-[#E1E6EF] mb-1.5"
+              className="block text-[12px] font-semibold text-[var(--text)] mb-1.5"
             >
               Chain
             </label>
@@ -180,7 +180,7 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
               id="case-chain"
               value={chain}
               onChange={(e) => setChain(e.target.value as SupportedChain)}
-              className="w-full h-9 px-3 rounded-[4px] bg-[#151A24] border border-[#303949] text-[13px] text-[#E1E6EF] focus:outline-none focus:border-[#009DFF]"
+              className="w-full h-10 px-3 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[13px] text-[var(--text)] focus:outline-none focus:border-[var(--primary)]"
             >
               {CHAINS.map((c) => (
                 <option key={c} value={c}>
@@ -193,7 +193,7 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
           <div>
             <label
               htmlFor="case-target"
-              className="block text-[12px] font-medium text-[#E1E6EF] mb-1.5"
+              className="block text-[12px] font-semibold text-[var(--text)] mb-1.5"
             >
               Transaction Hash or Wallet Address
             </label>
@@ -203,14 +203,14 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
               value={targetInput}
               onChange={(e) => setTargetInput(e.target.value)}
               placeholder="0x... transaction hash or wallet address"
-              className="w-full h-9 px-3 rounded-[4px] bg-[#151A24] border border-[#303949] text-[12px] font-mono-tabular text-[#E1E6EF] placeholder-[#8995A7] focus:outline-none focus:border-[#009DFF]"
+              className="w-full h-10 px-3 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[12.5px] font-numeric text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
             />
           </div>
 
           <div>
             <label
               htmlFor="case-reference"
-              className="block text-[12px] font-medium text-[#E1E6EF] mb-1.5"
+              className="block text-[12px] font-semibold text-[var(--text)] mb-1.5"
             >
               Case Reference
             </label>
@@ -220,26 +220,26 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
               value={reference}
               onChange={(e) => setReference(e.target.value)}
               placeholder="CASE-2026-041"
-              className="w-full h-9 px-3 rounded-[4px] bg-[#151A24] border border-[#303949] text-[13px] font-mono-tabular text-[#E1E6EF] placeholder-[#8995A7] focus:outline-none focus:border-[#009DFF]"
+              className="w-full h-10 px-3 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[13px] font-numeric text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
             />
           </div>
 
           {/* Collapsed Advanced Options */}
-          <div className="border-t border-[#303949] pt-3">
+          <div className="border-t border-[var(--border-subtle)] pt-3">
             <button
               type="button"
               onClick={() => setShowAdvanced((v) => !v)}
               aria-expanded={showAdvanced}
-              className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#929DAF] hover:text-[#E1E6EF] cursor-pointer"
+              className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
             >
               {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
               <span>Advanced Options</span>
             </button>
 
             {showAdvanced && (
-              <div className="mt-3 grid grid-cols-2 gap-3 bg-[#191F2B] border border-[#303949] rounded-[4px] p-3">
+              <div className="mt-3 grid grid-cols-2 gap-3 bg-[var(--surface-card)] border border-[var(--border-subtle)] rounded-[12px] p-3.5">
                 <div>
-                  <label htmlFor="adv-event-index" className="block text-[11px] text-[#929DAF] mb-1">
+                  <label htmlFor="adv-event-index" className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
                     event_index
                   </label>
                   <input
@@ -248,11 +248,11 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
                     min={0}
                     value={eventIndex}
                     onChange={(e) => setEventIndex(e.target.value)}
-                    className="w-full h-8 px-2.5 rounded-[4px] bg-[#151A24] border border-[#303949] text-[12px] font-mono-tabular text-[#E1E6EF]"
+                    className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] font-numeric text-[var(--text)]"
                   />
                 </div>
                 <div>
-                  <label htmlFor="adv-max-hops" className="block text-[11px] text-[#929DAF] mb-1">
+                  <label htmlFor="adv-max-hops" className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
                     max_hops
                   </label>
                   <input
@@ -262,11 +262,11 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
                     max={12}
                     value={maxHops}
                     onChange={(e) => setMaxHops(e.target.value)}
-                    className="w-full h-8 px-2.5 rounded-[4px] bg-[#151A24] border border-[#303949] text-[12px] font-mono-tabular text-[#E1E6EF]"
+                    className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] font-numeric text-[var(--text)]"
                   />
                 </div>
                 <div>
-                  <label htmlFor="adv-max-nodes" className="block text-[11px] text-[#929DAF] mb-1">
+                  <label htmlFor="adv-max-nodes" className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
                     max_nodes
                   </label>
                   <input
@@ -276,11 +276,11 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
                     max={5000}
                     value={maxNodes}
                     onChange={(e) => setMaxNodes(e.target.value)}
-                    className="w-full h-8 px-2.5 rounded-[4px] bg-[#151A24] border border-[#303949] text-[12px] font-mono-tabular text-[#E1E6EF]"
+                    className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] font-numeric text-[var(--text)]"
                   />
                 </div>
                 <div>
-                  <label htmlFor="adv-end-ts" className="block text-[11px] text-[#929DAF] mb-1">
+                  <label htmlFor="adv-end-ts" className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
                     end_timestamp
                   </label>
                   <input
@@ -289,15 +289,15 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
                     value={endTimestamp}
                     onChange={(e) => setEndTimestamp(e.target.value)}
                     placeholder="Unix or ISO"
-                    className="w-full h-8 px-2.5 rounded-[4px] bg-[#151A24] border border-[#303949] text-[12px] font-mono-tabular text-[#E1E6EF] placeholder-[#8995A7]"
+                    className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] font-numeric text-[var(--text)] placeholder-[var(--text-subtle)]"
                   />
                 </div>
-                <label className="col-span-2 flex items-center gap-2 text-[12px] text-[#E1E6EF] cursor-pointer pt-1">
+                <label className="col-span-2 flex items-center gap-2 text-[12px] text-[var(--text)] cursor-pointer pt-1">
                   <input
                     type="checkbox"
                     checked={includeInternal}
                     onChange={(e) => setIncludeInternal(e.target.checked)}
-                    className="rounded border-[#303949] bg-[#151A24]"
+                    className="rounded border-[var(--border-strong)]"
                   />
                   <span>include_internal</span>
                 </label>
@@ -308,17 +308,17 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
           {error && (
             <div
               role="alert"
-              className="text-[12px] text-[#D47777] bg-[#D47777]/10 border border-[#D47777]/30 rounded-[4px] px-3 py-2"
+              className="text-[12px] text-[var(--text)] bg-[var(--surface-accent)] border border-[var(--accent-deep)] rounded-[10px] px-3 py-2"
             >
               {error}
             </div>
           )}
 
-          <div className="pt-2 flex flex-col gap-2">
+          <div className="pt-1 flex flex-col gap-2">
             <button
               type="submit"
               disabled={submitting || loadingDemo}
-              className="w-full h-9 rounded-[4px] bg-[#009DFF] hover:bg-[#19a8ff] disabled:opacity-60 text-[#151A24] text-[13px] font-semibold transition-colors cursor-pointer"
+              className="w-full h-10 rounded-[10px] bg-[var(--primary)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] text-[13px] font-semibold transition-all cursor-pointer"
             >
               {submitting ? 'Creating Case…' : 'Start Investigation Trace'}
             </button>
@@ -327,7 +327,7 @@ export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps
               type="button"
               disabled={submitting || loadingDemo}
               onClick={handleLoadDemo}
-              className="w-full h-9 rounded-[4px] bg-[#242D3B] hover:bg-[#293343] disabled:opacity-60 border border-[#303949] text-[#E1E6EF] text-[12px] font-medium transition-colors cursor-pointer"
+              className="w-full h-10 rounded-[10px] bg-[var(--accent)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] text-[12.5px] font-semibold transition-all cursor-pointer"
             >
               {loadingDemo
                 ? 'Generating 2,000+ Wallet Demo…'

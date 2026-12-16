@@ -9,6 +9,7 @@ import { ForensicsNetworkCanvas } from './components/ForensicsNetworkCanvas';
 import { InvestigationStrip } from './components/InvestigationStrip';
 import { NewCaseModal } from './components/NewCaseModal';
 import { HtmlReportModal, VerifyEvidenceModal } from './components/ReportAndVerifyModals';
+import { SideNavRail, type WorkspaceRightPanel } from './components/SideNavRail';
 import { TopNavBar } from './components/TopNavBar';
 import {
   buildForensicNetwork,
@@ -54,10 +55,12 @@ export default function App() {
   const [activeCaseDetail, setActiveCaseDetail] = useState<CaseRecord | null>(null);
 
   // Adaptive workspace & graph interaction states
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [casesDrawerOpen, setCasesDrawerOpen] = useState(false);
   const [findingsDrawerOpen, setFindingsDrawerOpen] = useState(false);
   const [roleFilter, setRoleFilter] = useState<RoleVisibilityFilter>(DEFAULT_ROLE_FILTER);
   const [selectedFindingIndex, setSelectedFindingIndex] = useState<number | null>(null);
+  const [forceShowAll, setForceShowAll] = useState(false);
 
   const [interactionMode, setInteractionMode] = useState<GraphInteractionMode>('overview');
   const [layoutMode, setLayoutMode] = useState<WorkspaceLayoutMode>('global');
@@ -86,6 +89,7 @@ export default function App() {
     setSelectedFindingIndex(null);
     setExpandedClusterIds(new Set());
     setExpandedWings({ left: false, right: false });
+    setForceShowAll(false);
   }, []);
 
   const loadCases = useCallback(
@@ -178,10 +182,11 @@ export default function App() {
       }
       if (casesDrawerOpen) setCasesDrawerOpen(false);
       if (findingsDrawerOpen) setFindingsDrawerOpen(false);
+      if (mobileMenuOpen) setMobileMenuOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isPresenting, casesDrawerOpen, findingsDrawerOpen]);
+  }, [isPresenting, casesDrawerOpen, findingsDrawerOpen, mobileMenuOpen]);
 
   const forensicNetwork = useMemo(() => {
     if (!activeCaseDetail?.result) return null;
@@ -190,8 +195,8 @@ export default function App() {
 
   const visibleScene = useMemo(() => {
     if (!forensicNetwork) return null;
-    return buildVisibleNetworkScene(forensicNetwork, expandedClusterIds);
-  }, [forensicNetwork, expandedClusterIds]);
+    return buildVisibleNetworkScene(forensicNetwork, expandedClusterIds, forceShowAll);
+  }, [forensicNetwork, expandedClusterIds, forceShowAll]);
 
   const ensureWalletVisibleInScene = useCallback(
     (address: string) => {
@@ -237,6 +242,8 @@ export default function App() {
   };
 
   const handleCaseCreated = (created: CaseRecord) => {
+    setCasesDrawerOpen(false);
+    setFindingsDrawerOpen(false);
     setCases((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
     setActiveCaseId(created.id);
     setActiveCaseDetail(created);
@@ -274,7 +281,6 @@ export default function App() {
     setRoleFilter((prev) => ({ ...prev, [role]: !prev[role] }));
   };
 
-  // First Interaction: click wallet in overview/contextual -> expand contextual branches directly from node
   const handleSelectWallet = useCallback(
     (address: string) => {
       ensureWalletVisibleInScene(address);
@@ -286,7 +292,6 @@ export default function App() {
     [ensureWalletVisibleInScene]
   );
 
-  // Reverse navigation step
   const handleClearSelectionOrBack = useCallback(() => {
     if (interactionMode === 'focused') {
       setInteractionMode('contextual');
@@ -311,7 +316,6 @@ export default function App() {
     setExpandedWings({ left: false, right: false });
   }, []);
 
-  // Second Interaction: select contextual branch category -> smooth morph to centered bilateral butterfly
   const handleSelectBranchCategory = useCallback((category: ContextualBranchCategory) => {
     setFocusedCategory(category);
     setInteractionMode('focused');
@@ -319,8 +323,9 @@ export default function App() {
     setExpandedWings({ left: false, right: false });
   }, []);
 
-  // Third Interaction: click connected endpoint or relationship curve -> highlight blue stroke + open adaptive analytics
   const handleSelectButterflyEndpoint = useCallback((ep: ButterflyEndpoint) => {
+    setCasesDrawerOpen(false);
+    setFindingsDrawerOpen(false);
     if (ep.edgeId) {
       setSelectedEdgeId(ep.edgeId);
     } else {
@@ -331,10 +336,11 @@ export default function App() {
 
   const handleOpenAnalyticsForWallet = useCallback(() => {
     if (!selectedAddress) return;
+    setCasesDrawerOpen(false);
+    setFindingsDrawerOpen(false);
     setLayoutMode((prev) => (prev === 'global' ? 'focused' : prev));
   }, [selectedAddress]);
 
-  // Clicking a finding focuses that wallet cleanly and opens analytics
   const handleSelectFinding = useCallback(
     (index: number | null) => {
       setSelectedFindingIndex(index);
@@ -346,6 +352,8 @@ export default function App() {
           setSelectedEdgeId(null);
           setInteractionMode('contextual');
           setFocusedCategory(null);
+          setCasesDrawerOpen(false);
+          setFindingsDrawerOpen(false);
           setLayoutMode('focused');
         }
       }
@@ -428,7 +436,7 @@ export default function App() {
 
   if (authChecking) {
     return (
-      <div className="h-screen w-screen bg-[#151A24] flex items-center justify-center text-[13px] text-[#929DAF]">
+      <div className="h-screen w-screen bg-[var(--background)] flex items-center justify-center text-[13.5px] font-medium text-[var(--text-muted)]">
         Loading TraceX workspace…
       </div>
     );
@@ -445,90 +453,170 @@ export default function App() {
     exit: 0,
   };
 
+  const analyticsActive =
+    layoutMode !== 'global' && Boolean(forensicNetwork && activeCaseDetail?.result && selectedAddress);
+
+  const activeRightPanel: WorkspaceRightPanel = casesDrawerOpen
+    ? 'cases'
+    : findingsDrawerOpen
+    ? 'findings'
+    : analyticsActive
+    ? 'analytics'
+    : 'none';
+
+  // Graph container shrinks smoothly alongside unified right column — zero overlapping drawers
   const graphWidthClass =
     layoutMode === 'expanded'
       ? 'hidden lg:block lg:w-[40%]'
       : layoutMode === 'focused'
       ? 'hidden lg:block lg:w-[62%]'
+      : casesDrawerOpen || findingsDrawerOpen
+      ? 'hidden lg:block lg:flex-1'
       : 'w-full';
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#151A24] text-[#E1E6EF] overflow-hidden">
+    <div className="h-screen w-screen flex bg-[var(--background)] text-[var(--text)] overflow-hidden">
+      {/* Left Vertical Navigation Rail */}
       {!isPresenting && (
-        <TopNavBar
+        <SideNavRail
           user={user}
-          activeCase={activeCaseDetail}
           casesCount={cases.length}
-          casesDrawerOpen={casesDrawerOpen}
-          interactionMode={interactionMode}
-          selectedAddress={selectedAddress}
-          focusedCategory={focusedCategory}
-          onToggleCasesDrawer={() => {
+          findingsCount={activeCaseDetail?.result?.findings.length ?? 0}
+          activeRightPanel={activeRightPanel}
+          mobileOpen={mobileMenuOpen}
+          hasActiveCase={Boolean(activeCaseDetail)}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+          onSelectNetwork={() => {
+            setCasesDrawerOpen(false);
             setFindingsDrawerOpen(false);
+            handleReturnToOverview();
+          }}
+          onToggleCases={() => {
+            setFindingsDrawerOpen(false);
+            setLayoutMode('global');
             setCasesDrawerOpen((o) => !o);
           }}
-          onReturnToOverview={handleReturnToOverview}
+          onToggleFindings={() => {
+            setCasesDrawerOpen(false);
+            setLayoutMode('global');
+            setFindingsDrawerOpen((o) => !o);
+          }}
+          onOpenTools={() => setAdminToolsOpen(true)}
+          onOpenReport={handleViewHtmlReport}
           onOpenNewCase={() => setNewCaseOpen(true)}
-          onOpenAdminTools={() => setAdminToolsOpen(true)}
-          onEnterPresent={handleEnterPresent}
-          onViewHtmlReport={handleViewHtmlReport}
-          onDownloadPdfReport={handleDownloadPdfReport}
-          onExportEvidenceJson={handleExportEvidenceJson}
-          onOpenVerifyEvidence={() => setVerifyOpen(true)}
           onSignOut={handleSignOut}
         />
       )}
 
-      {!isPresenting && (
-        <InvestigationStrip
-          activeCase={activeCaseDetail}
-          clusterCount={visibleScene?.totalClusters ?? 0}
-          roleFilter={roleFilter}
-          roleCounts={forensicNetwork?.roleCounts ?? emptyRoleCounts}
-          findingsCount={activeCaseDetail?.result?.findings.length ?? 0}
-          findingsOpen={findingsDrawerOpen}
-          onToggleRole={handleToggleRole}
-          onToggleFindings={() => {
-            setCasesDrawerOpen(false);
-            setFindingsDrawerOpen((o) => !o);
-          }}
-        />
-      )}
+      {/* Right Main Editorial Shell */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[var(--background)]">
+        {!isPresenting && (
+          <TopNavBar
+            activeCase={activeCaseDetail}
+            interactionMode={interactionMode}
+            selectedAddress={selectedAddress}
+            focusedCategory={focusedCategory}
+            onOpenMobileMenu={() => setMobileMenuOpen(true)}
+            onReturnToOverview={handleReturnToOverview}
+            onOpenNewCase={() => setNewCaseOpen(true)}
+            onEnterPresent={handleEnterPresent}
+            onViewHtmlReport={handleViewHtmlReport}
+            onDownloadPdfReport={handleDownloadPdfReport}
+            onExportEvidenceJson={handleExportEvidenceJson}
+            onOpenVerifyEvidence={() => setVerifyOpen(true)}
+          />
+        )}
 
-      {globalError && !isPresenting && (
-        <div
-          role="alert"
-          className="px-4 py-1.5 bg-[#D47777]/15 border-b border-[#D47777]/35 text-[12px] text-[#D47777] flex items-center justify-between gap-4 shrink-0"
-        >
-          <span>{globalError}</span>
-          <button
-            type="button"
-            onClick={() => setGlobalError(null)}
-            className="text-[11px] underline cursor-pointer"
+        {!isPresenting && (
+          <InvestigationStrip
+            activeCase={activeCaseDetail}
+            clusterCount={visibleScene?.totalClusters ?? 0}
+            findingsCount={activeCaseDetail?.result?.findings.length ?? 0}
+            findingsOpen={findingsDrawerOpen}
+            onToggleFindings={() => {
+              setCasesDrawerOpen(false);
+              setLayoutMode('global');
+              setFindingsDrawerOpen((o) => !o);
+            }}
+          />
+        )}
+
+        {globalError && !isPresenting && (
+          <div
+            role="alert"
+            className="mx-4 sm:mx-5 mb-2.5 px-4 py-2 rounded-[12px] bg-[var(--surface-accent)] border border-[var(--accent-deep)] text-[12.5px] font-medium text-[var(--text)] flex items-center justify-between gap-4 shrink-0"
           >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {!isPresenting &&
-        activeCaseDetail &&
-        (activeCaseDetail.error ||
-          activeCaseDetail.status === 'running' ||
-          activeCaseDetail.status === 'queued') && (
-          <div className="px-4 py-1.5 bg-[#191F2B] border-b border-[#303949] text-[11px] text-[#929DAF] flex items-center justify-between gap-4 shrink-0">
-            <span>
-              {activeCaseDetail.error
-                ? `Trace notice: ${activeCaseDetail.error}`
-                : `Trace ${activeCaseDetail.status}: ${activeCaseDetail.progress?.phase || 'processing'} (${activeCaseDetail.progress?.slices ?? 0} slices)`}
-            </span>
+            <span>{globalError}</span>
+            <button
+              type="button"
+              onClick={() => setGlobalError(null)}
+              className="text-[12px] font-semibold underline cursor-pointer"
+            >
+              Dismiss
+            </button>
           </div>
         )}
 
-      {/* Adaptive Graph-First Main Stage (100% <-> 62/38 <-> 40/60) */}
-      <main className="relative flex-1 flex min-w-0 min-h-0 overflow-hidden">
-        {!isPresenting && (
-          <>
+        {!isPresenting &&
+          activeCaseDetail &&
+          (activeCaseDetail.error ||
+            activeCaseDetail.status === 'running' ||
+            activeCaseDetail.status === 'queued') && (
+            <div className="mx-4 sm:mx-5 mb-2.5 px-4 py-1.5 rounded-[12px] bg-[var(--surface-card)] border border-[var(--border-subtle)] text-[12px] text-[var(--text-muted)] flex items-center justify-between gap-4 shrink-0">
+              <span>
+                {activeCaseDetail.error
+                  ? `Trace notice: ${activeCaseDetail.error}`
+                  : `Trace ${activeCaseDetail.status}: ${activeCaseDetail.progress?.phase || 'processing'} (${activeCaseDetail.progress?.slices ?? 0} slices)`}
+              </span>
+            </div>
+          )}
+
+        {/* Adaptive Graph-First Main Stage (100% <-> 62/38 <-> 40/60, zero overlapping drawers) */}
+        <main className="relative flex-1 flex gap-3.5 px-4 sm:px-5 pb-4 min-w-0 min-h-0 overflow-hidden">
+          {/* Graph Canvas Container (stays continuously mounted across all modes) */}
+          <div
+            style={{
+              transitionProperty: 'width',
+              transitionDuration: '650ms',
+              transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            }}
+            className={
+              isPresenting
+                ? 'fixed inset-0 z-40 w-screen h-screen'
+                : `${graphWidthClass} h-full min-w-0 min-h-0 rounded-[18px] overflow-hidden border border-[var(--border-strong)] shadow-sm`
+            }
+          >
+            <ForensicsNetworkCanvas
+              caseId={activeCaseId}
+              network={forensicNetwork}
+              scene={visibleScene}
+              roleFilter={roleFilter}
+              roleCounts={forensicNetwork?.roleCounts ?? emptyRoleCounts}
+              highlightedAddresses={highlightedAddresses}
+              interactionMode={interactionMode}
+              layoutMode={layoutMode}
+              selectedAddress={selectedAddress}
+              focusedCategory={focusedCategory}
+              selectedEdgeId={selectedEdgeId}
+              expandedWings={expandedWings}
+              forceShowAll={forceShowAll}
+              isPresenting={isPresenting}
+              onToggleRole={handleToggleRole}
+              onToggleForceShowAll={() => setForceShowAll((v) => !v)}
+              onSelectWallet={handleSelectWallet}
+              onClearSelection={handleClearSelectionOrBack}
+              onExpandCluster={handleExpandCluster}
+              onCollapseAllClusters={handleCollapseAllClusters}
+              onSelectBranchCategory={handleSelectBranchCategory}
+              onSelectButterflyEndpoint={handleSelectButterflyEndpoint}
+              onToggleExpandWing={handleToggleExpandWing}
+              onOpenAnalyticsForWallet={handleOpenAnalyticsForWallet}
+              onExitPresentation={handleExitPresent}
+            />
+          </div>
+
+          {/* Unified Right Column (Cases, Findings, or AnalyticsPanel — never overlaps graph) */}
+          {!isPresenting && casesDrawerOpen && (
             <CasesDrawer
               open={casesDrawerOpen}
               cases={cases}
@@ -537,6 +625,9 @@ export default function App() {
               onOpenNewCase={() => setNewCaseOpen(true)}
               onClose={() => setCasesDrawerOpen(false)}
             />
+          )}
+
+          {!isPresenting && findingsDrawerOpen && (
             <FindingsDrawer
               open={findingsDrawerOpen}
               findings={activeCaseDetail?.result?.findings ?? []}
@@ -544,65 +635,26 @@ export default function App() {
               onSelectFinding={handleSelectFinding}
               onClose={() => setFindingsDrawerOpen(false)}
             />
-          </>
-        )}
+          )}
 
-        {/* Graph Canvas Container (stays continuously mounted across all 3 layout modes) */}
-        <div
-          style={{
-            transitionProperty: 'width',
-            transitionDuration: '650ms',
-            transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
-          }}
-          className={
-            isPresenting
-              ? 'fixed inset-0 z-40 w-screen h-screen bg-[#151A24]'
-              : `${graphWidthClass} h-full min-w-0 min-h-0`
-          }
-        >
-          <ForensicsNetworkCanvas
-            caseId={activeCaseId}
-            network={forensicNetwork}
-            scene={visibleScene}
-            roleFilter={roleFilter}
-            highlightedAddresses={highlightedAddresses}
-            interactionMode={interactionMode}
-            layoutMode={layoutMode}
-            selectedAddress={selectedAddress}
-            focusedCategory={focusedCategory}
-            selectedEdgeId={selectedEdgeId}
-            expandedWings={expandedWings}
-            isPresenting={isPresenting}
-            onSelectWallet={handleSelectWallet}
-            onClearSelection={handleClearSelectionOrBack}
-            onExpandCluster={handleExpandCluster}
-            onCollapseAllClusters={handleCollapseAllClusters}
-            onSelectBranchCategory={handleSelectBranchCategory}
-            onSelectButterflyEndpoint={handleSelectButterflyEndpoint}
-            onToggleExpandWing={handleToggleExpandWing}
-            onOpenAnalyticsForWallet={handleOpenAnalyticsForWallet}
-            onExitPresentation={handleExitPresent}
-          />
-        </div>
-
-        {/* Adaptive Contextual Analytics Panel (38% or 60%) */}
-        {!isPresenting && (
-          <AnalyticsPanel
-            layoutMode={layoutMode}
-            network={forensicNetwork}
-            result={activeCaseDetail?.result ?? null}
-            selectedAddress={selectedAddress}
-            selectedEdgeId={selectedEdgeId}
-            onSelectAddress={handleNavigateAddressFromAnalytics}
-            onSelectEdge={setSelectedEdgeId}
-            onToggleExpand={() =>
-              setLayoutMode((m) => (m === 'expanded' ? 'focused' : 'expanded'))
-            }
-            onClose={() => setLayoutMode('global')}
-            onExportEvidenceJson={handleExportEvidenceJson}
-          />
-        )}
-      </main>
+          {!isPresenting && !casesDrawerOpen && !findingsDrawerOpen && (
+            <AnalyticsPanel
+              layoutMode={layoutMode}
+              network={forensicNetwork}
+              result={activeCaseDetail?.result ?? null}
+              selectedAddress={selectedAddress}
+              selectedEdgeId={selectedEdgeId}
+              onSelectAddress={handleNavigateAddressFromAnalytics}
+              onSelectEdge={setSelectedEdgeId}
+              onToggleExpand={() =>
+                setLayoutMode((m) => (m === 'expanded' ? 'focused' : 'expanded'))
+              }
+              onClose={() => setLayoutMode('global')}
+              onExportEvidenceJson={handleExportEvidenceJson}
+            />
+          )}
+        </main>
+      </div>
 
       {/* Modals */}
       <NewCaseModal

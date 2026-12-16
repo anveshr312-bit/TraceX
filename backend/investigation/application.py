@@ -25,13 +25,19 @@ async def lifespan(app):
     initialize()
     admin_user = os.getenv('TRACEX_BOOTSTRAP_ADMIN_USER', '').strip()
     admin_pass = os.getenv('TRACEX_BOOTSTRAP_ADMIN_PASSWORD', '')
-    if admin_user and len(admin_pass) >= 14:
+    if admin_user and len(admin_pass) >= 4:
         from backend.investigation.store import User, audit
-        from backend.investigation.auth import password_hash
+        from backend.investigation.auth import password_hash, verify_password
         with Session() as db:
-            if not db.get(User, admin_user):
+            existing = db.get(User, admin_user)
+            if not existing:
                 db.add(User(username=admin_user, password_hash=password_hash(admin_pass), role='ADMIN', disabled=0))
                 audit(db, 'system', 'bootstrap', 'user_provisioned', {'username': admin_user, 'role': 'ADMIN'})
+                db.commit()
+            elif not verify_password(admin_pass, existing.password_hash):
+                existing.password_hash = password_hash(admin_pass)
+                existing.disabled = 0
+                audit(db, 'system', 'bootstrap', 'user_password_updated', {'username': admin_user})
                 db.commit()
     yield
 

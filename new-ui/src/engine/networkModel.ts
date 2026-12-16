@@ -788,41 +788,46 @@ export function buildVisibleNetworkScene(
   }
   const sceneEdges = Array.from(sceneEdgeMap.values());
 
-  // Deterministic community-clustered force layout (organic, never circular fan-out)
+  const isDenseFullScene = sceneNodes.length > 400;
+  const hasClusters = clusterGroups.size > 0;
+  const hasPartiallyExpanded = hasClusters && expandedClusterIds.size > 0;
   const communities = Array.from(new Set(sceneNodes.map((n) => n.communityId))).sort();
   const communityAnchor = new Map<string, { x: number; y: number }>();
   communities.forEach((cid, idx) => {
     const u1 = seededUnit(hashString(cid));
     const u2 = seededUnit(hashString(cid) ^ 0x517cc1b7);
     // Distribute communities organically across wide landscape bands with intentional negative space
-    const bandY = communities.length <= 1 ? 0 : ((idx / (communities.length - 1)) - 0.5) * 440;
-    const jitterY = (u1 - 0.5) * 75;
-    const bandX = -120 + (idx % 3) * 165 + (u2 - 0.5) * 90;
+    const bandSpanY = isDenseFullScene ? 1120 : hasPartiallyExpanded ? 820 : hasClusters ? 640 : 480;
+    const bandY = communities.length <= 1 ? 0 : ((idx / (communities.length - 1)) - 0.5) * bandSpanY;
+    const jitterY = (u1 - 0.5) * (isDenseFullScene ? 110 : 72);
+    const bandX = (isDenseFullScene ? -240 : -140) + (idx % 3) * (isDenseFullScene ? 260 : 180) + (u2 - 0.5) * 80;
     communityAnchor.set(cid, { x: bandX, y: bandY + jitterY });
   });
 
-  const hasClusters = clusterGroups.size > 0;
   const simNodes: SimNode[] = sceneNodes.map((n) => {
     const h = hashString(n.id);
     const u1 = seededUnit(h);
     const u2 = seededUnit(h ^ 0x9e3779b1);
     const anchor = communityAnchor.get(n.communityId) || { x: 0, y: 0 };
 
-    // Hop 0 sits cleanly near left focal anchor; downstream communities spread organically rightward/vertically
+    // Strong hop-column X stratification keeps hops legible from left to right in both 2D & 3D tilted views
     const hopSpan = Math.max(1, maxHop);
-    const hopX = n.hop === 0 ? -380 : -260 + (n.hop / hopSpan) * 640;
-    const targetX = n.hop === 0 ? -380 : hopX * 0.68 + anchor.x * 0.32;
-    const targetY = n.hop === 0 ? 0 : anchor.y + (u2 - 0.5) * (n.isCluster ? 72 : 95);
+    const hopStart = isDenseFullScene ? -860 : hasPartiallyExpanded ? -640 : hasClusters ? -520 : -400;
+    const hopFlowStart = isDenseFullScene ? -640 : hasPartiallyExpanded ? -440 : hasClusters ? -340 : -260;
+    const hopFlowWidth = isDenseFullScene ? 1480 : hasPartiallyExpanded ? 1120 : hasClusters ? 880 : 680;
+    const hopX = n.hop === 0 ? hopStart : hopFlowStart + (n.hop / hopSpan) * hopFlowWidth;
+    const targetX = n.hop === 0 ? hopStart : hopX * 0.88 + anchor.x * 0.12;
+    const targetY = n.hop === 0 ? 0 : anchor.y + (u2 - 0.5) * (n.isCluster ? 64 : isDenseFullScene ? 185 : 105);
 
     return {
       id: n.id,
       communityId: n.communityId,
       hop: n.hop,
-      radius: n.radius,
+      radius: isDenseFullScene && !n.isCluster && n.role === 'intermediate' ? Math.min(n.radius, 4.8) : n.radius,
       targetX,
       targetY,
-      x: targetX + (u1 - 0.5) * 48,
-      y: targetY + (u2 - 0.5) * 48,
+      x: targetX + (u1 - 0.5) * 44,
+      y: targetY + (u2 - 0.5) * 44,
     };
   });
 
@@ -834,17 +839,18 @@ export function buildVisibleNetworkScene(
     .map((se) => {
       const s = simNodeById.get(se.sourceId)!;
       const t = simNodeById.get(se.targetId)!;
-      const clusterBonus = s.id.startsWith('cluster:') || t.id.startsWith('cluster:') ? 34 : 0;
-      const dist = 62 + s.radius + t.radius + clusterBonus + (t.hop === 1 ? 28 : 0);
+      const clusterBonus = s.id.startsWith('cluster:') || t.id.startsWith('cluster:') ? 44 : 0;
+      const baseDist = isDenseFullScene ? 92 : hasClusters ? 76 : 64;
+      const dist = baseDist + s.radius + t.radius + clusterBonus + (t.hop === 1 ? 42 : 0);
       return {
         source: se.sourceId,
         target: se.targetId,
         distance: dist,
-        strength: s.communityId === t.communityId ? 0.58 : 0.22,
+        strength: s.communityId === t.communityId ? 0.44 : 0.18,
       };
     });
 
-  const chargeStrength = hasClusters ? -420 : sceneNodes.length > 80 ? -210 : -250;
+  const chargeStrength = hasClusters ? -490 : isDenseFullScene ? -170 : sceneNodes.length > 80 ? -230 : -260;
   const sim = forceSimulation<SimNode>(simNodes)
     .force(
       'link',
@@ -853,22 +859,34 @@ export function buildVisibleNetworkScene(
         .distance((d) => d.distance)
         .strength((d) => d.strength)
     )
-    .force('charge', forceManyBody<SimNode>().strength(chargeStrength).distanceMax(440))
+    .force(
+      'charge',
+      forceManyBody<SimNode>()
+        .strength(chargeStrength)
+        .distanceMax(isDenseFullScene ? 540 : 480)
+        .theta(isDenseFullScene ? 0.98 : 0.9)
+    )
     .force(
       'collide',
-      forceCollide<SimNode>((d) => d.radius + (d.radius >= 14 ? 30 : 14)).iterations(3)
+      forceCollide<SimNode>((d) =>
+        d.radius + (isDenseFullScene ? 7.5 : d.radius >= 14 ? 26 : 13)
+      ).iterations(isDenseFullScene ? 1 : 3)
     )
     .force(
       'x',
-      forceX<SimNode>((d) => d.targetX).strength((d) => (d.hop === 0 ? 0.55 : 0.16))
+      forceX<SimNode>((d) => d.targetX).strength((d) =>
+        d.hop === 0 ? 0.72 : hasClusters ? 0.42 : isDenseFullScene ? 0.34 : 0.24
+      )
     )
     .force(
       'y',
-      forceY<SimNode>((d) => d.targetY).strength((d) => (d.hop === 0 ? 0.55 : 0.15))
+      forceY<SimNode>((d) => d.targetY).strength((d) =>
+        d.hop === 0 ? 0.72 : isDenseFullScene ? 0.24 : 0.18
+      )
     )
     .stop();
 
-  const ticks = sceneNodes.length > 100 ? 170 : 210;
+  const ticks = isDenseFullScene ? 55 : sceneNodes.length > 100 ? 175 : 210;
   for (let i = 0; i < ticks; i++) {
     sim.tick();
   }
@@ -892,13 +910,16 @@ export function buildVisibleNetworkScene(
   const spanY = Math.max(120, maxY - minY);
   const cx = (minX + maxX) * 0.5;
   const cy = (minY + maxY) * 0.5;
-  const targetMaxW = hasClusters ? 1040 : 880;
-  const targetMaxH = hasClusters ? 560 : 510;
+  const targetMaxW = isDenseFullScene ? 2160 : hasPartiallyExpanded ? 1560 : hasClusters ? 1240 : 940;
+  const targetMaxH = isDenseFullScene ? 1380 : hasPartiallyExpanded ? 940 : hasClusters ? 720 : 540;
   const scaleFit = Math.min(targetMaxW / spanX, targetMaxH / spanY, 1.15);
 
   simNodes.forEach((sn, idx) => {
     sceneNodes[idx].x = ((sn.x ?? 0) - cx) * scaleFit;
     sceneNodes[idx].y = ((sn.y ?? 0) - cy) * scaleFit;
+    if (isDenseFullScene) {
+      sceneNodes[idx].radius = sn.radius;
+    }
   });
 
   return {
@@ -988,49 +1009,49 @@ export function buildContextualBranches(
       category: 'incoming',
       label: 'Incoming transfers',
       count: w.incomingEdgeIds.length,
-      accentColor: '#579D91',
+      accentColor: '#8C66E3',
     },
     {
       category: 'outgoing',
       label: 'Outgoing transfers',
       count: w.outgoingEdgeIds.length,
-      accentColor: '#009DFF',
+      accentColor: '#E3BE66',
     },
     {
       category: 'upstream',
       label: 'Upstream wallets',
       count: upstreamSet.size,
-      accentColor: '#A4EDF5',
+      accentColor: '#F6F2FF',
     },
     {
       category: 'downstream',
       label: 'Downstream wallets',
       count: downstreamSet.size,
-      accentColor: '#579D91',
+      accentColor: '#B59BF0',
     },
     {
       category: 'exits',
       label: 'Exchange exits',
       count: w.downstreamExitAddresses.length,
-      accentColor: '#C16D7B',
+      accentColor: '#E3BE66',
     },
     {
       category: 'boundaries',
       label: 'Bridge boundaries',
       count: w.downstreamBoundaryAddresses.length,
-      accentColor: '#D9A62D',
+      accentColor: '#C8B4F5',
     },
     {
       category: 'findings',
       label: 'Linked findings',
       count: w.findingIndices.length,
-      accentColor: '#249BA3',
+      accentColor: '#E3BE66',
     },
     {
       category: 'evidence',
       label: 'Related evidence',
       count: w.evidenceIds.length,
-      accentColor: '#929DAF',
+      accentColor: '#B5A7D9',
     },
   ];
 

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Lock, LogIn } from 'lucide-react';
+import { ArrowUpRight, Lock, LogIn } from 'lucide-react';
 import { ApiError, apiClient } from '../api/client';
 import type { AuthMeResponse } from '../types/forensics';
 
@@ -46,100 +46,157 @@ export function AuthScreen({ onSuccess, isLocalSandbox }: AuthScreenProps) {
   };
 
   return (
-    <main className="min-h-screen w-full bg-[#151A24] flex items-center justify-center p-6">
-      <section
-        aria-labelledby="auth-heading"
-        className="w-full max-w-[380px] bg-[#202735] border border-[#303949] rounded-[6px] p-6"
-      >
-        <div className="flex items-center gap-2.5 mb-1">
-          <div className="w-7 h-7 rounded-[4px] bg-[#242D3B] border border-[#303949] flex items-center justify-center text-[#009DFF]">
-            <Lock size={15} strokeWidth={1.6} aria-hidden="true" />
-          </div>
-          <h1 id="auth-heading" className="text-[16px] font-semibold text-[#E1E6EF] tracking-tight">
-            TraceX
-          </h1>
-        </div>
-        <p className="text-[12px] text-[#929DAF] mb-5">
-          Sign in to access blockchain forensic investigations and evidence bundles.
-        </p>
-
-        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+    <main className="min-h-screen w-full bg-[var(--background)] text-[var(--text)] flex items-center justify-center p-4 sm:p-8 overflow-y-auto">
+      <div className="w-full max-w-[920px] grid grid-cols-1 md:grid-cols-12 rounded-[22px] overflow-hidden border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[0_24px_64px_color-mix(in_srgb,var(--text)_10%,transparent)]">
+        {/* Left Editorial Showcase (mirrors workspace dark-ink rail + Fibonacci violet & gold cards) */}
+        <section className="md:col-span-5 bg-[var(--text)] text-[var(--background)] p-7 sm:p-8 flex flex-col justify-between gap-8">
           <div>
-            <label
-              htmlFor="login-username"
-              className="block text-[12px] font-medium text-[#E1E6EF] mb-1.5"
-            >
-              Username
-            </label>
-            <input
-              id="login-username"
-              name="username"
-              type="text"
-              autoComplete="username"
-              required
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="analyst"
-              className="w-full h-9 px-3 rounded-[4px] bg-[#151A24] border border-[#303949] text-[13px] text-[#E1E6EF] placeholder-[#8995A7] focus:outline-none focus:border-[#009DFF]"
-            />
-          </div>
-
-          <div>
-            <label
-              htmlFor="login-password"
-              className="block text-[12px] font-medium text-[#E1E6EF] mb-1.5"
-            >
-              Password
-            </label>
-            <input
-              id="login-password"
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              className="w-full h-9 px-3 rounded-[4px] bg-[#151A24] border border-[#303949] text-[13px] text-[#E1E6EF] placeholder-[#8995A7] focus:outline-none focus:border-[#009DFF]"
-            />
-          </div>
-
-          {error && (
-            <div
-              role="alert"
-              className="text-[12px] text-[#D47777] bg-[#D47777]/10 border border-[#D47777]/30 rounded-[4px] px-3 py-2"
-            >
-              {error}
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-[10px] bg-[var(--primary)] text-[var(--text)] flex items-center justify-center">
+                <Lock size={16} strokeWidth={2} aria-hidden="true" />
+              </div>
+              <span className="font-display text-[21px] font-bold tracking-tight text-[var(--background)]">
+                TraceX
+              </span>
             </div>
-          )}
 
-          <div className="space-y-2.5 pt-0.5">
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full h-9 rounded-[4px] bg-[#009DFF] hover:bg-[#19a8ff] disabled:opacity-60 text-[#151A24] text-[13px] font-semibold transition-colors cursor-pointer"
-            >
-              {submitting ? 'Signing in…' : 'Sign In'}
-            </button>
-
-            <button
-              type="button"
-              onClick={handleOneClickLogin}
-              disabled={submitting}
-              className="w-full h-9 rounded-[4px] bg-[#242D3B] hover:bg-[#2E3849] border border-[#303949] disabled:opacity-60 text-[#E1E6EF] text-[13px] font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              <LogIn size={14} strokeWidth={1.6} aria-hidden="true" />
-              One-Click Login
-            </button>
+            <h2 className="font-display text-[26px] sm:text-[28px] font-bold leading-[1.15] mt-8 text-[var(--background)]">
+              Graph-first blockchain forensic intelligence.
+            </h2>
+            <p className="mt-3 text-[13px] leading-relaxed text-[color-mix(in_srgb,var(--background)_72%,transparent)]">
+              Trace attributed fund flows hop-by-hop across wallets, isolate bridge boundaries, and inspect verifiable evidence bundles in 2D or 3D plane projection.
+            </p>
           </div>
-        </form>
 
-        {isLocalSandbox && (
-          <div className="mt-4 pt-3 border-t border-[#303949] text-[11px] text-[#8995A7] font-mono-tabular">
-            Sandbox accounts: admin / admin123 · analyst / analyst123
+          <div className="space-y-3">
+            <div className="rounded-[14px] bg-[var(--primary)] text-[var(--text)] p-4 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider opacity-80">
+                  Spatial topology
+                </div>
+                <div className="font-display text-[17px] font-bold mt-0.5">
+                  2D & 3D Plane Views
+                </div>
+              </div>
+              <span className="w-8 h-8 rounded-full bg-[var(--text)] text-[var(--background)] flex items-center justify-center shrink-0">
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </span>
+            </div>
+
+            <div className="rounded-[14px] bg-[var(--accent)] text-[var(--text)] p-4 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider opacity-80">
+                  Case evidence
+                </div>
+                <div className="font-display text-[17px] font-bold mt-0.5">
+                  Auditable Attribution
+                </div>
+              </div>
+              <span className="w-8 h-8 rounded-full bg-[var(--text)] text-[var(--background)] flex items-center justify-center shrink-0">
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </span>
+            </div>
           </div>
-        )}
-      </section>
+        </section>
+
+        {/* Right Sign-In Form */}
+        <section
+          aria-labelledby="auth-heading"
+          className="md:col-span-7 p-7 sm:p-10 flex flex-col justify-center bg-[var(--background)]"
+        >
+          <div className="max-w-[360px] w-full mx-auto">
+            <span className="inline-block text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[var(--primary-deep)]">
+              Analyst Access
+            </span>
+            <h1
+              id="auth-heading"
+              className="font-display text-[26px] font-bold text-[var(--text)] mt-1"
+            >
+              Sign in to TraceX
+            </h1>
+            <p className="text-[13px] text-[var(--text-muted)] mt-1.5 mb-6">
+              Access active investigations, transaction trees, and verified forensic reports.
+            </p>
+
+            <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+              <div>
+                <label
+                  htmlFor="login-username"
+                  className="block text-[12.5px] font-semibold text-[var(--text)] mb-1.5"
+                >
+                  Username
+                </label>
+                <input
+                  id="login-username"
+                  name="username"
+                  type="text"
+                  autoComplete="username"
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="analyst"
+                  className="w-full h-10 px-3.5 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[13.5px] text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="login-password"
+                  className="block text-[12.5px] font-semibold text-[var(--text)] mb-1.5"
+                >
+                  Password
+                </label>
+                <input
+                  id="login-password"
+                  name="password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-10 px-3.5 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[13.5px] text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
+                />
+              </div>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="text-[12.5px] text-[var(--text)] bg-[var(--surface-accent)] border border-[var(--accent-deep)] rounded-[10px] px-3.5 py-2.5"
+                >
+                  {error}
+                </div>
+              )}
+
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full h-10 rounded-[10px] bg-[var(--primary)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] text-[13.5px] font-semibold transition-all cursor-pointer"
+                >
+                  {submitting ? 'Signing in…' : 'Sign In'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleOneClickLogin}
+                  disabled={submitting}
+                  className="w-full h-10 rounded-[10px] bg-[var(--accent)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] text-[13.5px] font-semibold inline-flex items-center justify-center gap-2 transition-all cursor-pointer"
+                >
+                  <LogIn size={15} strokeWidth={1.9} aria-hidden="true" />
+                  <span>One-Click Login</span>
+                </button>
+              </div>
+            </form>
+
+            {isLocalSandbox && (
+              <div className="mt-6 pt-4 border-t border-[var(--border-subtle)] text-[12px] text-[var(--text-muted)] font-numeric">
+                Sandbox accounts: admin / admin123 · analyst / analyst123
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
     </main>
   );
 }

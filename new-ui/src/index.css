@@ -1,32 +1,38 @@
 @import "tailwindcss";
-@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  color-scheme: dark;
-  --canvas: #151A24;
-  --header: #191F2B;
-  --panel: #202735;
-  --toolbar: #242D3B;
-  --surface-hover: #293343;
-  --border: #303949;
-  --text: #E1E6EF;
-  --text-secondary: #929DAF;
-  --text-muted: #8995A7;
-  --accent: #009DFF;
-  --edge: #657185;
-  --chart: #249BA3;
-  --positive: #A0C65B;
-  --negative: #D47777;
-  --node-cyan: #A4EDF5;
-  --node-teal: #579D91;
-  --node-purple: #9B85C6;
-  --node-red: #C16D7B;
-  --node-gold: #D9A62D;
-  --font: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
-  --radius-control: 4px;
-  --radius-overlay: 6px;
-  --header-height: 56px;
+  color-scheme: light;
+
+  /* Fibonacci Color Palette (H = 258, Accent H = (258 + 144) % 360 = 42) */
+  --primary: #8C66E3;    /* HSB(258, 55, 89) */
+  --text: #08060D;       /* HSB(258, 55, 5)  */
+  --background: #F6F2FF; /* HSB(258, 5, 100) */
+  --accent: #E3BE66;     /* HSB(42, 55, 89)  */
+
+  /* Tonal & Semantic Surfaces derived strictly from the 4 Fibonacci tokens */
+  --surface: color-mix(in srgb, var(--background) 82%, var(--primary) 4%);
+  --surface-card: color-mix(in srgb, var(--background) 92%, var(--primary) 8%);
+  --surface-accent: color-mix(in srgb, var(--background) 84%, var(--accent) 16%);
+  --surface-hover: color-mix(in srgb, var(--primary) 13%, var(--background));
+  --text-muted: color-mix(in srgb, var(--text) 62%, var(--background));
+  --text-subtle: color-mix(in srgb, var(--text) 46%, var(--background));
+  --border-subtle: color-mix(in srgb, var(--text) 11%, transparent);
+  --border-strong: color-mix(in srgb, var(--text) 20%, transparent);
+  --primary-deep: color-mix(in srgb, var(--primary) 72%, var(--text));
+  --accent-deep: color-mix(in srgb, var(--accent) 68%, var(--text));
+
+  /* Graph Viewport Surface Tokens (derived strictly from the 4 Fibonacci tokens) */
+  --graph-bg: color-mix(in srgb, var(--text) 95%, var(--primary) 5%);
+  --graph-surface: color-mix(in srgb, var(--text) 88%, var(--primary) 12%);
+  --graph-surface-elevated: color-mix(in srgb, var(--text) 80%, var(--primary) 20%);
+  --graph-border: color-mix(in srgb, var(--primary) 26%, var(--text));
+  --graph-muted: color-mix(in srgb, var(--background) 68%, var(--primary) 32%);
+
+  /* Typography (non-monospace editorial + geometric sans) */
+  --font-display: 'Bricolage Grotesque', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+
+  /* Motion */
   --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
   --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-graph: cubic-bezier(0.22, 1, 0.36, 1);
@@ -38,24 +44,29 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
-  background-color: var(--canvas);
+  background-color: var(--background);
   color: var(--text);
-  font-family: var(--font);
-  font-size: 13px;
-  line-height: 1.45;
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
   overflow: hidden;
 }
 
-.font-mono-tabular {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+}
+
+.font-numeric {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums lining-nums;
 }
 
 .tabular-nums {
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums lining-nums;
 }
 
-/* Custom thin dark scrollbars for sidebars and drawers */
+/* Subtle proportional scrollbars aligned to Fibonacci tokens */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -66,12 +77,12 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #303949;
-  border-radius: 3px;
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+  border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #435066;
+  background: color-mix(in srgb, var(--primary) 45%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
