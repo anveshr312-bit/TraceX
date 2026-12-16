@@ -256,6 +256,8 @@ class EVMProvider(Provider):
             if boundary.get('status') != '1' or not str(boundary.get('result', '')).isdigit():
                 raise Unavailable('Historical index could not resolve the investigation end time to a block')
             end_block = min(end_block, int(boundary['result']))
+            if not getattr(self, 'replay', False):
+                time.sleep(0.25)
         actions = [action]
         if root['asset']=='native' and getattr(self,'include_internal',False):
             actions.append('txlistinternal')
@@ -266,6 +268,8 @@ class EVMProvider(Provider):
             if cursor['done']:
                 continue
             for page in range(cursor['page'], self.pages+1):
+                if page > 1 and not getattr(self, 'replay', False):
+                    time.sleep(0.25)
                 params = {'chainid':CHAINS[self.chain][0], 'module':'account', 'action':history_action,
                           'address':address, 'startblock':root['block'], 'endblock':end_block,
                           'page':page, 'offset':100, 'sort':'asc', 'apikey':key}

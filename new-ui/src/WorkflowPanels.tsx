@@ -286,6 +286,24 @@ export function RegistryPanel({api, onError, role}: Props & {role: string}) {
       <div className="btn-row">
         <button onClick={() => refresh().catch(e => onError(e.message))}>Load registry</button>
         {role === 'ADMIN' && <button onClick={() => setEditing({})}>Add reviewed address</button>}
+        {role === 'ADMIN' && (
+          <button
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await api('/registry/seed-starter', {});
+                await refresh();
+              } catch (e: any) {
+                onError(e.message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Seed starter reviewed registry
+          </button>
+        )}
       </div>
 
       {rows.map(r => (

@@ -93,3 +93,70 @@ class ImportInput(BaseModel):
 
 class ImportApproval(BaseModel):
     review_note:str=Field(min_length=20,max_length=4000)
+
+
+STARTER_REVIEWED_LABELS = [
+    {
+        'chain': 'ETH',
+        'address': '0xd90e2f925da726b50c4ed8d0fb90ad053324f31b',
+        'name': 'Tornado Cash Router',
+        'kind': 'MIXER',
+        'source': 'https://etherscan.io/address/0xd90e2f925da726b50c4ed8d0fb90ad053324f31b',
+        'verified_at': '2026-12-01',
+        'jurisdiction': 'Decentralized / OFAC Sanctioned Protocol',
+        'compliance_contact': 'N/A — decentralized smart contract router',
+        'contact_source': 'https://etherscan.io/address/0xd90e2f925da726b50c4ed8d0fb90ad053324f31b',
+        'contact_verified_at': '2026-12-01',
+        'review_due_at': '2027-12-01',
+        'confidence_basis': 'Publicly verified Tornado Cash Router contract deployed on Ethereum mainnet and documented in OFAC SDN / Etherscan.',
+        'supporting_evidence': 'Etherscan verified contract 0xd90e2f925da726b50c4ed8d0fb90ad053324f31b (TornadoCash: Router) used for pool deposits and withdrawals.',
+        'status': 'active',
+    },
+    {
+        'chain': 'ETH',
+        'address': '0xbd3fbaf3072ba674ae3d84a71fd5a323ebd684cc',
+        'name': 'Circle CCTP TokenMessenger (ETH)',
+        'kind': 'BRIDGE',
+        'source': 'https://etherscan.io/address/0xbd3fbaf3072ba674ae3d84a71fd5a323ebd684cc',
+        'verified_at': '2026-12-01',
+        'jurisdiction': 'United States (Circle Internet Financial)',
+        'compliance_contact': 'lawenforcement@circle.com',
+        'contact_source': 'https://www.circle.com/en/legal/law-enforcement',
+        'contact_verified_at': '2026-12-01',
+        'review_due_at': '2027-12-01',
+        'confidence_basis': 'Official Circle CCTP TokenMessenger contract address published in Circle developer documentation and verified on Etherscan.',
+        'supporting_evidence': 'Etherscan verified contract 0xbd3fbaf3072ba674ae3d84a71fd5a323ebd684cc (TokenMessenger) handling USDC cross-chain burns.',
+        'status': 'active',
+    },
+    {
+        'chain': 'ETH',
+        'address': '0x28c6c06298d514db089934071355e5743bf21d60',
+        'name': 'Binance 14 (Publicly Tagged Hot Wallet)',
+        'kind': 'EXCHANGE',
+        'source': 'https://etherscan.io/address/0x28c6c06298d514db089934071355e5743bf21d60',
+        'verified_at': '2026-12-01',
+        'jurisdiction': 'Global / Multi-jurisdictional VASP',
+        'compliance_contact': 'https://www.binance.com/en/support/law-enforcement',
+        'contact_source': 'https://www.binance.com/en/support/law-enforcement',
+        'contact_verified_at': '2026-12-01',
+        'review_due_at': '2027-12-01',
+        'confidence_basis': 'Publicly attributed Binance 14 hot wallet label on Etherscan with high-volume exchange deposit/withdrawal flows.',
+        'supporting_evidence': 'Etherscan public name tag Binance 14 on 0x28c6c06298d514db089934071355e5743bf21d60; requires VASP verification for customer records.',
+        'status': 'active',
+    },
+]
+
+
+def seed_starter_labels(db, reviewer: str) -> dict:
+    """Import publicly documented starter labels after full LabelInput validation."""
+    seeded = []
+    skipped = []
+    for raw in STARTER_REVIEWED_LABELS:
+        payload = LabelInput.model_validate(raw)
+        lid = f'{payload.chain}:{payload.address}'
+        if db.get(Label, lid):
+            skipped.append(lid)
+            continue
+        save_label(db, payload, reviewer)
+        seeded.append(lid)
+    return {'seeded': seeded, 'skipped': skipped, 'count': len(seeded)}

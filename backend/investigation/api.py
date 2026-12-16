@@ -359,7 +359,7 @@ def notice(case_id: str, payload: Notice, user=Depends(current_user)):
         db.commit()
         return draft
 
-from backend.investigation.registry import LabelInput, save_label, ImportInput, ImportApproval, revision
+from backend.investigation.registry import LabelInput, save_label, ImportInput, ImportApproval, revision, seed_starter_labels
 
 @router.post('/labels')
 def label(payload:LabelInput,user=Depends(current_user)):
@@ -368,6 +368,14 @@ def label(payload:LabelInput,user=Depends(current_user)):
         data=save_label(db,payload,user.username)
         db.commit()
         return data
+
+@router.post('/registry/seed-starter')
+def seed_starter_registry(user=Depends(current_user)):
+    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
+    with Session() as db:
+        result=seed_starter_labels(db,user.username)
+        db.commit()
+        return result
 
 @router.post('/registry/imports',status_code=201)
 def stage_registry_import(payload:ImportInput,user=Depends(current_user)):
