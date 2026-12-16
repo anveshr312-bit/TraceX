@@ -43,7 +43,8 @@ export function formatRawAmount(
 
   const sign = negative ? '-' : '';
   const numStr = `${sign}${wholeFormatted}${fracStr}`;
-  return asset ? `${numStr} ${asset}` : numStr;
+  const assetLabel = asset && asset.length > 14 ? truncateHex(asset, 6, 4) : asset;
+  return assetLabel ? `${numStr} ${assetLabel}` : numStr;
 }
 
 export function truncateHex(value: string, head = 6, tail = 4): string {

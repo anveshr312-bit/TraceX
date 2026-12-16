@@ -40,6 +40,7 @@ backend/
     tests/
       conftest.py
       test_api.py
+      test_backend_gaps.py
       test_bridges.py
       test_checkpoints.py
       test_demo_scam.py
@@ -82,11 +83,30 @@ docker/
   nginx.conf
 new-ui/
   src/
+    api/
+      client.ts
     components/
       studio/
         ForensicCanvas3D.tsx
         Scene3D.tsx
+      AdminToolsModal.tsx
+      AnalyticsPanel.tsx
+      AuthScreen.tsx
+      CasesDrawer.tsx
+      FindingsDrawer.tsx
+      ForensicsNetworkCanvas.tsx
+      InvestigationStrip.tsx
+      NewCaseModal.tsx
+      ReportAndVerifyModals.tsx
+      SideNavRail.tsx
+      TopNavBar.tsx
+    engine/
+      networkModel.ts
+      projection3d.ts
+    types/
+      forensics.ts
     utils/
+      formatters.ts
       mapTraceToGraph.ts
     App.tsx
     index.css
@@ -1986,105 +2006,6 @@ def cctp_mint(proof,source_edges,destination_receipt,source_config,destination_c
             'source_registry':source_config,'destination_registry':destination_config}
 ````
 
-## File: backend/investigation/registry.py
-````python
-"""Reviewed attribution records and conflict-aware bulk staging; never a guessed label feed."""
-import uuid
-import re
-from datetime import date, datetime, timedelta, timezone
-from fastapi import HTTPException
-from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import select
-from backend.investigation.store import Label, LabelVersion, digest, audit
-
-
-def today():
-    return datetime.now(timezone.utc).date()
-
-
-class LabelInput(BaseModel):
-    chain: str = Field(pattern='^(ETH|POLYGON|BSC|TRON)$')
-    address: str = Field(min_length=34, max_length=42)
-    name: str = Field(min_length=1, max_length=160)
-    kind: str = Field(pattern='^(EXCHANGE|BRIDGE|MIXER)$')
-    source: str = Field(pattern=r'^https://', max_length=2000)
-    verified_at: str
-    jurisdiction: str = Field(min_length=1,max_length=160)
-    compliance_contact: str = Field(min_length=1,max_length=300)
-    confidence_basis: str = Field(min_length=10,max_length=2000)
-    supporting_evidence: str = Field(min_length=20,max_length=50000)
-    contact_source: str = Field(pattern=r'^https://',max_length=2000)
-    contact_verified_at: str
-    review_due_at: str | None = None
-    status: str = Field(default='active',pattern='^(active|revoked)$')
-
-    @model_validator(mode='after')
-    def validate_review(self):
-        self.address=self.address.strip() if self.chain=='TRON' else self.address.strip().lower()
-        if not re.fullmatch(r'T[1-9A-HJ-NP-Za-km-z]{33}' if self.chain=='TRON' else r'0x[a-f0-9]{40}',self.address):
-            raise ValueError('Invalid chain address')
-        verified,contact=date.fromisoformat(self.verified_at),date.fromisoformat(self.contact_verified_at)
-        if max(verified,contact)>today():raise ValueError('Verification dates cannot be in the future')
-        if not self.review_due_at:self.review_due_at=(verified+timedelta(days=365)).isoformat()
-        due=date.fromisoformat(self.review_due_at)
-        if due<verified:raise ValueError('Review due date cannot precede verification')
-        if self.status=='active' and due<today():raise ValueError('Expired attribution must be reviewed before activation')
-        return self
-
-
-def eligibility(label,at=None):
-    at=at or today()
-    if label.details.get('status')!='active':return 'revoked_or_unreviewed'
-    due=label.details.get('review_due_at')
-    if not due:return 'review_required'
-    try:return 'expired' if date.fromisoformat(due)<at else 'active'
-    except ValueError:return 'review_required'
-
-
-def contact_status(label,at=None):
-    try:
-        verified=date.fromisoformat(label.details.get('contact_verified_at',''))
-        return 'review_due' if (at or today())>verified+timedelta(days=180) else 'reviewed'
-    except ValueError:return 'unreviewed'
-
-
-def revision(label):
-    return None if not label else digest({'name':label.name,'kind':label.kind,'source':label.source,
-                                         'verified_at':label.verified_at,'details':label.details})
-
-
-def save_label(db,payload,reviewer):
-    data=payload.model_dump();lid=f'{payload.chain}:{payload.address}'
-    previous=db.get(Label,lid)
-    if previous and not db.scalar(select(LabelVersion).where(LabelVersion.label_id==lid)):
-        old={'chain':previous.chain,'address':previous.address,'name':previous.name,'kind':previous.kind,
-             'source':previous.source,'verified_at':previous.verified_at,'details':previous.details,'legacy_snapshot':True}
-        db.add(LabelVersion(label_id=lid,payload=old,reviewer=reviewer,sha256=digest(old)))
-    vid=str(uuid.uuid4())
-    details={k:data[k] for k in ('jurisdiction','compliance_contact','confidence_basis','supporting_evidence',
-                               'contact_source','contact_verified_at','status','review_due_at')}
-    details.update(version_id=vid,reviewer=reviewer)
-    db.merge(Label(id=lid,chain=payload.chain,address=payload.address,name=payload.name,kind=payload.kind,
-                   source=payload.source,verified_at=payload.verified_at,details=details))
-    db.add(LabelVersion(id=vid,label_id=lid,payload=data,reviewer=reviewer,sha256=digest(data)))
-    audit(db,'system',reviewer,'label_reviewed',data)
-    return data
-
-
-class ImportInput(BaseModel):
-    records:list[LabelInput]=Field(min_length=1,max_length=200)
-    source_description:str=Field(min_length=20,max_length=2000)
-
-    @model_validator(mode='after')
-    def unique_addresses(self):
-        identities=[(r.chain,r.address) for r in self.records]
-        if len(set(identities))!=len(identities):raise ValueError('Conflicting or duplicate chain/address entries in import')
-        return self
-
-class ImportApproval(BaseModel):
-    review_note:str=Field(min_length=20,max_length=4000)
-````
-
 ## File: backend/investigation/replay.py
 ````python
 """Deterministic offline replay from preserved provider responses; network is never consulted."""
@@ -3699,6 +3620,464 @@ server {
 }
 ````
 
+## File: new-ui/src/components/SideNavRail.tsx
+````typescript
+import {
+  FileText,
+  Flag,
+  FolderOpen,
+  LogOut,
+  Network,
+  Plus,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react';
+import type { AuthUser } from '../types/forensics';
+
+export type WorkspaceRightPanel = 'none' | 'cases' | 'findings' | 'analytics';
+
+interface SideNavRailProps {
+  user: AuthUser;
+  casesCount: number;
+  findingsCount: number;
+  activeRightPanel: WorkspaceRightPanel;
+  mobileOpen: boolean;
+  hasActiveCase: boolean;
+  onCloseMobile: () => void;
+  onSelectNetwork: () => void;
+  onToggleCases: () => void;
+  onToggleFindings: () => void;
+  onOpenTools: () => void;
+  onOpenReport: () => void;
+  onOpenNewCase: () => void;
+  onSignOut: () => void;
+}
+
+export function SideNavRail({
+  user,
+  casesCount,
+  findingsCount,
+  activeRightPanel,
+  mobileOpen,
+  hasActiveCase,
+  onCloseMobile,
+  onSelectNetwork,
+  onToggleCases,
+  onToggleFindings,
+  onOpenTools,
+  onOpenReport,
+  onOpenNewCase,
+  onSignOut,
+}: SideNavRailProps) {
+  const navContent = (
+    <div className="h-full w-[212px] bg-[var(--text)] text-[var(--background)] flex flex-col justify-between p-4 select-none">
+      <div>
+        {/* Brand Mark */}
+        <div className="flex items-center justify-between gap-2 px-1.5 pb-6">
+          <div className="flex items-center gap-2.5">
+            <span className="w-7 h-7 rounded-[9px] bg-[var(--primary)] text-[var(--text)] flex items-center justify-center shrink-0">
+              <Network size={15} strokeWidth={2.1} aria-hidden="true" />
+            </span>
+            <span className="font-display text-[19px] font-bold tracking-tight text-[var(--background)]">
+              TraceX
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="Close navigation"
+            className="lg:hidden w-7 h-7 rounded-[8px] flex items-center justify-center text-[var(--background)]/75 hover:text-[var(--background)] cursor-pointer"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* Navigation Items */}
+        <nav aria-label="Workspace navigation" className="space-y-1">
+          <button
+            type="button"
+            onClick={() => {
+              onSelectNetwork();
+              onCloseMobile();
+            }}
+            className={`w-full h-10 px-3 rounded-[11px] flex items-center justify-between gap-2 text-[13px] font-medium transition-colors cursor-pointer ${
+              activeRightPanel === 'none' || activeRightPanel === 'analytics'
+                ? 'bg-[color-mix(in_srgb,var(--background)_10%,transparent)] text-[var(--accent)]'
+                : 'text-[color-mix(in_srgb,var(--background)_72%,transparent)] hover:text-[var(--background)] hover:bg-[color-mix(in_srgb,var(--background)_6%,transparent)]'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Network size={15} strokeWidth={1.8} aria-hidden="true" />
+              <span>Network</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onToggleCases();
+              onCloseMobile();
+            }}
+            aria-pressed={activeRightPanel === 'cases'}
+            className={`w-full h-10 px-3 rounded-[11px] flex items-center justify-between gap-2 text-[13px] font-medium transition-colors cursor-pointer ${
+              activeRightPanel === 'cases'
+                ? 'bg-[color-mix(in_srgb,var(--background)_10%,transparent)] text-[var(--accent)]'
+                : 'text-[color-mix(in_srgb,var(--background)_72%,transparent)] hover:text-[var(--background)] hover:bg-[color-mix(in_srgb,var(--background)_6%,transparent)]'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <FolderOpen size={15} strokeWidth={1.8} aria-hidden="true" />
+              <span>Cases</span>
+            </span>
+            <span className="font-numeric text-[11.5px] opacity-75">{casesCount}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onToggleFindings();
+              onCloseMobile();
+            }}
+            aria-pressed={activeRightPanel === 'findings'}
+            className={`w-full h-10 px-3 rounded-[11px] flex items-center justify-between gap-2 text-[13px] font-medium transition-colors cursor-pointer ${
+              activeRightPanel === 'findings'
+                ? 'bg-[color-mix(in_srgb,var(--background)_10%,transparent)] text-[var(--accent)]'
+                : 'text-[color-mix(in_srgb,var(--background)_72%,transparent)] hover:text-[var(--background)] hover:bg-[color-mix(in_srgb,var(--background)_6%,transparent)]'
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Flag size={15} strokeWidth={1.8} aria-hidden="true" />
+              <span>Findings</span>
+            </span>
+            <span className="font-numeric text-[11.5px] opacity-75">{findingsCount}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onOpenTools();
+              onCloseMobile();
+            }}
+            className="w-full h-10 px-3 rounded-[11px] flex items-center gap-2.5 text-[13px] font-medium text-[color-mix(in_srgb,var(--background)_72%,transparent)] hover:text-[var(--background)] hover:bg-[color-mix(in_srgb,var(--background)_6%,transparent)] transition-colors cursor-pointer"
+          >
+            <SlidersHorizontal size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span>Admin & Tools</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!hasActiveCase}
+            onClick={() => {
+              onOpenReport();
+              onCloseMobile();
+            }}
+            className="w-full h-10 px-3 rounded-[11px] flex items-center gap-2.5 text-[13px] font-medium text-[color-mix(in_srgb,var(--background)_72%,transparent)] hover:text-[var(--background)] hover:bg-[color-mix(in_srgb,var(--background)_6%,transparent)] disabled:opacity-40 transition-colors cursor-pointer"
+          >
+            <FileText size={15} strokeWidth={1.8} aria-hidden="true" />
+            <span>HTML Report</span>
+          </button>
+        </nav>
+      </div>
+
+      {/* Bottom Primary Investigation Card & Sign Out */}
+      <div className="space-y-4">
+        <div className="rounded-[16px] bg-[var(--primary)] text-[var(--text)] p-3.5">
+          <div className="font-display text-[14px] font-bold leading-snug">
+            Launch a fresh trace
+          </div>
+          <p className="text-[11.5px] opacity-85 mt-1 leading-snug">
+            Trace a wallet, tx hash, or inspect the 2,000+ wallet demo plane.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              onOpenNewCase();
+              onCloseMobile();
+            }}
+            className="mt-3 w-full h-8 rounded-[9px] bg-[var(--text)] text-[var(--background)] text-[12px] font-semibold inline-flex items-center justify-center gap-1.5 hover:opacity-90 transition-opacity cursor-pointer"
+          >
+            <Plus size={14} strokeWidth={2.1} aria-hidden="true" />
+            <span>New Case</span>
+          </button>
+        </div>
+
+        <div className="pt-2 border-t border-[color-mix(in_srgb,var(--background)_12%,transparent)] space-y-1">
+          <div className="px-2 py-1 flex items-center justify-between text-[12px] text-[color-mix(in_srgb,var(--background)_68%,transparent)]">
+            <span className="truncate font-medium">{user.username}</span>
+            <span className="text-[10.5px] uppercase tracking-wider opacity-75">{user.role}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onSignOut}
+            aria-label="Sign out"
+            className="w-full h-9 px-2.5 rounded-[10px] flex items-center gap-2.5 text-[12.5px] font-medium text-[color-mix(in_srgb,var(--background)_76%,transparent)] hover:text-[var(--background)] hover:bg-[color-mix(in_srgb,var(--background)_8%,transparent)] transition-colors cursor-pointer"
+          >
+            <LogOut size={14} strokeWidth={1.8} aria-hidden="true" />
+            <span>Sign Out</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  return (
+    <>
+      {/* Desktop Permanent Left Rail */}
+      <aside
+        aria-label="Primary sidebar"
+        className="hidden lg:block shrink-0 h-full overflow-hidden"
+      >
+        {navContent}
+      </aside>
+
+      {/* Mobile Slide-Over Drawer */}
+      {mobileOpen && (
+        <div className="lg:hidden fixed inset-0 z-50 flex">
+          <div
+            className="fixed inset-0 bg-[var(--text)]/45 backdrop-blur-[1px]"
+            onClick={onCloseMobile}
+            aria-hidden="true"
+          />
+          <aside className="relative z-10 h-full shadow-2xl">{navContent}</aside>
+        </div>
+      )}
+    </>
+  );
+}
+````
+
+## File: new-ui/src/engine/projection3d.ts
+````typescript
+import type { NodeRole } from '../types/forensics';
+
+export interface Camera3DPose {
+  pitch: number; // Radians: 0 = flat 2D top-down, ~0.95 = tilted 3D plane
+  yaw: number;   // Radians: horizontal rotation around plane vertical axis
+  focalLength: number; // Perspective focal distance in world units
+}
+
+export interface ProjectedPoint {
+  sx: number;
+  sy: number;
+  depth: number;
+  scale: number;
+  rx: number;
+  ry: number;
+  rz: number;
+}
+
+/**
+ * Computes meaningful 3D vertical elevation above the reference plane (z = 0)
+ * so large multi-hop blockchain graphs separate cleanly across spatial strata
+ * rather than collapsing into a flat 2D pancake.
+ */
+export function computeNodePlaneElevation(
+  hop: number,
+  maxHop: number,
+  role: NodeRole,
+  isCluster: boolean
+): number {
+  const safeMax = Math.max(1, maxHop);
+  const normalizedInverseHop = Math.max(0, (safeMax - hop) / safeMax);
+  const hopElevation = 24 + normalizedInverseHop * 196;
+  const roleLift =
+    role === 'origin'
+      ? 36
+      : role === 'exit' || role === 'boundary'
+      ? 28
+      : isCluster
+      ? 14
+      : 0;
+  return hopElevation + roleLift;
+}
+
+/**
+ * Projects a 3D world point (wx, wy, wz) through camera yaw + pitch + perspective,
+ * then maps into screen space centered at (halfW + panX, halfH + panY) with zoom.
+ *
+ * When pitch === 0 and yaw === 0 and wz === 0 (2D flat mode),
+ * this reduces identically to standard 2D ortho:
+ *   sx = halfW + panX + wx * zoom
+ *   sy = halfH + panY + wy * zoom
+ *   scale = 1
+ */
+export function projectWorldPoint(
+  wx: number,
+  wy: number,
+  wz: number,
+  pose: Camera3DPose,
+  halfW: number,
+  halfH: number,
+  panX: number,
+  panY: number,
+  zoom: number
+): ProjectedPoint {
+  const cosY = Math.cos(pose.yaw);
+  const sinY = Math.sin(pose.yaw);
+  const cosP = Math.cos(pose.pitch);
+  const sinP = Math.sin(pose.pitch);
+
+  // Rotate around Z (plane yaw)
+  const rx = wx * cosY - wy * sinY;
+  const ry0 = wx * sinY + wy * cosY;
+
+  // Tilt around X (pitch = 0 -> top-down; pitch = PI/2 -> edge-on horizon)
+  // Camera looks from +depth toward origin; positive wz lifts node "up" in screen -Y
+  const ry = ry0 * cosP - wz * sinP;
+  const depth = ry0 * sinP + wz * cosP;
+
+  // Perspective foreshortening only active when pitch > 0.001
+  const focal = Math.max(400, pose.focalLength);
+  const persp =
+    Math.abs(pose.pitch) < 0.001
+      ? 1
+      : focal / Math.max(180, focal - depth);
+
+  const sx = halfW + panX + rx * persp * zoom;
+  const sy = halfH + panY + ry * persp * zoom;
+
+  return {
+    sx,
+    sy,
+    depth,
+    scale: persp,
+    rx,
+    ry,
+    rz: depth,
+  };
+}
+````
+
+## File: new-ui/src/utils/formatters.ts
+````typescript
+import type { CaseResult, CaseStatus } from '../types/forensics';
+
+export function formatRawAmount(
+  rawValue: string | number | bigint,
+  decimals: number,
+  asset?: string,
+  maxFractionDigits = 4
+): string {
+  const safeDecimals = Math.max(0, Math.min(36, Math.floor(decimals || 0)));
+  let rawBig: bigint;
+  try {
+    if (typeof rawValue === 'bigint') {
+      rawBig = rawValue;
+    } else if (typeof rawValue === 'number') {
+      rawBig = BigInt(Math.trunc(rawValue));
+    } else {
+      const cleaned = String(rawValue ?? '0').trim();
+      if (!/^-?\d+$/.test(cleaned)) {
+        return asset ? `${rawValue} ${asset}` : String(rawValue);
+      }
+      rawBig = BigInt(cleaned);
+    }
+  } catch {
+    return asset ? `${rawValue} ${asset}` : String(rawValue);
+  }
+
+  const negative = rawBig < 0n;
+  const abs = negative ? -rawBig : rawBig;
+  const divisor = 10n ** BigInt(safeDecimals);
+  const whole = abs / divisor;
+  const frac = abs % divisor;
+
+  const wholeFormatted = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+  let fracStr = '';
+  if (safeDecimals > 0 && frac > 0n) {
+    const padded = frac.toString().padStart(safeDecimals, '0');
+    const sliced = padded.slice(0, maxFractionDigits).replace(/0+$/, '');
+    if (sliced.length > 0) {
+      fracStr = `.${sliced}`;
+    }
+  }
+
+  const sign = negative ? '-' : '';
+  const numStr = `${sign}${wholeFormatted}${fracStr}`;
+  const assetLabel = asset && asset.length > 14 ? truncateHex(asset, 6, 4) : asset;
+  return assetLabel ? `${numStr} ${assetLabel}` : numStr;
+}
+
+export function truncateHex(value: string, head = 6, tail = 4): string {
+  if (!value) return '';
+  if (value.length <= head + tail + 3) return value;
+  return `${value.slice(0, head)}…${value.slice(-tail)}`;
+}
+
+export function isTransactionHash(input: string): boolean {
+  const trimmed = input.trim();
+  if (/^0x[a-fA-F0-9]{64}$/.test(trimmed)) return true;
+  // TRON / non-0x 64-char hex txid
+  if (/^[a-fA-F0-9]{64}$/.test(trimmed)) return true;
+  return false;
+}
+
+export function formatUtcTimestamp(unixSeconds: number): string {
+  if (!unixSeconds || !Number.isFinite(unixSeconds)) return 'Unknown';
+  const ms = unixSeconds > 1e12 ? unixSeconds : unixSeconds * 1000;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return 'Unknown';
+  return d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+export function formatCoverageLabel(coverage: CaseResult['coverage']): string {
+  return coverage === 'complete_within_scope'
+    ? 'Complete within scope'
+    : 'Partial coverage';
+}
+
+export function formatStatusLabel(status: CaseStatus): string {
+  switch (status) {
+    case 'queued':
+      return 'Queued';
+    case 'running':
+      return 'Running';
+    case 'partial':
+      return 'Partial';
+    case 'completed':
+      return 'Completed';
+    case 'failed':
+      return 'Failed';
+    case 'cancelled':
+      return 'Cancelled';
+    default:
+      return status;
+  }
+}
+
+export interface DerivedKpis {
+  tracedPrincipal: string;
+  walletsExamined: number;
+  observedTransfers: number;
+  exitsCount: number;
+  boundariesCount: number;
+  coverageText: string;
+}
+
+export function deriveCaseKpis(result: CaseResult | null | undefined): DerivedKpis {
+  if (!result) {
+    return {
+      tracedPrincipal: '—',
+      walletsExamined: 0,
+      observedTransfers: 0,
+      exitsCount: 0,
+      boundariesCount: 0,
+      coverageText: 'No trace data',
+    };
+  }
+  return {
+    tracedPrincipal: formatRawAmount(result.principal_raw, result.decimals, result.chain ? result.asset : result.asset),
+    walletsExamined: result.nodes.length,
+    observedTransfers: result.edges.length,
+    exitsCount: result.exits.length,
+    boundariesCount: result.boundaries.length,
+    coverageText: formatCoverageLabel(result.coverage),
+  };
+}
+````
+
 ## File: new-ui/src/utils/mapTraceToGraph.ts
 ````typescript
 export type NodeType = 'FRAUD_ORIGIN' | 'EXCHANGE_EXIT' | 'MIXER' | 'PEEL_CHAIN' | 'INTERMEDIATE';
@@ -3909,86 +4288,6 @@ export function mapTraceToGraph(result?: TraceResult | null): MappedTraceGraph {
 
   return {nodes: mappedNodes, edges: mappedEdges, minHop, maxHop};
 }
-````
-
-## File: new-ui/src/index.css
-````css
-@import "tailwindcss";
-
-@layer base {
-  :root {
-    --bg-ink: #131114;
-    --bg-panel: #1C1A1E;
-    --text-ivory: #EDE8DE;
-    --accent-brass: #B8935F;
-    --risk-oxblood: #8C3B3B;
-    --risk-amber: #B8935F;
-    --risk-emerald: #3B6B54;
-  }
-
-  body {
-    background-color: #131114;
-    color: #EDE8DE;
-    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-  }
-
-  h1, h2, h3, .font-serif-editorial {
-    font-family: 'Fraunces', Georgia, serif;
-    font-optical-sizing: auto;
-  }
-}
-
-/* Subtle glass / metallic precision instrument panel treatment */
-.panel-dossier {
-  background-color: #1C1A1E;
-  position: relative;
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04), inset 0 0 0 1px rgba(255, 255, 255, 0.02);
-  border: 1px solid rgba(184, 147, 95, 0.12);
-}
-
-.panel-dossier-subtle {
-  background-color: #18161A;
-  position: relative;
-  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.04);
-}
-
-/* Precision ruler / crosshair guides for evidence room feel */
-.evidence-grid {
-  background-image: 
-    radial-gradient(circle at 1px 1px, rgba(184, 147, 95, 0.06) 1px, transparent 0);
-  background-size: 28px 28px;
-}
-
-/* Smooth custom scrollbar for dossier tables and details */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-::-webkit-scrollbar-track {
-  background: #131114;
-}
-::-webkit-scrollbar-thumb {
-  background: #2A272D;
-  border-radius: 3px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #3A363E;
-}
-````
-
-## File: new-ui/src/main.tsx
-````typescript
-import {StrictMode} from 'react';
-import {createRoot} from 'react-dom/client';
-import App from './App.tsx';
-import './index.css';
-
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
 ````
 
 ## File: new-ui/src/vite-env.d.ts
@@ -6701,503 +7000,180 @@ websockets==17.4 \
 }
 ````
 
-## File: backend/investigation/api.py
+## File: backend/investigation/tests/test_backend_gaps.py
 ````python
-import hashlib
-import os
-import secrets
-import time
-import uuid
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field
-from sqlalchemy import select, delete
-from backend.investigation.store import Session, Case, Evidence, Export, Label, AuditEvent, User, LoginSession, LoginAttempt, TraceWork, canonical, digest, audit
-from backend.investigation.auth import current_user, permitted, verify_password, token_digest, password_hash
-from backend.investigation.models import CreateCase, Credentials
-from backend.investigation.engine import VERSION
+import pytest
+from fastapi.testclient import TestClient
+from backend.investigation.application import app
+from backend.investigation.providers import EVMProvider, Unavailable
+from backend.investigation.store import Session, User
+from backend.investigation.auth import password_hash
 
-router = APIRouter(prefix='/api/v1')
-DUMMY_HASH = password_hash('not-a-valid-password')
 
-class RetentionInput(BaseModel):
-    hold: bool
-    reason: str = Field(min_length=15, max_length=2000)
+def test_erc20_invalid_decimals_guarded():
+    provider = EVMProvider('ETH', capture=lambda _: 'ev-1')
+    tx_hash = '0x' + '1' * 64
+    tx = {
+        'hash': tx_hash,
+        'from': '0x' + 'a' * 40,
+        'to': '0x' + 'b' * 40,
+        'value': '0x0',
+        'blockNumber': '0x10',
+        'transactionIndex': '0x0',
+    }
+    receipt = {
+        'transactionHash': tx_hash,
+        'blockHash': '0x' + '2' * 64,
+        'status': '0x1',
+        'blockNumber': '0x10',
+        'transactionIndex': '0x0',
+        'logs': [
+            {
+                'address': '0x' + 'c' * 40,
+                'topics': [
+                    '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+                    '0x' + '0' * 24 + 'a' * 40,
+                    '0x' + '0' * 24 + 'b' * 40,
+                ],
+                'data': '0x64',
+                'logIndex': '0x0',
+            }
+        ],
+    }
 
-@router.post('/cases/{case_id}/retention')
-def retention(case_id: str, payload: RetentionInput, user=Depends(current_user)):
-    from backend.investigation.store import RetentionControl
-    if user.role != 'ADMIN':
-        raise HTTPException(403, 'Administrator required')
-    with Session() as db:
-        permitted(db, case_id, user)
-        db.merge(RetentionControl(case_id=case_id, hold=int(payload.hold), reason=payload.reason))
-        audit(db, case_id, user.username, 'retention_reviewed', payload.model_dump())
-        db.commit()
-    return payload.model_dump()
+    def fake_rpc(method, params):
+        if method == 'eth_chainId':
+            return '0x1', 'ev-cid'
+        if method == 'eth_blockNumber':
+            return '0x100', 'ev-head'
+        if method == 'eth_getTransactionByHash':
+            return tx, 'ev-tx'
+        if method == 'eth_getTransactionReceipt':
+            return receipt, 'ev-rc'
+        if method in ('eth_getBlockByNumber', 'eth_getBlockByHash'):
+            return {'timestamp': '0x65000000'}, 'ev-blk'
+        if method == 'eth_call':
+            return '0x', 'ev-dec'
+        raise AssertionError(method)
 
-class PurgeInput(BaseModel):
-    confirm_case_id: str
-    reason: str = Field(min_length=15, max_length=2000)
-    dry_run: bool = True
+    provider.rpc = fake_rpc
+    events = provider.events(tx_hash)
+    assert len(events) == 1
+    assert any('decimal metadata unavailable' in r for r in provider.reasons)
 
-@router.post('/cases/{case_id}/purge')
-def purge(case_id: str, payload: PurgeInput, user=Depends(current_user)):
-    from backend.investigation.store import RetentionControl, Watch, Alert, CaseReview
-    if user.role != 'ADMIN' or payload.confirm_case_id != case_id:
-        raise HTTPException(403, 'Administrator and exact case confirmation required')
-    with Session() as db:
-        case=permitted(db, case_id, user)
-        control=db.get(RetentionControl, case_id)
-        if not control or control.hold or case.status in ('queued','running'):
-            raise HTTPException(409, 'Case is held by default or still running; explicit retention review required')
-        counts={table.__tablename__:len(db.scalars(select(table).where(table.case_id==case_id)).all())
-                for table in (Evidence, Export, AuditEvent)}
-        if not payload.dry_run:
-            for table in (Evidence, Export, AuditEvent, RetentionControl, Watch, Alert, CaseReview, TraceWork):
-                db.execute(delete(table).where(table.case_id==case_id))
-            db.delete(case)
-        audit(db, 'system', user.username, 'purge_preview' if payload.dry_run else 'case_purged',
-              {'case_id':case_id,'reason':payload.reason,'counts':counts,'backup_erasure':'separate operator responsibility'})
-        db.commit()
-        return {'dry_run':payload.dry_run,'counts':counts,'backups_deleted':False}
+    provider2 = EVMProvider('ETH', capture=lambda _: 'ev-2')
+    provider2.focus_asset = '0x' + 'c' * 40
+    provider2.rpc = fake_rpc
+    with pytest.raises(Unavailable):
+        provider2.events(tx_hash)
 
-def csrf(token):
-    return hashlib.sha256(('csrf:'+token).encode()).hexdigest()
 
-def public_case(case):
-    from sqlalchemy.orm import object_session
-    db = object_session(case)
-    work = db.get(TraceWork, case.id) if db else None
-    progress = {k: work.payload.get(k) for k in ('phase', 'slices', 'saved_responses', 'updated', 'paused_for_budget', 'retry_at')} if work else None
-    if progress:
-        frontier=work.payload.get('frontier') or {}
-        progress['interrupted_address']=(frontier.get('active_scan') or [None])[0]
-    return {'id': case.id, 'owner': case.owner, 'reference': case.reference, 'mode': case.mode,
-            'request': case.request, 'status': case.status, 'result': case.result, 'error': case.error,
-            'created': case.created, 'attempts': case.attempts, 'progress': progress}
+def test_starter_registry_seed_and_pdf_report():
+    with TestClient(app) as client:
+        with Session() as db:
+            if not db.get(User, 'admin_gaps'):
+                db.add(User(username='admin_gaps', password_hash=password_hash('very-strong-password-123'), role='ADMIN', disabled=0))
+                db.commit()
 
-@router.post('/cases/{case_id}/resume')
-def resume(case_id: str, user=Depends(current_user)):
-    from backend.investigation.worker import slice_allowance
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        work = db.get(TraceWork, case_id)
-        if case.status != 'partial' or not work or not work.payload.get('paused_for_budget'):
-            raise HTTPException(409, 'This case has no paused automatic-continuation checkpoint')
-        if work.payload['version'] != VERSION or work.payload['request_sha256'] != digest(case.request):
-            raise HTTPException(409, 'Checkpoint version or request changed; start a new investigation')
-        if len(db.scalars(select(Case).where(Case.owner == case.owner, Case.status.in_(['queued','running']))).all()) >= 3:
-            raise HTTPException(429, 'At most three active cases per user')
-        work.payload = {**work.payload, 'slice_limit': work.payload['slices'] + slice_allowance(),
-                        'paused_for_budget': False, 'phase': 'continuing automatically', 'updated': time.time()}
-        case.status, case.error, case.attempts = 'queued', None, 0
-        audit(db, case_id, user.username, 'continuation_requested', {'run_id':work.payload['run_id'], 'slice_limit':work.payload['slice_limit']})
-        db.commit()
-        return public_case(case)
+        login = client.post('/api/v1/auth/login', json={'username': 'admin_gaps', 'password': 'very-strong-password-123'})
+        assert login.status_code == 200
+        csrf = login.json()['csrf']
 
-@router.post('/cases/{case_id}/rerun', status_code=201)
-def rerun(case_id: str, user=Depends(current_user)):
-    with Session() as db:
-        original = permitted(db, case_id, user)
-        if original.status in ('queued','running'):
-            raise HTTPException(409, 'This investigation is already running')
-        if len(db.scalars(select(Case).where(Case.owner == user.username, Case.status.in_(['queued','running']))).all()) >= 3:
-            raise HTTPException(429, 'At most three active cases per user')
-        # Copy the trusted persisted request, never accept a client-supplied
-        # principal cap or protocol proof through this convenience endpoint.
-        request = {**original.request, 'rerun_of': original.id}
-        request.pop('monitor_parent', None)
-        case = Case(id=str(uuid.uuid4()), owner=user.username, reference=original.reference,
-                    mode=original.mode, request=request)
-        db.add(case)
-        audit(db, case.id, user.username, 'fresh_run_requested',
-              {'previous_case_id': original.id, 'previous_result_sha256':digest(original.result), 'request':request})
-        db.commit()
-        return public_case(case)
+        seed = client.post('/api/v1/registry/seed-starter', headers={'X-CSRF-Token': csrf})
+        assert seed.status_code == 200
+        assert 'ETH:0xd90e2f925da726b50c4ed8d0fb90ad053324f31b' in seed.json()['seeded']
 
-@router.post('/auth/login')
-def login(credentials: Credentials, request: Request, response: Response):
-    key = digest({'username': credentials.username})
-    ip_key = digest({'ip': request.client.host if request.client else ''})
-    with Session() as db:
-        db.execute(delete(LoginAttempt).where(LoginAttempt.timestamp < time.time()-900))
-        count = len(db.scalars(select(LoginAttempt).where(LoginAttempt.key == key)).all())
-        ip_count = len(db.scalars(select(LoginAttempt).where(LoginAttempt.key == ip_key)).all())
-        if count >= 10 or ip_count >= 30:
-            raise HTTPException(429, 'Too many login attempts; retry in 15 minutes')
-        db.add(LoginAttempt(key=key))
-        db.add(LoginAttempt(key=ip_key))
-        db.commit()
-        user = db.get(User, credentials.username)
-        valid = verify_password(credentials.password, user.password_hash if user else DUMMY_HASH)
-        if not valid or not user or user.disabled:
-            raise HTTPException(401, 'Invalid credentials')
-        token = secrets.token_urlsafe(48)
-        db.add(LoginSession(token_hash=token_digest(token), username=user.username, expires=time.time()+28800))
-        db.execute(delete(LoginSession).where(LoginSession.expires < time.time()))
-        audit(db, 'system', user.username, 'login', {})
-        db.commit()
-        response.set_cookie('tracex_session', token, httponly=True, secure=os.getenv('COOKIE_SECURE', 'true') == 'true',
-                            samesite='strict', max_age=28800, path='/')
-        return {'username': user.username, 'role': user.role, 'csrf': csrf(token)}
+        reg = client.get('/api/v1/registry')
+        assert reg.status_code == 200
+        assert any(r['address'] == '0xd90e2f925da726b50c4ed8d0fb90ad053324f31b' for r in reg.json())
 
-@router.get('/auth/me')
-def me(request: Request, user=Depends(current_user)):
-    from backend.investigation.auth import development_access, DEV_CSRF
-    if development_access(request):
-        return {'username': user.username, 'role': user.role, 'csrf': DEV_CSRF, 'development_mode': True}
-    return {'username': user.username, 'role': user.role, 'csrf': csrf(request.cookies['tracex_session'])}
-
-@router.post('/auth/logout')
-def logout(request: Request, response: Response, user=Depends(current_user)):
-    from backend.investigation.auth import development_access
-    if development_access(request):
-        return {'status': 'development_mode', 'detail': 'Disable TRACEX_DEV_AUTH_BYPASS to restore login'}
-    with Session() as db:
-        db.execute(delete(LoginSession).where(LoginSession.token_hash == token_digest(request.cookies['tracex_session'])))
-        audit(db, 'system', user.username, 'logout', {})
-        db.commit()
-    response.delete_cookie('tracex_session', path='/')
-    return {'status': 'logged_out'}
-
-@router.post('/cases', status_code=201)
-def create_case(payload: CreateCase, user=Depends(current_user)):
-    if payload.mode == 'DEMONSTRATION' and payload.chain != 'ETH':
-        raise HTTPException(422, 'The explicit demonstration fixture uses ETH only')
-    with Session() as db:
-        if len(db.scalars(select(Case).where(Case.owner == user.username, Case.status.in_(['queued', 'running']))).all()) >= 3:
-            raise HTTPException(429, 'At most three queued/running investigations per user')
-        case = Case(id=str(uuid.uuid4()), owner=user.username, reference=payload.reference.strip(),
-                    mode=payload.mode, request=payload.model_dump(), status='queued')
-        db.add(case)
-        audit(db, case.id, user.username, 'case_created', {'request': payload.model_dump(), 'software': VERSION})
-        db.commit()
-        return public_case(case)
-
-@router.get('/cases')
-def list_cases(user=Depends(current_user), limit: int = 50):
-    if not 1 <= limit <= 200:
-        raise HTTPException(422, 'Limit must be 1–200')
-    with Session() as db:
-        query = select(Case).order_by(Case.created.desc()).limit(limit)
-        if user.role not in ('ADMIN', 'SUPERVISOR'):
-            query = query.where(Case.owner == user.username)
-        return [public_case(c) for c in db.scalars(query)]
-
-@router.get('/cases/{case_id}')
-def get_case(case_id: str, user=Depends(current_user)):
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        should_run = bool(
-            os.getenv('VERCEL')
-            and case.status == 'queued'
-            and (case.lease_until or 0) <= time.time()
-            and (case.attempts or 0) < 3
+        created = client.post(
+            '/api/v1/cases',
+            headers={'X-CSRF-Token': csrf},
+            json={
+                'reference': 'PDF-TEST-001',
+                'mode': 'DEMONSTRATION',
+                'chain': 'ETH',
+                'tx_hash': '0x' + '0' * 64,
+                'event_index': -1,
+                'max_hops': 2,
+                'max_nodes': 10,
+                'max_pages': 1,
+            },
         )
-    if should_run:
+        assert created.status_code == 201
+        case_id = created.json()['id']
+
         from backend.investigation.worker import run_one
-        try:
-            run_one()
-        except Exception:
-            pass
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        audit(db, case_id, user.username, 'case_viewed', {})
-        db.commit()
-        return public_case(case)
+        assert run_one() is True
 
-@router.post('/cases/{case_id}/cancel')
-def cancel(case_id: str, user=Depends(current_user)):
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if case.status not in ('queued', 'running'):
-            raise HTTPException(409, 'Case is not running')
-        case.status, case.lease_token = 'cancelled', None
-        audit(db, case_id, user.username, 'cancelled', {})
-        db.commit()
-        return public_case(case)
+        pdf_resp = client.get(f'/api/v1/cases/{case_id}/report.pdf')
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.headers['content-type'] == 'application/pdf'
+        pdf = pdf_resp.content
+        assert pdf.startswith(b'%PDF-1.4')
+        for forbidden in (b'/JavaScript', b'/JS', b'/Launch', b'/OpenAction', b'/AA', b'/AcroForm'):
+            assert forbidden not in pdf
+        for expected in (
+            b'1. Administrative and Case Identification',
+            b'2. Scope, Methodology, and Attribution Model',
+            b'3. Investigation Coverage and Explicit Limitations',
+            b'4. Reached Service Endpoints and Protocol Boundaries',
+            b'5. Deterministic Pattern Observations',
+            b'6. Chronological Multi-Hop Transfer Ledger',
+            b'7. Evidence Integrity and Verification Procedure',
+            b'Appendix A: Draft Electronic Evidence Certificate',
+            b'Part A',
+            b'Part B',
+            b'Legal Review: PENDING',
+            b'NCRP / SAHYOG Integration: NOT CONNECTED',
+            b'None established in this scope',
+            b'Page 1 of ',
+        ):
+            assert expected in pdf
 
-class Annotation(BaseModel):
-    text: str = Field(min_length=1, max_length=4000)
-    classification: str = Field(pattern='^(observation|inference|exchange_confirmed_identity)$')
-    evidence_ids: list[str] = Field(default_factory=list, max_length=30)
+        html_resp = client.get(f'/api/v1/cases/{case_id}/report')
+        assert html_resp.status_code == 200
+        assert 'Appendix A: Draft Electronic Evidence Certificate' in html_resp.text
+        assert '7. Evidence Integrity and Verification Procedure' in html_resp.text
+        assert 'None established in this scope' in html_resp.text
 
-@router.post('/cases/{case_id}/annotations')
-def annotate(case_id: str, payload: Annotation, user=Depends(current_user)):
-    with Session() as db:
-        permitted(db, case_id, user)
-        for eid in payload.evidence_ids:
-            evidence = db.get(Evidence, eid)
-            if not evidence or evidence.case_id != case_id:
-                raise HTTPException(422, 'Evidence must belong to this case')
-        if payload.classification == 'exchange_confirmed_identity':
-            if user.role not in ('ADMIN','SUPERVISOR') or not payload.evidence_ids:
-                raise HTTPException(422, 'Exchange identity confirmation requires supervisor review and supporting evidence')
-            if not any(db.get(Evidence,eid).content.get('kind') == 'exchange_response' for eid in payload.evidence_ids):
-                raise HTTPException(422, 'Attach the exchange response; chain receipts alone do not establish customer identity')
-        audit(db, case_id, user.username, 'annotation', payload.model_dump())
-        db.commit()
-    return {'status': 'recorded'}
+        # Also verify partial INVESTIGATION case renders cleanly
+        from backend.investigation.store import Case
+        with Session() as db:
+            pcase = Case(
+                owner='admin_gaps',
+                reference='PARTIAL-RPT-001',
+                mode='INVESTIGATION',
+                request={'chain': 'ETH', 'tx_hash': '0x' + '2' * 64, 'max_hops': 5, 'max_nodes': 100, 'max_pages': 5},
+                status='partial',
+                result={
+                    'version': 'tracex-investigation-3.2',
+                    'chain': 'ETH',
+                    'asset': 'native',
+                    'principal_raw': '1000000000000000000',
+                    'decimals': 18,
+                    'coverage': 'partial',
+                    'limitations': ['Page budget reached'],
+                    'incident': {'tx_hash': '0x' + '2' * 64, 'event_index': -1},
+                    'nodes': ['0x' + 'a' * 40],
+                    'edges': [],
+                    'exits': [],
+                    'boundaries': [],
+                    'findings': [],
+                    'stopped_branches': [],
+                    'attribution_method': 'tracked_funds_first_upper_bound',
+                    'attribution_explanation': 'Partial test.',
+                },
+            )
+            db.add(pcase)
+            db.commit()
+            pid = pcase.id
 
-@router.get('/cases/{case_id}/audit')
-def audit_events(case_id: str, user=Depends(current_user)):
-    with Session() as db:
-        permitted(db, case_id, user)
-        return [{'id': a.id, 'actor': a.actor, 'action': a.action, 'timestamp': a.timestamp,
-                 'details': a.details, 'sha256': a.content_hash}
-                for a in db.scalars(select(AuditEvent).where(AuditEvent.case_id == case_id).order_by(AuditEvent.timestamp))]
-
-@router.get('/cases/{case_id}/evidence/{evidence_id}')
-def evidence(case_id: str, evidence_id: str, user=Depends(current_user)):
-    with Session() as db:
-        permitted(db, case_id, user)
-        record = db.get(Evidence, evidence_id)
-        if not record or record.case_id != case_id:
-            raise HTTPException(404, 'Evidence not found')
-        audit(db, case_id, user.username, 'evidence_viewed', {'evidence_id': evidence_id})
-        db.commit()
-        return {'id': record.id, 'content': record.content, 'captured': record.captured}
-
-@router.post('/cases/{case_id}/evidence/export')
-def export(case_id: str, user=Depends(current_user)):
-    from backend.investigation.store import CaseReview, Alert, Watch
-    from backend.investigation.discovery import discovery
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if case.status in ('queued', 'running'):
-            raise HTTPException(409, 'Export requires a terminal investigation state')
-        export_id = str(uuid.uuid4())
-        audit(db, case_id, user.username, 'export_created', {'export_id': export_id, 'mode': case.mode})
-        db.flush()
-        evidence_rows = db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.id)).all()
-        audit_rows = db.scalars(select(AuditEvent).where(AuditEvent.case_id == case_id).order_by(AuditEvent.timestamp)).all()
-        for e in evidence_rows:
-            if digest(e.content) != e.id:
-                raise HTTPException(409, 'Preserved evidence integrity mismatch; export refused')
-        for a in audit_rows:
-            expected={'case_id':a.case_id,'actor':a.actor,'action':a.action,'details':a.details,'timestamp':a.timestamp}
-            if digest(expected) != a.content_hash:
-                raise HTTPException(409, 'Audit record integrity mismatch; export refused')
-        files = {'investigation.json': canonical(public_case(case)),
-                 'discovery.json':canonical(discovery(case.result) if case.result else None),
-                 'reviews.json':canonical([{'actor':r.actor,'decision':r.decision,'note':r.note,'result_sha256':r.result_sha256,'created':r.created} for r in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id))]),
-                 'alerts.json':canonical([{'id':a.id,'kind':a.kind,'payload':a.payload,'created':a.created,'acknowledged_by':a.acknowledged_by} for a in db.scalars(select(Alert).where(Alert.case_id==case_id))]),
-                 'evidence.json': canonical([{'id': e.id, 'content': e.content} for e in evidence_rows]),
-                 'audit.json': canonical([{'actor': a.actor, 'action': a.action, 'timestamp': a.timestamp,
-                                          'details': a.details, 'sha256': a.content_hash} for a in audit_rows]),
-                 'readme.txt': f'Mode: {case.mode}\nSoftware: {VERSION}\nIntegrity hashes do not establish truth, ownership, admissibility, or official certification. Attribution is an investigative hypothesis. Legal review pending.\n'}
-        manifest = {'export_id': export_id, 'case_id': case_id, 'mode': case.mode, 'software': VERSION,
-                    'created_at': time.time(), 'files': {name: {'sha256': hashlib.sha256(content.encode()).hexdigest(),
-                    'bytes': len(content.encode())} for name, content in files.items()}}
-        bundle = {'manifest': manifest, 'manifest_sha256': digest(manifest), 'files': files}
-        db.add(Export(id=export_id, case_id=case_id, manifest=manifest, bundle=bundle))
-        db.commit()
-        return bundle
-
-class VerifyPayload(BaseModel):
-    export_id: str
-    files: dict[str, str]
-    manifest: dict
-
-@router.post('/cases/{case_id}/evidence/verify')
-def verify(case_id: str, payload: VerifyPayload, user=Depends(current_user)):
-    with Session() as db:
-        permitted(db, case_id, user)
-        saved = db.get(Export, payload.export_id)
-        if not saved or saved.case_id != case_id:
-            raise HTTPException(404, 'Trusted export manifest not found')
-        expected = saved.manifest['files']
-        errors = []
-        if payload.manifest != saved.manifest:
-            errors.append('Manifest differs from server-retained original')
-        if set(payload.files) != set(expected):
-            errors.append('Missing or unexpected files')
-        for name, definition in expected.items():
-            content = payload.files.get(name)
-            if content is None or len(content.encode()) != definition['bytes'] or hashlib.sha256(content.encode()).hexdigest() != definition['sha256']:
-                errors.append(f'Integrity mismatch: {name}')
-        audit(db, case_id, user.username, 'export_verified', {'export_id': payload.export_id, 'errors': errors})
-        db.commit()
-        return {'valid': not errors, 'errors': errors, 'scope': 'Byte integrity against server-retained manifest, not factual/legal authenticity'}
-
-class Chat(BaseModel):
-    message: str = Field(min_length=1, max_length=2000)
-
-@router.post('/cases/{case_id}/copilot/chat')
-def chat(case_id: str, payload: Chat, user=Depends(current_user)):
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        result = case.result or {}
-        audit(db, case_id, user.username, 'assistant_query', {'message': payload.message, 'software': VERSION})
-        db.commit()
-        return {'mode': case.mode, 'engine': 'deterministic_evidence_summary', 'is_llm': False,
-                'reply': f"Case {case.reference}: {case.status}. {len(result.get('edges', []))} observed/simulated events. This summary does not determine guilt or customer identity.",
-                'findings': result.get('findings', []), 'limitations': result.get('limitations', []),
-                'citations': sorted({e['evidence_id'] for e in result.get('edges', [])})}
-
-class Notice(BaseModel):
-    label_id: str
-
-@router.post('/cases/{case_id}/notice-draft')
-def notice(case_id: str, payload: Notice, user=Depends(current_user)):
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if case.status not in ('partial','completed'):
-            raise HTTPException(409, 'A finished investigation result is required before drafting a request')
-        result = case.result or {}
-        match = next((x for x in result.get('exits', []) if x['id'] == payload.label_id), None)
-        if not match or case.mode != 'INVESTIGATION':
-            raise HTTPException(422, 'A sourced exchange endpoint in an investigation is required')
-        selected = [e for e in result['edges'] if e['to'] == match['address']]
-        draft = {'title': 'Investigative information request — unsigned draft', 'case_reference': case.reference,
-                 'recipient': match['name'], 'address': match['address'], 'source': match['source'],
-                 'compliance_contact':match.get('details',{}).get('compliance_contact'),
-                 'contact_review_status':match.get('details',{}).get('contact_review_status','review_required'),
-                 'contact_instruction':'Reverify contact details and authority before sending; no communication has been sent',
-                 'events': selected, 'request': 'Please review and preserve relevant account and transaction records, subject to applicable authority and procedure.',
-                 'legal_review': 'PENDING', 'legal_basis': None, 'signatory': None,
-                 'bsa_section_63_preparation': {'record_description': 'Attached investigation and original provider records',
-                    'production_method': VERSION, 'device_details': None, 'lawful_control_and_operation': None,
-                    'responsible_person': None, 'expert_part': None, 'hash_report': 'Use server-retained evidence export manifest'},
-                 'disclaimer': 'Not a freeze order, certificate, government communication, or determination of admissibility. Applicable authority and BSA Section 63 certificate schedule must be reviewed and completed by qualified authorized persons.'}
-        audit(db, case_id, user.username, 'notice_draft', draft)
-        db.commit()
-        return draft
-
-from backend.investigation.registry import LabelInput, save_label, ImportInput, ImportApproval, revision
-
-@router.post('/labels')
-def label(payload:LabelInput,user=Depends(current_user)):
-    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
-    with Session() as db:
-        data=save_label(db,payload,user.username)
-        db.commit()
-        return data
-
-@router.post('/registry/imports',status_code=201)
-def stage_registry_import(payload:ImportInput,user=Depends(current_user)):
-    from backend.investigation.store import RegistryImport
-    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
-    with Session() as db:
-        rows=[r.model_dump() for r in payload.records]
-        expected={f"{r.chain}:{r.address}":revision(db.get(Label,f"{r.chain}:{r.address}")) for r in payload.records}
-        data={'records':rows,'expected_revisions':expected,'source_description':payload.source_description}
-        row=RegistryImport(id=str(uuid.uuid4()),owner=user.username,payload=data,sha256=digest(data),expires=time.time()+1800)
-        db.add(row);audit(db,'system',user.username,'registry_import_staged',{'id':row.id,'sha256':row.sha256,'count':len(rows)})
-        db.commit()
-        return {'id':row.id,'records':rows,'updates_existing':[key for key,value in expected.items() if value is not None],
-                'expires':row.expires,'warning':'No labels changed. Review every source and contact before approving. Uploaded claims are not independently verified by TraceX.'}
-
-@router.post('/registry/imports/{import_id}/approve')
-def approve_registry_import(import_id:str,payload:ImportApproval,user=Depends(current_user)):
-    from backend.investigation.store import RegistryImport
-    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
-    with Session() as db:
-        row=db.scalar(select(RegistryImport).where(RegistryImport.id==import_id).with_for_update())
-        if not row:raise HTTPException(404,'Import not found')
-        if row.approved_at:return {'id':row.id,'status':'already_approved'}
-        if row.expires<time.time():raise HTTPException(409,'Import preview expired; upload again for current conflict checks')
-        if digest(row.payload)!=row.sha256:raise HTTPException(409,'Import integrity mismatch')
-        for lid,expected in row.payload['expected_revisions'].items():
-            current=db.scalar(select(Label).where(Label.id==lid).with_for_update())
-            if revision(current)!=expected:raise HTTPException(409,'Registry changed after preview; upload again and review the conflict')
-        # Revalidate expiry/date policy at approval, not only at upload time.
-        try:records=[LabelInput.model_validate(data) for data in row.payload['records']]
-        except ValueError:raise HTTPException(409,'Review dates are no longer valid; stage a corrected import') from None
-        for record in records:save_label(db,record,user.username)
-        row.approved_at=time.time()
-        audit(db,'system',user.username,'registry_import_approved',{'id':row.id,'sha256':row.sha256,'count':len(records),'review_note':payload.review_note})
-        from sqlalchemy.exc import IntegrityError, OperationalError
-        try:db.commit()
-        except (IntegrityError,OperationalError):
-            db.rollback()
-            raise HTTPException(409,'Concurrent registry update; no batch committed. Preview again before approval') from None
-        return {'id':row.id,'status':'approved','count':len(records)}
-
-class EvidenceUpload(BaseModel):
-    filename: str = Field(min_length=1,max_length=200)
-    content: str = Field(max_length=5_000_000)
-    source_description: str = Field(min_length=10,max_length=2000)
-    kind: str = Field(pattern='^(exchange_response|external_document)$')
-
-@router.post('/cases/{case_id}/evidence/attach')
-def attach_evidence(case_id: str, payload: EvidenceUpload, user=Depends(current_user)):
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        content={'case_id':case_id,'mode':case.mode,'submitted_by':user.username,'submitted_at':time.time(),
-                 'authenticity':'unverified_submission','file_sha256':hashlib.sha256(payload.content.encode()).hexdigest(),**payload.model_dump()}
-        eid=digest(content)
-        db.add(Evidence(id=eid,case_id=case_id,content=content))
-        audit(db,case_id,user.username,'external_evidence_attached',{'evidence_id':eid,'filename':payload.filename,'kind':payload.kind})
-        db.commit()
-        return {'evidence_id':eid,'authenticity':'unverified_submission'}
-
-@router.post('/cases/{case_id}/replay')
-def replay_case(case_id: str, user=Depends(current_user)):
-    from backend.investigation.replay import replay
-    from backend.investigation.providers import Unavailable
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if case.mode != 'INVESTIGATION' or not case.result:
-            raise HTTPException(409, 'Replay requires a preserved investigation result')
-        if case.status in ('queued', 'running'):
-            raise HTTPException(409, 'Wait for the background investigation to finish before replay')
-        if case.result.get('version') != VERSION:
-            raise HTTPException(409, 'Replay requires the original software version; this result predates the current tracing method. Preserve it and create a new run for current analysis.')
-        records = [r for r in db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.captured))
-                   if (r.content.get('run_id') == case.result['run_id'] if case.result.get('run_id')
-                       else r.content.get('attempt_id') == case.result.get('attempt_id'))]
-        try:
-            if any(digest(r.content) != r.id for r in records):
-                raise HTTPException(409, 'Preserved evidence integrity mismatch; replay refused')
-            replayed = replay(case.result.get('execution_request', case.request), records, case.result.get('label_snapshot', []))
-        except (Unavailable, ValueError):
-            raise HTTPException(409, 'Recorded evidence is insufficient for offline replay') from None
-        original = {k:v for k,v in case.result.items() if k not in ('attempt_id','label_snapshot','run_id','execution_request')}
-        same = digest(original) == digest(replayed)
-        audit(db, case_id, user.username, 'offline_replay', {'matches':same,'original':digest(original),'replayed':digest(replayed)})
-        db.commit()
-        return {'matches':same,'original_sha256':digest(original),'replayed_sha256':digest(replayed),'network_used':False}
-
-class BridgeLink(BaseModel):
-    destination_case_id: str
-    source_evidence_id: str
-    destination_evidence_id: str
-
-@router.post('/cases/{case_id}/bridge-links')
-def bridge_link(case_id: str, payload: BridgeLink, user=Depends(current_user)):
-    import json
-    from backend.investigation.bridges import cctp_v1_link
-    with Session() as db:
-        source = permitted(db, case_id, user)
-        destination = permitted(db, payload.destination_case_id, user)
-        if source.mode != 'INVESTIGATION' or destination.mode != 'INVESTIGATION':
-            raise HTTPException(422, 'Bridge proof requires investigation evidence')
-        if source.request['chain'] == destination.request['chain']:
-            raise HTTPException(422, 'Different chains required')
-        try:
-            configs=json.loads(os.getenv('CCTP_V1_TRANSMITTERS') or '{}')
-        except ValueError:
-            raise HTTPException(503, 'Invalid bridge registry configuration') from None
-        if not all(c.request['chain'] in configs for c in (source,destination)):
-            raise HTTPException(409, 'Verified CCTP v1 contract/domain registry is not configured')
-        receipts=[]
-        for case,eid in ((source,payload.source_evidence_id),(destination,payload.destination_evidence_id)):
-            record=db.get(Evidence,eid)
-            if record and digest(record.content) != record.id:
-                raise HTTPException(409, 'Preserved evidence integrity mismatch')
-            if not record or record.case_id!=case.id or record.content.get('query',{}).get('payload',{}).get('method')!='eth_getTransactionReceipt':
-                raise HTTPException(422, 'Preserved receipt evidence required for each case')
-            receipt=record.content['response'].get('result',{})
-            if receipt.get('transactionHash') not in {e['tx_hash'] for e in (case.result or {}).get('edges',[])}:
-                raise HTTPException(422, 'Receipt must correspond to a persisted case event')
-            receipts.append(receipt)
-        result=cctp_v1_link(*receipts,configs[source.request['chain']],configs[destination.request['chain']])
-        result['evidence_ids']=[payload.source_evidence_id,payload.destination_evidence_id]
-        audit(db,case_id,user.username,'bridge_link_reviewed',result)
-        audit(db,destination.id,user.username,'bridge_link_reviewed',result)
-        db.commit()
-        return result
+        partial_pdf = client.get(f'/api/v1/cases/{pid}/report.pdf')
+        assert partial_pdf.status_code == 200
+        assert b'PARTIAL COVERAGE' in partial_pdf.content
+        assert b'Appendix A: Draft Electronic Evidence Certificate' in partial_pdf.content
 ````
 
 ## File: backend/investigation/models.py
@@ -7232,6 +7208,172 @@ class CreateCase(BaseModel):
 class Credentials(BaseModel):
     username: str = Field(min_length=1, max_length=80)
     password: str = Field(min_length=1, max_length=256)
+````
+
+## File: backend/investigation/registry.py
+````python
+"""Reviewed attribution records and conflict-aware bulk staging; never a guessed label feed."""
+import uuid
+import re
+from datetime import date, datetime, timedelta, timezone
+from fastapi import HTTPException
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import select
+from backend.investigation.store import Label, LabelVersion, digest, audit
+
+
+def today():
+    return datetime.now(timezone.utc).date()
+
+
+class LabelInput(BaseModel):
+    chain: str = Field(pattern='^(ETH|POLYGON|BSC|TRON)$')
+    address: str = Field(min_length=34, max_length=42)
+    name: str = Field(min_length=1, max_length=160)
+    kind: str = Field(pattern='^(EXCHANGE|BRIDGE|MIXER)$')
+    source: str = Field(pattern=r'^https://', max_length=2000)
+    verified_at: str
+    jurisdiction: str = Field(min_length=1,max_length=160)
+    compliance_contact: str = Field(min_length=1,max_length=300)
+    confidence_basis: str = Field(min_length=10,max_length=2000)
+    supporting_evidence: str = Field(min_length=20,max_length=50000)
+    contact_source: str = Field(pattern=r'^https://',max_length=2000)
+    contact_verified_at: str
+    review_due_at: str | None = None
+    status: str = Field(default='active',pattern='^(active|revoked)$')
+
+    @model_validator(mode='after')
+    def validate_review(self):
+        self.address=self.address.strip() if self.chain=='TRON' else self.address.strip().lower()
+        if not re.fullmatch(r'T[1-9A-HJ-NP-Za-km-z]{33}' if self.chain=='TRON' else r'0x[a-f0-9]{40}',self.address):
+            raise ValueError('Invalid chain address')
+        verified,contact=date.fromisoformat(self.verified_at),date.fromisoformat(self.contact_verified_at)
+        if max(verified,contact)>today():raise ValueError('Verification dates cannot be in the future')
+        if not self.review_due_at:self.review_due_at=(verified+timedelta(days=365)).isoformat()
+        due=date.fromisoformat(self.review_due_at)
+        if due<verified:raise ValueError('Review due date cannot precede verification')
+        if self.status=='active' and due<today():raise ValueError('Expired attribution must be reviewed before activation')
+        return self
+
+
+def eligibility(label,at=None):
+    at=at or today()
+    if label.details.get('status')!='active':return 'revoked_or_unreviewed'
+    due=label.details.get('review_due_at')
+    if not due:return 'review_required'
+    try:return 'expired' if date.fromisoformat(due)<at else 'active'
+    except ValueError:return 'review_required'
+
+
+def contact_status(label,at=None):
+    try:
+        verified=date.fromisoformat(label.details.get('contact_verified_at',''))
+        return 'review_due' if (at or today())>verified+timedelta(days=180) else 'reviewed'
+    except ValueError:return 'unreviewed'
+
+
+def revision(label):
+    return None if not label else digest({'name':label.name,'kind':label.kind,'source':label.source,
+                                         'verified_at':label.verified_at,'details':label.details})
+
+
+def save_label(db,payload,reviewer):
+    data=payload.model_dump();lid=f'{payload.chain}:{payload.address}'
+    previous=db.get(Label,lid)
+    if previous and not db.scalar(select(LabelVersion).where(LabelVersion.label_id==lid)):
+        old={'chain':previous.chain,'address':previous.address,'name':previous.name,'kind':previous.kind,
+             'source':previous.source,'verified_at':previous.verified_at,'details':previous.details,'legacy_snapshot':True}
+        db.add(LabelVersion(label_id=lid,payload=old,reviewer=reviewer,sha256=digest(old)))
+    vid=str(uuid.uuid4())
+    details={k:data[k] for k in ('jurisdiction','compliance_contact','confidence_basis','supporting_evidence',
+                               'contact_source','contact_verified_at','status','review_due_at')}
+    details.update(version_id=vid,reviewer=reviewer)
+    db.merge(Label(id=lid,chain=payload.chain,address=payload.address,name=payload.name,kind=payload.kind,
+                   source=payload.source,verified_at=payload.verified_at,details=details))
+    db.add(LabelVersion(id=vid,label_id=lid,payload=data,reviewer=reviewer,sha256=digest(data)))
+    audit(db,'system',reviewer,'label_reviewed',data)
+    return data
+
+
+class ImportInput(BaseModel):
+    records:list[LabelInput]=Field(min_length=1,max_length=200)
+    source_description:str=Field(min_length=20,max_length=2000)
+
+    @model_validator(mode='after')
+    def unique_addresses(self):
+        identities=[(r.chain,r.address) for r in self.records]
+        if len(set(identities))!=len(identities):raise ValueError('Conflicting or duplicate chain/address entries in import')
+        return self
+
+class ImportApproval(BaseModel):
+    review_note:str=Field(min_length=20,max_length=4000)
+
+
+STARTER_REVIEWED_LABELS = [
+    {
+        'chain': 'ETH',
+        'address': '0xd90e2f925da726b50c4ed8d0fb90ad053324f31b',
+        'name': 'Tornado Cash Router',
+        'kind': 'MIXER',
+        'source': 'https://etherscan.io/address/0xd90e2f925da726b50c4ed8d0fb90ad053324f31b',
+        'verified_at': '2026-12-01',
+        'jurisdiction': 'Decentralized / OFAC Sanctioned Protocol',
+        'compliance_contact': 'N/A — decentralized smart contract router',
+        'contact_source': 'https://etherscan.io/address/0xd90e2f925da726b50c4ed8d0fb90ad053324f31b',
+        'contact_verified_at': '2026-12-01',
+        'review_due_at': '2027-12-01',
+        'confidence_basis': 'Publicly verified Tornado Cash Router contract deployed on Ethereum mainnet and documented in OFAC SDN / Etherscan.',
+        'supporting_evidence': 'Etherscan verified contract 0xd90e2f925da726b50c4ed8d0fb90ad053324f31b (TornadoCash: Router) used for pool deposits and withdrawals.',
+        'status': 'active',
+    },
+    {
+        'chain': 'ETH',
+        'address': '0xbd3fbaf3072ba674ae3d84a71fd5a323ebd684cc',
+        'name': 'Circle CCTP TokenMessenger (ETH)',
+        'kind': 'BRIDGE',
+        'source': 'https://etherscan.io/address/0xbd3fbaf3072ba674ae3d84a71fd5a323ebd684cc',
+        'verified_at': '2026-12-01',
+        'jurisdiction': 'United States (Circle Internet Financial)',
+        'compliance_contact': 'lawenforcement@circle.com',
+        'contact_source': 'https://www.circle.com/en/legal/law-enforcement',
+        'contact_verified_at': '2026-12-01',
+        'review_due_at': '2027-12-01',
+        'confidence_basis': 'Official Circle CCTP TokenMessenger contract address published in Circle developer documentation and verified on Etherscan.',
+        'supporting_evidence': 'Etherscan verified contract 0xbd3fbaf3072ba674ae3d84a71fd5a323ebd684cc (TokenMessenger) handling USDC cross-chain burns.',
+        'status': 'active',
+    },
+    {
+        'chain': 'ETH',
+        'address': '0x28c6c06298d514db089934071355e5743bf21d60',
+        'name': 'Binance 14 (Publicly Tagged Hot Wallet)',
+        'kind': 'EXCHANGE',
+        'source': 'https://etherscan.io/address/0x28c6c06298d514db089934071355e5743bf21d60',
+        'verified_at': '2026-12-01',
+        'jurisdiction': 'Global / Multi-jurisdictional VASP',
+        'compliance_contact': 'https://www.binance.com/en/support/law-enforcement',
+        'contact_source': 'https://www.binance.com/en/support/law-enforcement',
+        'contact_verified_at': '2026-12-01',
+        'review_due_at': '2027-12-01',
+        'confidence_basis': 'Publicly attributed Binance 14 hot wallet label on Etherscan with high-volume exchange deposit/withdrawal flows.',
+        'supporting_evidence': 'Etherscan public name tag Binance 14 on 0x28c6c06298d514db089934071355e5743bf21d60; requires VASP verification for customer records.',
+        'status': 'active',
+    },
+]
+
+
+def seed_starter_labels(db, reviewer: str) -> dict:
+    """Import publicly documented starter labels after full LabelInput validation."""
+    seeded = []
+    skipped = []
+    for raw in STARTER_REVIEWED_LABELS:
+        payload = LabelInput.model_validate(raw)
+        lid = f'{payload.chain}:{payload.address}'
+        if db.get(Label, lid):
+            skipped.append(lid)
+            continue
+        save_label(db, payload, reviewer)
+        seeded.append(lid)
+    return {'seeded': seeded, 'skipped': skipped, 'count': len(seeded)}
 ````
 
 ## File: backend/investigation/worker.py
@@ -7433,510 +7575,6 @@ def main():
 
 if __name__ == '__main__':
     main()
-````
-
-## File: backend/investigation/workflow.py
-````python
-"""Authenticated complaint intake and investigator workflow."""
-import time
-import uuid
-import html
-from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import HTMLResponse, Response
-from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import select
-from backend.investigation.auth import current_user, permitted
-from backend.investigation.store import Session, Complaint, Case, Evidence, User, CaseReview, Watch, Alert, Label, LabelVersion, audit, digest
-from backend.investigation.intake import Intake, discover
-from backend.investigation.models import CreateCase
-from backend.investigation.providers import provider_for, Unavailable
-
-router=APIRouter(prefix='/api/v1')
-
-def complaint_access(db,cid,user):
-    row=db.get(Complaint,cid)
-    if not row or (row.owner!=user.username and user.role not in ('ADMIN','SUPERVISOR')):raise HTTPException(404,'Complaint not found')
-    return row
-
-class TransactionLookup(BaseModel):
-    reference: str = Field(min_length=1, max_length=160)
-    chain: Literal['ETH','POLYGON','BSC','TRON'] = 'ETH'
-    tx_hash: str
-
-    @model_validator(mode='after')
-    def normalize(self):
-        validated = CreateCase(reference=self.reference.strip(), chain=self.chain, tx_hash=self.tx_hash.strip())
-        self.reference, self.tx_hash = validated.reference, validated.tx_hash
-        return self
-
-@router.post('/complaints/from-transaction', status_code=201)
-def transaction_complaint(payload:TransactionLookup, user=Depends(current_user)):
-    """Decode a known transaction so officers need not find a token or log index."""
-    from backend.investigation.engine import amount
-    cid = str(uuid.uuid4())
-    reported = {**payload.model_dump(), 'source_system':'manual_transaction_lookup'}
-    with Session() as db:
-        db.add(Complaint(id=cid, owner=user.username, payload=reported))
-        audit(db,cid,user.username,'transaction_lookup_requested',reported)
-        db.commit()
-    def capture(data):
-        content={'case_id':cid,'purpose':'complaint_candidate_discovery',**data}
-        eid=digest(content)
-        with Session() as db:
-            db.merge(Evidence(id=eid,case_id=cid,content=content));db.commit()
-        return eid
-    candidates=[]
-    try:
-        provider=provider_for(payload.chain,capture,pages=1)
-        provider.deadline=time.monotonic()+60
-        candidates=[{**event,'amount':amount(event['raw_amount'],event['decimals']),
-                     'reported_amount_matches':None} for event in provider.events(payload.tx_hash)]
-        limitations=sorted(provider.reasons)
-        status='candidates_ready'
-    except (Unavailable,ValueError) as exc:
-        limitations=[str(exc)];status='unavailable'
-    except Exception as exc:
-        import logging
-        logging.error('Transaction lookup %s failed with %s',cid,type(exc).__name__)
-        limitations=['Provider response could not be interpreted; no replacement data was generated'];status='unavailable'
-    with Session() as db:
-        row=db.get(Complaint,cid)
-        row.candidates,row.limitations,row.status=candidates,limitations,status
-        audit(db,cid,user.username,'candidate_search_finished',{'count':len(candidates),'limitations':limitations})
-        db.commit()
-    return {'id':cid,'status':status,'candidates':candidates,'limitations':limitations,'selection_required':True}
-
-@router.post('/complaints',status_code=201)
-def complaint(payload:Intake,user=Depends(current_user)):
-    if payload.incident_timestamp>time.time()+300:raise HTTPException(422,'Incident time cannot be in the future')
-    with Session() as db:
-        row=Complaint(id=str(uuid.uuid4()),owner=user.username,payload=payload.model_dump())
-        db.add(row);audit(db,row.id,user.username,'complaint_received',payload.model_dump());db.commit();cid=row.id
-    def capture(data):
-        content={'case_id':cid,'purpose':'complaint_candidate_discovery',**data};eid=digest(content)
-        with Session() as db:
-            db.merge(Evidence(id=eid,case_id=cid,content=content));db.commit()
-        return eid
-    try:
-        provider=provider_for(payload.chain,capture,pages=3)
-        provider.deadline=time.monotonic()+60
-        candidates,limitations=discover(payload,provider)
-        status='candidates_ready'
-    except (Unavailable,ValueError) as exc:
-        candidates,limitations,status=[],[str(exc)],'unavailable'
-    except Exception as exc:
-        import logging
-        logging.error('Complaint %s lookup failed with %s',cid,type(exc).__name__)
-        candidates,limitations,status=[],['Provider response could not be interpreted; no replacement data was generated'],'unavailable'
-    with Session() as db:
-        row=db.get(Complaint,cid);row.candidates=candidates;row.limitations=limitations;row.status=status
-        audit(db,cid,user.username,'candidate_search_finished',{'count':len(candidates),'limitations':limitations});db.commit()
-    return {'id':cid,'status':status,'candidates':candidates,'limitations':limitations,'selection_required':True}
-
-@router.get('/complaints')
-def complaints(user=Depends(current_user)):
-    with Session() as db:
-        query=select(Complaint).order_by(Complaint.created.desc()).limit(100)
-        if user.role not in ('ADMIN','SUPERVISOR'):query=query.where(Complaint.owner==user.username)
-        return [{'id':r.id,'payload':r.payload,'status':r.status,'candidates':r.candidates,'limitations':r.limitations} for r in db.scalars(query)]
-
-class Confirm(BaseModel):
-    candidate_id:str
-    max_hops:int=Field(default=5,ge=1,le=15)
-    max_nodes:int=Field(default=100,ge=2,le=1000)
-
-@router.post('/complaints/{complaint_id}/confirm',status_code=201)
-def confirm(complaint_id:str,payload:Confirm,user=Depends(current_user)):
-    with Session() as db:
-        row=complaint_access(db,complaint_id,user)
-        event=next((e for e in row.candidates if e['id']==payload.candidate_id),None)
-        if not event:raise HTTPException(422,'Select a preserved candidate transfer')
-        if len(db.scalars(select(Case).where(Case.owner==user.username,Case.status.in_(['queued','running']))).all())>=3:raise HTTPException(429,'At most three active cases per user')
-        evidence=db.get(Evidence,event['evidence_id'])
-        if not evidence or digest(evidence.content)!=evidence.id:raise HTTPException(409,'Candidate evidence is missing or altered')
-        request=CreateCase(reference=row.payload['reference'],chain=row.payload['chain'],tx_hash=event['tx_hash'],event_index=event['event_index'],max_hops=payload.max_hops,max_nodes=payload.max_nodes).model_dump()
-        request['complaint']={'id':row.id,'reported':row.payload,'selected_event':event,'limitations':row.limitations}
-        request['expected_root']={k:event[k] for k in ('id','from','to','asset','raw_amount','decimals','block')}
-        case=Case(id=str(uuid.uuid4()),owner=user.username,reference=row.payload['reference'],mode='INVESTIGATION',request=request)
-        db.add(case)
-        copied=[]
-        for original in db.scalars(select(Evidence).where(Evidence.case_id==row.id)):
-            if digest(original.content)!=original.id:raise HTTPException(409,'Intake evidence integrity mismatch')
-            content={**original.content,'case_id':case.id,'original_evidence_id':original.id}
-            eid=digest(content);db.add(Evidence(id=eid,case_id=case.id,content=content));copied.append(eid)
-        audit(db,case.id,user.username,'incident_confirmed',{'complaint_id':row.id,'candidate':event,'evidence_ids':copied})
-        db.commit();return {'id':case.id,'status':'queued'}
-
-class Assign(BaseModel):
-    username:str=Field(min_length=1,max_length=80)
-    reason:str=Field(min_length=10,max_length=2000)
-
-@router.post('/cases/{case_id}/assign')
-def assign(case_id:str,payload:Assign,user=Depends(current_user)):
-    if user.role not in ('ADMIN','SUPERVISOR'):raise HTTPException(403,'Supervisor required')
-    with Session() as db:
-        case=permitted(db,case_id,user);target=db.get(User,payload.username)
-        if not target or target.disabled:raise HTTPException(422,'Active provisioned user required')
-        previous=case.owner;case.owner=target.username
-        watch=db.get(Watch,case_id)
-        if watch:watch.owner=target.username
-        audit(db,case_id,user.username,'case_assigned',{'previous':previous,**payload.model_dump()});db.commit()
-    return {'owner':payload.username}
-
-class Review(BaseModel):
-    decision:Literal['approved_for_followup','changes_requested','inconclusive']
-    note:str=Field(min_length=10,max_length=4000)
-
-@router.post('/cases/{case_id}/review')
-def review(case_id:str,payload:Review,user=Depends(current_user)):
-    if user.role not in ('ADMIN','SUPERVISOR'):raise HTTPException(403,'Supervisor required')
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        if not case.result or case.status not in ('partial','completed'):raise HTTPException(409,'Finished result required')
-        row=CaseReview(case_id=case_id,actor=user.username,result_sha256=digest(case.result),**payload.model_dump());db.add(row)
-        audit(db,case_id,user.username,'supervisor_review',{**payload.model_dump(),'result_sha256':row.result_sha256});db.commit()
-    return {'status':'recorded','meaning':'Workflow review only; not proof of guilt or legal certification'}
-
-@router.get('/cases/{case_id}/workflow')
-def workflow(case_id:str,user=Depends(current_user)):
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        reviews=[{'actor':r.actor,'decision':r.decision,'note':r.note,'created':r.created,'result_sha256':r.result_sha256} for r in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id).order_by(CaseReview.created))]
-        watch=db.get(Watch,case_id)
-        return {'owner':case.owner,'reviews':reviews,'watch':None if not watch else {'enabled':bool(watch.enabled),'interval':watch.interval,'next_run':watch.next_run,'last_case_id':watch.last_case_id,'state':watch.state}}
-
-class WatchInput(BaseModel):
-    enabled:bool=True
-    interval:int=Field(default=300,ge=60,le=86400)
-
-@router.post('/cases/{case_id}/watch')
-def watch_case(case_id:str,payload:WatchInput,user=Depends(current_user)):
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        if case.mode!='INVESTIGATION' or not case.result or case.status not in ('partial','completed'):raise HTTPException(409,'A finished investigation result is required to establish a monitoring baseline')
-        if case.request.get('end_timestamp'):raise HTTPException(422,'A fixed end-time case cannot monitor future transfers')
-        row=db.get(Watch,case_id)
-        if not row:
-            row=Watch(case_id=case_id,owner=case.owner,state={'seen_events':[e['id'] for e in case.result['edges']], 'seen_exits':[e['id'] for e in case.result['exits']]});db.add(row)
-        row.enabled=int(payload.enabled);row.interval=payload.interval;row.next_run=time.time()
-        audit(db,case_id,user.username,'monitor_configured',payload.model_dump());db.commit()
-    return {'status':'enabled' if payload.enabled else 'paused','delivery':'In-app only; periodic confirmed-data polling, not instant or exhaustive surveillance'}
-
-@router.get('/cases/{case_id}/alerts')
-def alerts(case_id:str,user=Depends(current_user)):
-    with Session() as db:
-        permitted(db,case_id,user)
-        return [{'id':a.id,'kind':a.kind,'payload':a.payload,'created':a.created,'acknowledged_by':a.acknowledged_by} for a in db.scalars(select(Alert).where(Alert.case_id==case_id).order_by(Alert.created.desc()).limit(200))]
-
-@router.post('/cases/{case_id}/alerts/{alert_id}/acknowledge')
-def acknowledge(case_id:str,alert_id:str,user=Depends(current_user)):
-    with Session() as db:
-        permitted(db,case_id,user);row=db.get(Alert,alert_id)
-        if not row or row.case_id!=case_id:raise HTTPException(404,'Alert not found')
-        row.acknowledged_by=user.username;audit(db,case_id,user.username,'alert_acknowledged',{'alert_id':alert_id});db.commit()
-    return {'status':'acknowledged'}
-
-@router.get('/registry')
-def registry(user=Depends(current_user)):
-    from backend.investigation.registry import eligibility, contact_status
-    with Session() as db:
-        return [{'id':r.id,'chain':r.chain,'address':r.address,'name':r.name,'kind':r.kind,'source':r.source,'verified_at':r.verified_at,'details':r.details,'eligibility':eligibility(r),'contact_review_status':contact_status(r)} for r in db.scalars(select(Label).order_by(Label.id).limit(1000))]
-
-@router.get('/registry/history')
-def registry_history(label_id:str,user=Depends(current_user)):
-    with Session() as db:
-        return [{'id':r.id,'payload':r.payload,'reviewer':r.reviewer,'created':r.created,'sha256':r.sha256} for r in db.scalars(select(LabelVersion).where(LabelVersion.label_id==label_id).order_by(LabelVersion.created))]
-
-@router.get('/integrations/status')
-def integrations(user=Depends(current_user)):
-    return {'NCRP':'Not connected: approved access and agreed schema required','SAHYOG':'Not connected: approved access and agreed schema required','authorized_import':'POST /api/v1/complaints with source_system=authorized_import and external_reference; same permissions and human confirmation as manual intake. This is not an approved NCRP/SAHYOG connector.'}
-
-@router.get('/cases/{case_id}/report',response_class=HTMLResponse)
-def report(case_id:str,user=Depends(current_user)):
-    from backend.investigation.discovery import discovery
-    from backend.investigation.store import AuditEvent
-    esc=lambda x:html.escape(str(x))
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        if not case.result or case.status not in ('partial','completed'):raise HTTPException(409,'Finished investigation result required')
-        r=case.result;d=discovery(r)
-        rows=''.join('<tr>'+''.join('<td>'+esc(v)+'</td>' for v in [e['hop_number'],e['from'],e['to'],e['amount'],e['attributed_raw'],e['evidence_id']])+'</tr>' for e in r['edges'])
-        exits=''.join('<li>'+esc(x['name'])+' — '+esc(x['amount'])+' '+esc(x['asset'])+'; source: '+esc(x['source'])+'</li>' for x in d['endpoints'])
-        recommendations=''.join('<li>'+esc(x['text'])+'</li>' for x in d['recommendations'])
-        annotations=[{'actor':x.actor,'timestamp':x.timestamp,**x.details} for x in db.scalars(select(AuditEvent).where(AuditEvent.case_id==case_id,AuditEvent.action=='annotation'))]
-        reviews=[{'actor':x.actor,'decision':x.decision,'note':x.note} for x in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id))]
-        audit(db,case_id,user.username,'report_generated',{'result_sha256':digest(r),'format':'html'});db.commit()
-        return '<!doctype html><html><head><meta charset="utf-8"><title>TraceX investigation report</title><style>body{font:16px system-ui;margin:3em;color:#182230}table{border-collapse:collapse;width:100%;font-size:11px}td,th{border:1px solid #aaa;padding:8px;overflow-wrap:anywhere}h1{font-size:26px}@media print{body{margin:1cm}}</style></head><body><h1>TraceX — unsigned investigation report</h1><p>'+esc(case.reference)+' | '+esc(case.id)+' | '+esc(case.mode)+' | '+esc(case.status)+'</p><p>Owner: '+esc(case.owner)+'; software: '+esc(r['version'])+'</p><p>Result SHA-256: '+digest(r)+'</p><h2>Scope and method</h2><p>'+esc(r['attribution_explanation'])+'</p><p>'+esc('; '.join(r['limitations']))+'</p><h2>Reached VASP endpoints</h2><ul>'+exits+'</ul><p>Customer identity and current account balances are not established. No endpoint listed means unresolved, not absence of VASP involvement.</p><h2>Recommended follow-up</h2><ul>'+recommendations+'</ul><h2>Transfer ledger</h2><p>Attributed values below are integer base units; asset: '+esc(r['asset'])+'; decimals: '+esc(r['decimals'])+'. Do not sum all hops as loss.</p><table><tr><th>Hop</th><th>From</th><th>To</th><th>Observed units</th><th>Attributed base units</th><th>Evidence ID</th></tr>'+rows+'</table><h2>Supervisor reviews</h2><pre>'+esc(reviews)+'</pre><h2>Investigator annotations</h2><pre>'+esc(annotations)+'</pre><h2>Complaint selection</h2><pre>'+esc(case.request.get('complaint','Advanced transaction input'))+'</pre><p>This is not a government certificate, freeze order, ownership determination or legal admissibility claim. Retain the evidence export with this report.</p></body></html>'
-
-def _build_static_pdf(lines: list[str]) -> bytes:
-    """Build a minimal, static, print-ready PDF 1.4 document with no active scripts."""
-    def _pdf_escape(s: str) -> str:
-        ascii_s = s.encode('latin-1', 'replace').decode('latin-1')
-        return ascii_s.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
-
-    wrapped: list[str] = []
-    for raw in lines:
-        text = str(raw)
-        if not text:
-            wrapped.append('')
-            continue
-        while len(text) > 92:
-            wrapped.append(text[:92])
-            text = text[92:]
-        wrapped.append(text)
-
-    pages_lines = [wrapped[i:i + 48] for i in range(0, max(1, len(wrapped)), 48)]
-    objects: list[bytes] = []
-    # 1: Catalog, 2: Pages, 3: Font
-    objects.append(b'<< /Type /Catalog /Pages 2 0 R >>')
-    page_ids = []
-    content_start_id = 4
-    for idx in range(len(pages_lines)):
-        page_ids.append(content_start_id + idx * 2)
-    kids = ' '.join(f'{pid} 0 R' for pid in page_ids).encode()
-    objects.append(b'<< /Type /Pages /Kids [ ' + kids + b' ] /Count ' + str(len(page_ids)).encode() + b' >>')
-    objects.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
-
-    for page_chunk in pages_lines:
-        page_id = len(objects) + 1
-        content_id = page_id + 1
-        stream_cmds = ['BT', '/F1 10 Tf', '48 756 Td', '14 TL']
-        for line in page_chunk:
-            stream_cmds.append(f'({_pdf_escape(line)}) Tj T*')
-        stream_cmds.append('ET')
-        stream_bytes = '\n'.join(stream_cmds).encode('latin-1')
-        objects.append(
-            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>'.encode()
-        )
-        objects.append(
-            b'<< /Length ' + str(len(stream_bytes)).encode() + b' >>\nstream\n' + stream_bytes + b'\nendstream'
-        )
-
-    out = bytearray(b'%PDF-1.4\n')
-    offsets = [0]
-    for i, obj in enumerate(objects, start=1):
-        offsets.append(len(out))
-        out.extend(f'{i} 0 obj\n'.encode())
-        out.extend(obj)
-        out.extend(b'\nendobj\n')
-    xref_pos = len(out)
-    out.extend(f'xref\n0 {len(objects) + 1}\n0000000000 65535 f \n'.encode())
-    for off in offsets[1:]:
-        out.extend(f'{off:010d} 00000 n \n'.encode())
-    out.extend(f'trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n'.encode())
-    return bytes(out)
-
-@router.get('/cases/{case_id}/report.pdf')
-def report_pdf(case_id: str, user=Depends(current_user)):
-    from backend.investigation.discovery import discovery
-    with Session() as db:
-        case = permitted(db, case_id, user)
-        if not case.result or case.status not in ('partial', 'completed'):
-            raise HTTPException(409, 'Finished investigation result required')
-        r = case.result
-        d = discovery(r)
-        lines = [
-            'TRACEX - UNSIGNED INVESTIGATION REPORT & DRAFT NOTICE (PENDING LEGAL SIGN-OFF)',
-            f'Reference: {case.reference} | Case ID: {case.id}',
-            f'Mode: {case.mode} | Status: {case.status} | Owner: {case.owner}',
-            f'Engine: {r["version"]} | Result SHA-256: {digest(r)}',
-            'NCRP / SAHYOG Integration: NOT CONNECTED (PENDING approved access and schema)',
-            'Legal Review: PENDING | Statutory Signatory: NONE (Unsigned Draft)',
-            '',
-            'SCOPE AND METHOD:',
-            r['attribution_explanation'],
-        ]
-        if r['limitations']:
-            lines.append('LIMITATIONS: ' + '; '.join(r['limitations']))
-        lines.append('')
-        lines.append('REACHED VASP ENDPOINTS:')
-        if d['endpoints']:
-            for x in d['endpoints']:
-                lines.append(f"- {x['name']} | {x['amount']} {x['asset']} | {x['address']} | Source: {x['source']}")
-        else:
-            lines.append('- None established in this scope (unresolved; not proof of absence).')
-        lines.append('')
-        lines.append(f"TRANSFER LEDGER (Asset: {r['asset']}, Decimals: {r['decimals']}):")
-        for e in r['edges']:
-            lines.append(
-                f"Hop {e['hop_number']}: {e['from']} -> {e['to']} | Obs: {e['amount']} | Attr(raw): {e['attributed_raw']} | Ev: {e['evidence_id']}"
-            )
-        lines.append('')
-        lines.append('DISCLAIMER: Not a freeze order, BSA Section 63 certificate, or legal admissibility claim.')
-        pdf_bytes = _build_static_pdf(lines)
-        audit(db, case_id, user.username, 'report_generated', {'result_sha256': digest(r), 'format': 'pdf'})
-        db.commit()
-        return Response(
-            content=pdf_bytes,
-            media_type='application/pdf',
-            headers={'Content-Disposition': f'attachment; filename="tracex_{case.id}_report.pdf"'},
-        )
-
-@router.get('/cases/{case_id}/discovery')
-def vasp_discovery(case_id:str,user=Depends(current_user)):
-    from backend.investigation.discovery import discovery
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        if not case.result:raise HTTPException(409,'Result required')
-        return discovery(case.result)
-
-class SwapContinuation(BaseModel):
-    event_id:str
-
-class BridgeContinuation(BaseModel):
-    destination_case_id:str
-    source_evidence_id:str
-    destination_evidence_id:str
-
-def receipt_for(db,case,eid):
-    record=db.get(Evidence,eid)
-    if not record or record.case_id!=case.id or digest(record.content)!=record.id:raise HTTPException(409,'Preserved evidence missing or altered')
-    if record.content.get('query',{}).get('payload',{}).get('method')!='eth_getTransactionReceipt':raise HTTPException(422,'Receipt evidence required')
-    return record.content['response']['result']
-
-def queue_continuation(db,parent,user,chain,tx,proof,evidence_records):
-    if parent.status not in ('partial','completed'):raise HTTPException(409,'Finish the source investigation before protocol continuation')
-    if len(db.scalars(select(Case).where(Case.owner==user.username,Case.status.in_(['queued','running']))).all())>=3:raise HTTPException(429,'At most three active cases per user')
-    key=digest({'parent':parent.id,'chain':chain,'tx':tx,'proof':proof})
-    # Deterministic ID makes repeated submissions idempotent within the same parent proof.
-    cid=str(uuid.uuid5(uuid.NAMESPACE_URL,key))
-    existing=db.get(Case,cid)
-    if existing:
-        permitted(db,cid,user)
-        return {'id':cid,'status':existing.status,'existing':True}
-    request=CreateCase(reference=parent.reference[:120]+' [continuation]',chain=chain,tx_hash=tx,event_index=proof['event_index'],max_hops=parent.request['max_hops'],max_nodes=parent.request['max_nodes']).model_dump()
-    request.update(root_attributed_raw=proof['root_attributed_raw'],continuation={'parent_case_id':parent.id,'proof':proof},
-                   expected_root={'asset':proof['asset'],'raw_amount':proof['observed_output_raw']})
-    if proof.get('expected_decimals') is not None:request['expected_root']['decimals']=proof['expected_decimals']
-    case=Case(id=cid,owner=user.username,reference=request['reference'],mode='INVESTIGATION',request=request);db.add(case)
-    for record in evidence_records:
-        content={**record.content,'case_id':cid,'parent_evidence_id':record.id};eid=digest(content)
-        if not db.get(Evidence,eid):db.add(Evidence(id=eid,case_id=cid,content=content))
-    audit(db,cid,user.username,'supported_continuation_created',request['continuation'])
-    audit(db,parent.id,user.username,'supported_continuation_queued',{'case_id':cid,'proof':proof});db.commit()
-    return {'id':cid,'status':'queued','proof':proof,'warning':'Separate asset/chain accounting; do not add parent and child principals as new loss'}
-
-@router.post('/cases/{case_id}/continue-swap')
-def continue_swap(case_id:str,payload:SwapContinuation,user=Depends(current_user)):
-    import json,os
-    from backend.investigation.movements import v2_swap
-    with Session() as db:
-        case=permitted(db,case_id,user)
-        if case.mode!='INVESTIGATION' or not case.result:raise HTTPException(409,'Investigation result required')
-        edge=next((e for e in case.result['edges'] if e['id']==payload.event_id),None)
-        if not edge:raise HTTPException(422,'Persisted event required')
-        receipt=receipt_for(db,case,edge['evidence_id'])
-        try:
-            registry=json.loads(os.getenv('V2_POOL_REGISTRY') or '{}')
-            config=registry[case.request['chain']][edge['to']]
-            if not config.get('source') or not config.get('verified_at'):raise ValueError('Reviewed pool source/date required')
-            proof=v2_swap(receipt,edge,config)
-        except (KeyError,ValueError,TypeError):raise HTTPException(422,'No supported direct swap proof at a reviewed pool; routed/ambiguous swaps remain unresolved') from None
-        return queue_continuation(db,case,user,case.request['chain'],edge['tx_hash'],proof,[db.get(Evidence,edge['evidence_id'])])
-
-@router.get('/cases/{case_id}/protocol-candidates')
-def protocol_candidates(case_id:str,user=Depends(current_user)):
-    """Discover only receipt-proven routes, using authorized persisted cases."""
-    import json,os
-    from backend.investigation.movements import v2_swap,cctp_mint
-    from backend.investigation.bridges import cctp_v1_link
-    with Session() as db:
-        source=permitted(db,case_id,user)
-        if source.mode!='INVESTIGATION' or source.status not in ('partial','completed') or not source.result:
-            raise HTTPException(409,'Finished investigation required')
-        try:
-            pools=json.loads(os.getenv('V2_POOL_REGISTRY') or '{}')
-            transmitters=json.loads(os.getenv('CCTP_V1_TRANSMITTERS') or '{}')
-            if not isinstance(pools,dict) or not isinstance(transmitters,dict):raise ValueError()
-            if any(not isinstance(v,dict) for v in transmitters.values()):raise ValueError()
-            if any(not isinstance(v,dict) or any(not isinstance(p,dict) for p in v.values()) for v in pools.values()):raise ValueError()
-        except (ValueError,TypeError):raise HTTPException(409,'Administrator must correct the reviewed protocol registry') from None
-        found=[];unresolved=[];source_receipts={}
-        for edge in source.result['edges']:
-            if int(edge.get('attributed_raw','0'))<=0:continue
-            try:receipt=receipt_for(db,source,edge['evidence_id'])
-            except HTTPException:continue
-            source_receipts[edge['evidence_id']]=receipt
-            config=pools.get(source.request['chain'],{}).get(edge['to'])
-            if not config:continue
-            try:
-                if not config.get('source') or not config.get('verified_at'):raise ValueError('Pool source/date absent')
-                proof=v2_swap(receipt,edge,config)
-                found.append({'kind':'swap','event_id':edge['id'],'source_evidence_id':edge['evidence_id'],'proof':proof})
-            except (ValueError,KeyError,TypeError):
-                unresolved.append({'event_id':edge['id'],'reason':'Registered pool encountered, but no unambiguous supported direct-swap proof'})
-        limits=[];tested=0;seen=set()
-        sc=transmitters.get(source.request['chain'])
-        if sc:
-            query=select(Case).where(Case.mode=='INVESTIGATION',Case.status.in_(['partial','completed']),Case.id!=source.id).order_by(Case.created.desc()).limit(100)
-            if user.role not in ('ADMIN','SUPERVISOR'):query=query.where(Case.owner==user.username)
-            for destination in db.scalars(query):
-                dc=transmitters.get(destination.request.get('chain'))
-                if not dc or destination.request.get('chain')==source.request['chain'] or not destination.result:continue
-                ids={e['evidence_id'] for e in destination.result['edges']}
-                for did in sorted(ids):
-                    try:dr=receipt_for(db,destination,did)
-                    except HTTPException:continue
-                    for sid,sr in source_receipts.items():
-                        tested+=1
-                        if tested>1000:break
-                        try:
-                            message=cctp_v1_link(sr,dr,sc,dc)
-                            proof=cctp_mint(message,source.result['edges'],dr,sc,dc)
-                            identity=(destination.request['chain'],dr['transactionHash'],proof['event_index'])
-                            if identity in seen:continue
-                            seen.add(identity)
-                            found.append({'kind':'bridge','destination_case_id':destination.id,'source_evidence_id':sid,
-                                          'destination_evidence_id':did,'proof':proof})
-                        except (ValueError,KeyError,TypeError):continue
-                    if tested>1000:break
-                if tested>1000:
-                    limits.append('Receipt pairing limit reached (1000)');break
-        return {'candidates':found,'unresolved':unresolved,'limitations':limits,
-                'scope':'Registered direct v2 swaps and CCTP v1 matches within the most recent 100 authorized finished cases; no external destination discovery',
-                'warning':'Continuations are separate asset/chain analyses. Do not sum their principals as additional loss.'}
-
-@router.post('/cases/{case_id}/continue-bridge')
-def continue_bridge(case_id:str,payload:BridgeContinuation,user=Depends(current_user)):
-    import json,os
-    from backend.investigation.bridges import cctp_v1_link
-    from backend.investigation.movements import cctp_mint
-    with Session() as db:
-        source=permitted(db,case_id,user);destination=permitted(db,payload.destination_case_id,user)
-        if source.mode!='INVESTIGATION' or destination.mode!='INVESTIGATION' or not source.result or not destination.result or source.status not in ('partial','completed') or destination.status not in ('partial','completed'):raise HTTPException(409,'Two finished investigation results required')
-        if source.request['chain']==destination.request['chain']:raise HTTPException(422,'Different chains required')
-        sr=receipt_for(db,source,payload.source_evidence_id);dr=receipt_for(db,destination,payload.destination_evidence_id)
-        if dr.get('transactionHash') not in {e['tx_hash'] for e in destination.result['edges']}:raise HTTPException(422,'Destination receipt must be a case transfer')
-        try:
-            config=json.loads(os.getenv('CCTP_V1_TRANSMITTERS') or '{}');sc=config[source.request['chain']];dc=config[destination.request['chain']]
-            proof=cctp_v1_link(sr,dr,sc,dc)
-            mint=cctp_mint(proof,source.result['edges'],dr,sc,dc)
-            mint['message_proof']=proof
-        except (KeyError,ValueError,TypeError):raise HTTPException(422,'No supported burn/mint proof; verify transmitters, messengers, tokens and matching attributed events') from None
-        return queue_continuation(db,source,user,destination.request['chain'],dr['transactionHash'],mint,[db.get(Evidence,payload.source_evidence_id),db.get(Evidence,payload.destination_evidence_id)])
-
-@router.get('/metrics')
-def metrics(user=Depends(current_user)):
-    from backend.investigation.store import AuditEvent
-    from statistics import median
-    with Session() as db:
-        query=select(Case).where(Case.mode=='INVESTIGATION').order_by(Case.created.desc()).limit(1000)
-        if user.role not in ('ADMIN','SUPERVISOR'):query=query.where(Case.owner==user.username)
-        rows=db.scalars(query).all();durations=[];reached=0;unresolved=0;partial=0;replays=[]
-        for row in rows:
-            if row.result and row.status in ('partial','completed'):
-                reached+=bool(row.result.get('exits'));unresolved+=not bool(row.result.get('exits'));partial+=row.status=='partial'
-            events=db.scalars(select(AuditEvent).where(AuditEvent.case_id==row.id)).all()
-            starts=[a.timestamp for a in events if a.action=='trace_started'];finishes=[a.timestamp for a in events if a.action=='trace_finished']
-            if row.result and row.status in ('partial','completed') and row.result.get('exits') and starts and finishes:durations.append(max(finishes)-min(starts))
-            replays.extend(a.details['matches'] for a in events if a.action=='offline_replay')
-        return {'scope':'Most recent 1000 accessible investigation runs, including monitor/continuation runs; not unique complaints',
-                'runs':len(rows),'runs_with_result':sum(bool(r.result) and r.status in ('partial','completed') for r in rows),'running_runs':sum(r.status in ('queued','running') for r in rows),'runs_reaching_reviewed_vasp':reached,'unresolved_result_runs':unresolved,
-                'partial_result_runs':partial,'failed_runs':sum(r.status=='failed' for r in rows),
-                'median_worker_seconds_for_vasp_results':median(durations) if durations else None,
-                'replay_checks':len(replays),'replay_matches':sum(replays),
-                'accuracy':'Not established without independently reviewed ground truth','recovery':'Not measured','risk_model':'No validated fraud score is deployed'}
 ````
 
 ## File: backend/requirements.txt
@@ -9369,6 +9007,8324 @@ EXPOSE 8000
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
 ````
 
+## File: new-ui/src/components/AnalyticsPanel.tsx
+````typescript
+import { useMemo, useState } from 'react';
+import {
+  ArrowDownLeft,
+  ArrowUpRight,
+  Check,
+  Copy,
+  Maximize2,
+  Minimize2,
+  X,
+} from 'lucide-react';
+import {
+  buildWalletActivitySeries,
+  type ForensicNetwork,
+} from '../engine/networkModel';
+import type {
+  CaseResult,
+  NodeRole,
+  WorkspaceLayoutMode,
+} from '../types/forensics';
+import {
+  formatRawAmount,
+  formatUtcTimestamp,
+  truncateHex,
+} from '../utils/formatters';
+
+interface AnalyticsPanelProps {
+  layoutMode: WorkspaceLayoutMode;
+  network: ForensicNetwork | null;
+  result: CaseResult | null;
+  selectedAddress: string | null;
+  selectedEdgeId: string | null;
+  onSelectAddress: (address: string) => void;
+  onSelectEdge: (edgeId: string | null) => void;
+  onToggleExpand: () => void;
+  onClose: () => void;
+  onExportEvidenceJson: () => void;
+}
+
+const ROLE_TITLES: Record<NodeRole, string> = {
+  origin: 'Origin wallet',
+  intermediate: 'Intermediate wallet',
+  boundary: 'Bridge / mixer boundary',
+  exit: 'Exchange exit',
+};
+
+/**
+ * Generates a smooth Catmull-Rom cubic Bézier path through points for the editorial spline chart.
+ */
+function buildSmoothSplinePath(pts: Array<{ x: number; y: number }>): string {
+  if (pts.length === 0) return '';
+  if (pts.length === 1) return `M ${pts[0].x} ${pts[0].y}`;
+  let d = `M ${pts[0].x.toFixed(2)} ${pts[0].y.toFixed(2)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C ${c1x.toFixed(2)} ${c1y.toFixed(2)}, ${c2x.toFixed(2)} ${c2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
+  }
+  return d;
+}
+
+export function AnalyticsPanel({
+  layoutMode,
+  network,
+  result,
+  selectedAddress,
+  selectedEdgeId,
+  onSelectAddress,
+  onSelectEdge,
+  onToggleExpand,
+  onClose,
+  onExportEvidenceJson,
+}: AnalyticsPanelProps) {
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [txFilter, setTxFilter] = useState<'all' | 'in' | 'out'>('all');
+
+  const isOpen = layoutMode !== 'global' && Boolean(network && result && selectedAddress);
+
+  const wallet = useMemo(() => {
+    if (!network || !selectedAddress) return null;
+    const idx = network.walletIndexByLower.get(selectedAddress.toLowerCase());
+    return idx !== undefined ? network.wallets[idx] : null;
+  }, [network, selectedAddress]);
+
+  const activeEdge = useMemo(() => {
+    if (!network || !selectedEdgeId) return null;
+    const idx = network.edgeIndexById.get(selectedEdgeId);
+    return idx !== undefined ? network.edges[idx].edge : null;
+  }, [network, selectedEdgeId]);
+
+  const activityBuckets = useMemo(() => {
+    if (!network || !wallet) return [];
+    return buildWalletActivitySeries(network, wallet.address, layoutMode === 'expanded' ? 12 : 8);
+  }, [network, wallet, layoutMode]);
+
+  const transfers = useMemo(() => {
+    if (!network || !wallet) return [];
+    const list: Array<{
+      id: string;
+      dir: 'in' | 'out';
+      counterparty: string;
+      txHash: string;
+      attributedRaw: string;
+      rawAmount: string;
+      decimals: number;
+      timestamp: number;
+      hop: number;
+    }> = [];
+
+    for (const eid of wallet.incomingEdgeIds) {
+      const fe = network.edges[network.edgeIndexById.get(eid) ?? -1];
+      if (!fe) continue;
+      list.push({
+        id: fe.edge.id,
+        dir: 'in',
+        counterparty: fe.edge.from,
+        txHash: fe.edge.tx_hash,
+        attributedRaw: fe.edge.attributed_raw,
+        rawAmount: fe.edge.raw_amount,
+        decimals: fe.edge.decimals,
+        timestamp: fe.edge.timestamp,
+        hop: fe.edge.hop_number,
+      });
+    }
+
+    for (const eid of wallet.outgoingEdgeIds) {
+      const fe = network.edges[network.edgeIndexById.get(eid) ?? -1];
+      if (!fe) continue;
+      list.push({
+        id: fe.edge.id,
+        dir: 'out',
+        counterparty: fe.edge.to,
+        txHash: fe.edge.tx_hash,
+        attributedRaw: fe.edge.attributed_raw,
+        rawAmount: fe.edge.raw_amount,
+        decimals: fe.edge.decimals,
+        timestamp: fe.edge.timestamp,
+        hop: fe.edge.hop_number,
+      });
+    }
+
+    list.sort((a, b) => b.timestamp - a.timestamp);
+    return list;
+  }, [network, wallet]);
+
+  const filteredTransfers = useMemo(() => {
+    if (txFilter === 'all') return transfers;
+    return transfers.filter((t) => t.dir === txFilter);
+  }, [transfers, txFilter]);
+
+  const copyText = (key: string, val: string) => {
+    navigator.clipboard?.writeText(val).catch(() => {});
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey(null), 1400);
+  };
+
+  // Continuous width transition across Global (0%), Focused (38%), Expanded (60%)
+  const widthClass =
+    layoutMode === 'expanded'
+      ? 'w-full lg:w-[60%]'
+      : layoutMode === 'focused'
+      ? 'w-full lg:w-[38%]'
+      : 'w-0 hidden';
+
+  const splineData = useMemo(() => {
+    if (activityBuckets.length < 2) return null;
+    const chartW = 420;
+    const topY = 26;
+    const baseY = 98;
+    const plotH = baseY - topY;
+    let maxVal = 0;
+    let peakInIdx = 0;
+    let peakOutIdx = 0;
+
+    activityBuckets.forEach((b, i) => {
+      if (b.inflowNum > maxVal) maxVal = b.inflowNum;
+      if (b.outflowNum > maxVal) maxVal = b.outflowNum;
+      if (b.inflowNum > activityBuckets[peakInIdx].inflowNum) peakInIdx = i;
+      if (b.outflowNum > activityBuckets[peakOutIdx].outflowNum) peakOutIdx = i;
+    });
+    const safeMax = maxVal || 1;
+    const stepX = (chartW - 36) / Math.max(1, activityBuckets.length - 1);
+
+    const inPts = activityBuckets.map((b, i) => ({
+      x: 18 + i * stepX,
+      y: baseY - (b.inflowNum / safeMax) * plotH,
+    }));
+    const outPts = activityBuckets.map((b, i) => ({
+      x: 18 + i * stepX,
+      y: baseY - (b.outflowNum / safeMax) * plotH,
+    }));
+
+    return {
+      chartW,
+      baseY,
+      inPts,
+      outPts,
+      inPath: buildSmoothSplinePath(inPts),
+      outPath: buildSmoothSplinePath(outPts),
+      peakInIdx,
+      peakOutIdx,
+      peakInVal: activityBuckets[peakInIdx].inflowNum,
+      peakOutVal: activityBuckets[peakOutIdx].outflowNum,
+    };
+  }, [activityBuckets]);
+
+  const inflowNum = wallet ? Number(wallet.attributedInRaw) : 0;
+  const outflowNum = wallet ? Number(wallet.attributedOutRaw) : 0;
+  const totalFlowNum = inflowNum + outflowNum;
+  const inflowPct = totalFlowNum > 0 ? Math.round((inflowNum / totalFlowNum) * 100) : 0;
+
+  return (
+    <aside
+      aria-label="Entity and transaction analysis"
+      aria-hidden={!isOpen}
+      style={{
+        transitionProperty: 'width, opacity',
+        transitionDuration: '650ms',
+        transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      }}
+      className={`${widthClass} shrink-0 h-full bg-[var(--surface-card)] border border-[var(--border-subtle)] rounded-[18px] flex flex-col min-h-0 overflow-hidden ${
+        isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none border-0'
+      }`}
+    >
+      {isOpen && wallet && result && (
+        <>
+          {/* Panel Header */}
+          <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3 shrink-0 bg-[var(--background)]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span
+                className={`w-3 h-3 rounded-full shrink-0 ${
+                  wallet.role === 'origin' || wallet.role === 'boundary'
+                    ? 'bg-[var(--accent)]'
+                    : 'bg-[var(--primary)]'
+                }`}
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <h2 className="font-display text-[16px] font-bold text-[var(--text)] truncate">
+                  {wallet.exitInfo ? wallet.exitInfo.name : ROLE_TITLES[wallet.role]}
+                </h2>
+                <div className="flex items-center gap-2 text-[12px] text-[var(--text-muted)] font-numeric">
+                  <span>{truncateHex(wallet.address, 8, 6)}</span>
+                  <button
+                    type="button"
+                    onClick={() => copyText('addr', wallet.address)}
+                    aria-label="Copy wallet address"
+                    className="text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                  >
+                    {copiedKey === 'addr' ? <Check size={12.5} /> : <Copy size={12.5} />}
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <span>Hop {wallet.hop}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{result.chain}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onToggleExpand}
+                aria-label={
+                  layoutMode === 'expanded'
+                    ? 'Restore focused split'
+                    : 'Expand analysis workspace'
+                }
+                className="h-8 px-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] border border-[var(--border-subtle)] text-[11.5px] font-semibold text-[var(--text)] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {layoutMode === 'expanded' ? (
+                  <>
+                    <Minimize2 size={12} strokeWidth={1.8} />
+                    <span>62 / 38</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 size={12} strokeWidth={1.8} />
+                    <span>Expand</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close analytics panel"
+                className="w-8 h-8 inline-flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              >
+                <X size={15} strokeWidth={1.8} />
+              </button>
+            </div>
+          </div>
+
+          {/* Scrollable Analytical Cards */}
+          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+            {/* Selected Transfer Detail (when a relationship edge is clicked) */}
+            {activeEdge && (
+              <section className="rounded-[15px] bg-[var(--surface-accent)] border border-[var(--accent)] p-4">
+                <div className="flex items-center justify-between gap-2 mb-2.5">
+                  <h3 className="font-display text-[14px] font-bold text-[var(--text)]">
+                    Selected relationship · Hop {activeEdge.hop_number}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => onSelectEdge(null)}
+                    className="text-[11.5px] font-semibold text-[var(--primary-deep)] hover:underline cursor-pointer"
+                  >
+                    Clear edge
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-[12px]">
+                  <div className="sm:col-span-2 flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-muted)]">Transaction hash</span>
+                    <span className="font-numeric font-medium text-[var(--text)] flex items-center gap-1.5">
+                      <span>{truncateHex(activeEdge.tx_hash, 12, 8)}</span>
+                      <button
+                        type="button"
+                        onClick={() => copyText('tx', activeEdge.tx_hash)}
+                        aria-label="Copy transaction hash"
+                        className="text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+                      >
+                        {copiedKey === 'tx' ? <Check size={12} /> : <Copy size={12} />}
+                      </button>
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-muted)]">Source</span>
+                    <button
+                      type="button"
+                      onClick={() => onSelectAddress(activeEdge.from)}
+                      className="font-numeric font-semibold text-[var(--primary-deep)] hover:underline cursor-pointer"
+                    >
+                      {truncateHex(activeEdge.from, 7, 5)}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-muted)]">Destination</span>
+                    <button
+                      type="button"
+                      onClick={() => onSelectAddress(activeEdge.to)}
+                      className="font-numeric font-semibold text-[var(--primary-deep)] hover:underline cursor-pointer"
+                    >
+                      {truncateHex(activeEdge.to, 7, 5)}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-muted)]">Attributed amount</span>
+                    <span className="font-numeric font-bold text-[var(--text)]">
+                      {formatRawAmount(activeEdge.attributed_raw, activeEdge.decimals, result.asset)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-muted)]">Timestamp</span>
+                    <span className="font-numeric text-[var(--text)]">
+                      {formatUtcTimestamp(activeEdge.timestamp)}
+                    </span>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Full Identity & Attributed Flow Metrics */}
+            <section className="rounded-[15px] bg-[var(--background)] border border-[var(--border-subtle)] p-4 space-y-3.5">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[11.5px] font-medium text-[var(--text-muted)]">
+                  Full address
+                </span>
+                <span className="font-numeric text-[11.5px] font-medium text-[var(--text)] break-all text-right">
+                  {wallet.address}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 pt-3 border-t border-[var(--border-subtle)]">
+                <div className="min-w-0">
+                  <div className="text-[11px] text-[var(--text-muted)]">Attributed inflow</div>
+                  <div
+                    title={result.asset}
+                    className="font-display font-numeric text-[14px] font-bold text-[var(--text)] mt-0.5 break-words"
+                  >
+                    {formatRawAmount(wallet.attributedInRaw, result.decimals, result.asset)}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-[var(--text-muted)]">Attributed outflow</div>
+                  <div
+                    title={result.asset}
+                    className="font-display font-numeric text-[14px] font-bold text-[var(--text)] mt-0.5 break-words"
+                  >
+                    {formatRawAmount(wallet.attributedOutRaw, result.decimals, result.asset)}
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-[var(--text-muted)]">Observed transfers</div>
+                  <div className="font-display font-numeric text-[14px] font-bold text-[var(--text)] mt-0.5 break-words">
+                    {wallet.incomingEdgeIds.length} in · {wallet.outgoingEdgeIds.length} out
+                  </div>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-[var(--text-muted)]">Downstream reach</div>
+                  <div className="font-display font-numeric text-[14px] font-bold text-[var(--text)] mt-0.5 break-words">
+                    {wallet.downstreamExitAddresses.length} exits · {wallet.downstreamBoundaryAddresses.length} bnd
+                  </div>
+                </div>
+              </div>
+
+              {totalFlowNum > 0 && (
+                <div className="pt-1">
+                  <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-muted)] mb-1.5">
+                    <span>Inflow share ({inflowPct}%)</span>
+                    <span>Outflow share ({100 - inflowPct}%)</span>
+                  </div>
+                  <div className="h-2 w-full bg-[var(--surface-card)] rounded-full overflow-hidden flex">
+                    <div
+                      className="h-full bg-[var(--primary)]"
+                      style={{
+                        width: `${inflowPct}%`,
+                        transition: 'width 600ms cubic-bezier(0.22, 1, 0.36, 1)',
+                      }}
+                    />
+                    <div
+                      className="h-full bg-[var(--accent)]"
+                      style={{
+                        width: `${100 - inflowPct}%`,
+                        transition: 'width 600ms cubic-bezier(0.22, 1, 0.36, 1)',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {(wallet.exitInfo || wallet.boundaryInfo) && (
+                <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <span className="text-[var(--text-muted)]">Attribution</span>
+                  <div className="text-right">
+                    <span className="text-[var(--text)] font-semibold">
+                      {wallet.exitInfo
+                        ? `${wallet.exitInfo.name} (${wallet.exitInfo.kind})`
+                        : `${wallet.boundaryInfo!.kind} (${wallet.boundaryInfo!.status})`}
+                    </span>
+                    <span className="text-[var(--text-muted)] ml-2 text-[11px]">
+                      {wallet.exitInfo?.source || wallet.boundaryInfo?.source}
+                    </span>
+                    {wallet.exitInfo?.compliance_contact && (
+                      <div className="text-[11px] font-numeric text-[var(--primary-deep)]">
+                        {wallet.exitInfo.compliance_contact}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Editorial Dark-Ink Spline Activity Chart (mirrors reference dual-curve chart with peak badges) */}
+            {splineData && (
+              <section className="rounded-[16px] bg-[var(--text)] text-[var(--background)] p-4">
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="font-display text-[14px] font-bold text-[var(--background)]">
+                    Observed transfer activity
+                  </h3>
+                  <div className="flex items-center gap-3 text-[11px] text-[color-mix(in_srgb,var(--background)_75%,transparent)]">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-[var(--primary)]" aria-hidden="true" />
+                      <span>Inflow</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-[var(--accent)]" aria-hidden="true" />
+                      <span>Outflow</span>
+                    </span>
+                  </div>
+                </div>
+
+                <svg
+                  viewBox={`0 0 ${splineData.chartW} 120`}
+                  className="w-full h-[120px] overflow-visible"
+                  role="img"
+                  aria-label="Chronological inflow and outflow volume chart"
+                >
+                  <line
+                    x1={12}
+                    y1={splineData.baseY}
+                    x2={splineData.chartW - 12}
+                    y2={splineData.baseY}
+                    stroke="currentColor"
+                    strokeOpacity={0.14}
+                    strokeWidth={1}
+                  />
+
+                  {/* Subtle vertical highlight column at peak inflow */}
+                  {splineData.peakInVal > 0 && (
+                    <rect
+                      x={splineData.inPts[splineData.peakInIdx].x - 10}
+                      y={splineData.inPts[splineData.peakInIdx].y}
+                      width={20}
+                      height={Math.max(
+                        0,
+                        splineData.baseY - splineData.inPts[splineData.peakInIdx].y
+                      )}
+                      rx={4}
+                      fill="currentColor"
+                      fillOpacity={0.07}
+                    />
+                  )}
+
+                  {/* Outflow curve in Fibonacci Accent Gold */}
+                  <path
+                    d={splineData.outPath}
+                    fill="none"
+                    stroke="var(--accent)"
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                  />
+
+                  {/* Inflow curve in Fibonacci Primary Violet */}
+                  <path
+                    d={splineData.inPath}
+                    fill="none"
+                    stroke="var(--primary)"
+                    strokeWidth={2.2}
+                    strokeLinecap="round"
+                  />
+
+                  {/* Peak node markers & floating badges */}
+                  {splineData.peakInVal > 0 && (
+                    <g>
+                      <circle
+                        cx={splineData.inPts[splineData.peakInIdx].x}
+                        cy={splineData.inPts[splineData.peakInIdx].y}
+                        r={4}
+                        fill="var(--background)"
+                        stroke="var(--primary)"
+                        strokeWidth={2}
+                      />
+                      <rect
+                        x={splineData.inPts[splineData.peakInIdx].x - 22}
+                        y={splineData.inPts[splineData.peakInIdx].y - 24}
+                        width={44}
+                        height={17}
+                        rx={8.5}
+                        fill="var(--primary)"
+                      />
+                      <text
+                        x={splineData.inPts[splineData.peakInIdx].x}
+                        y={splineData.inPts[splineData.peakInIdx].y - 12.5}
+                        textAnchor="middle"
+                        fill="var(--text)"
+                        fontSize="9.5"
+                        fontWeight="700"
+                        fontFamily="Plus Jakarta Sans, sans-serif"
+                      >
+                        In peak
+                      </text>
+                    </g>
+                  )}
+
+                  {splineData.peakOutVal > 0 && splineData.peakOutIdx !== splineData.peakInIdx && (
+                    <g>
+                      <circle
+                        cx={splineData.outPts[splineData.peakOutIdx].x}
+                        cy={splineData.outPts[splineData.peakOutIdx].y}
+                        r={4}
+                        fill="var(--background)"
+                        stroke="var(--accent)"
+                        strokeWidth={2}
+                      />
+                      <rect
+                        x={splineData.outPts[splineData.peakOutIdx].x - 24}
+                        y={splineData.outPts[splineData.peakOutIdx].y - 24}
+                        width={48}
+                        height={17}
+                        rx={8.5}
+                        fill="var(--accent)"
+                      />
+                      <text
+                        x={splineData.outPts[splineData.peakOutIdx].x}
+                        y={splineData.outPts[splineData.peakOutIdx].y - 12.5}
+                        textAnchor="middle"
+                        fill="var(--text)"
+                        fontSize="9.5"
+                        fontWeight="700"
+                        fontFamily="Plus Jakarta Sans, sans-serif"
+                      >
+                        Out peak
+                      </text>
+                    </g>
+                  )}
+
+                  {activityBuckets.map((b, i) => (
+                    <text
+                      key={`${b.label}-${i}`}
+                      x={splineData.inPts[i].x}
+                      y={114}
+                      textAnchor="middle"
+                      fill="currentColor"
+                      fillOpacity={0.58}
+                      fontSize="9.5"
+                      fontFamily="Plus Jakarta Sans, sans-serif"
+                    >
+                      {b.label}
+                    </text>
+                  ))}
+                </svg>
+              </section>
+            )}
+
+            {/* Linked Findings */}
+            <section className="rounded-[15px] bg-[var(--background)] border border-[var(--border-subtle)] p-4">
+              <div className="flex items-center justify-between mb-2">
+                <h3 className="font-display text-[14px] font-bold text-[var(--text)]">
+                  Linked findings
+                </h3>
+                <span className="text-[12px] font-numeric font-semibold text-[var(--primary-deep)]">
+                  {wallet.findingIndices.length}
+                </span>
+              </div>
+
+              {wallet.findingIndices.length === 0 ? (
+                <p className="text-[12px] text-[var(--text-muted)]">
+                  No automated forensic findings attached directly to this wallet.
+                </p>
+              ) : (
+                <div className="divide-y divide-[var(--border-subtle)]">
+                  {wallet.findingIndices.map((fi) => {
+                    const f = result.findings[fi];
+                    if (!f) return null;
+                    return (
+                      <div key={`${f.rule}-${fi}`} className="py-2.5 first:pt-1 last:pb-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12.5px] font-semibold text-[var(--text)]">
+                            {f.rule}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-[var(--surface-accent)] text-[10.5px] font-semibold text-[var(--accent-deep)]">
+                            {f.classification}
+                          </span>
+                        </div>
+                        <p className="text-[12px] text-[var(--text-muted)] mt-1 leading-snug">
+                          {f.explanation}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Transaction History Table */}
+            <section className="rounded-[15px] bg-[var(--background)] border border-[var(--border-subtle)] p-4">
+              <div className="flex items-center justify-between gap-3 mb-2.5">
+                <h3 className="font-display text-[14px] font-bold text-[var(--text)]">
+                  Transaction history
+                </h3>
+                <div
+                  className="flex items-center gap-1 bg-[var(--surface-card)] p-0.5 rounded-full"
+                  role="group"
+                  aria-label="Filter transfer direction"
+                >
+                  {(['all', 'in', 'out'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setTxFilter(mode)}
+                      className={`h-6 px-2.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors ${
+                        txFilter === mode
+                          ? 'bg-[var(--text)] text-[var(--background)]'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                      }`}
+                    >
+                      {mode === 'all' ? `All (${transfers.length})` : mode === 'in' ? 'In' : 'Out'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredTransfers.length === 0 ? (
+                <p className="text-[12px] text-[var(--text-muted)]">No matching transfers.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-[11.5px]">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                        <th className="py-1.5 pr-2 font-semibold">Dir</th>
+                        <th className="py-1.5 pr-2 font-semibold">Counterparty</th>
+                        <th className="py-1.5 pr-2 font-semibold text-right">Attributed</th>
+                        <th className="py-1.5 font-semibold text-right">Time UTC</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {filteredTransfers.slice(0, 40).map((t) => {
+                        const isSelected = t.id === selectedEdgeId;
+                        return (
+                          <tr
+                            key={t.id}
+                            onClick={() => onSelectEdge(isSelected ? null : t.id)}
+                            className={`h-[34px] cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-[var(--surface-hover)]'
+                                : 'hover:bg-[var(--surface-card)]'
+                            }`}
+                          >
+                            <td className="py-1.5 pr-2 whitespace-nowrap font-semibold">
+                              <span
+                                className={`inline-flex items-center gap-1 ${
+                                  t.dir === 'in'
+                                    ? 'text-[var(--primary-deep)]'
+                                    : 'text-[var(--accent-deep)]'
+                                }`}
+                              >
+                                {t.dir === 'in' ? (
+                                  <ArrowDownLeft size={12} aria-hidden="true" />
+                                ) : (
+                                  <ArrowUpRight size={12} aria-hidden="true" />
+                                )}
+                                <span>{t.dir === 'in' ? 'In' : 'Out'}</span>
+                              </span>
+                            </td>
+                            <td className="py-1.5 pr-2 font-numeric text-[var(--text)] whitespace-nowrap">
+                              {truncateHex(t.counterparty, 6, 4)}
+                            </td>
+                            <td className="py-1.5 pr-2 font-numeric font-semibold text-right text-[var(--text)] whitespace-nowrap">
+                              {formatRawAmount(t.attributedRaw, t.decimals, result.asset)}
+                            </td>
+                            <td className="py-1.5 font-numeric text-right text-[var(--text-muted)] whitespace-nowrap">
+                              {formatUtcTimestamp(t.timestamp).slice(11, 19)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Evidence References */}
+            <section className="rounded-[15px] bg-[var(--background)] border border-[var(--border-subtle)] p-4">
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <h3 className="font-display text-[14px] font-bold text-[var(--text)]">
+                  Evidence references ({wallet.evidenceIds.length})
+                </h3>
+                <button
+                  type="button"
+                  onClick={onExportEvidenceJson}
+                  className="text-[12px] font-semibold text-[var(--primary-deep)] hover:underline cursor-pointer"
+                >
+                  Export JSON
+                </button>
+              </div>
+              {wallet.evidenceIds.length === 0 ? (
+                <p className="text-[12px] text-[var(--text-muted)]">
+                  No evidence records attached.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5 font-numeric text-[11px] text-[var(--text-muted)]">
+                  {wallet.evidenceIds.map((eid) => (
+                    <span
+                      key={eid}
+                      className="px-2 py-0.5 rounded-[6px] bg-[var(--surface-card)] border border-[var(--border-subtle)]"
+                    >
+                      {eid}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        </>
+      )}
+    </aside>
+  );
+}
+````
+
+## File: new-ui/src/components/AuthScreen.tsx
+````typescript
+import { useState, type FormEvent } from 'react';
+import { ArrowUpRight, Lock, LogIn } from 'lucide-react';
+import { ApiError, apiClient } from '../api/client';
+import type { AuthMeResponse } from '../types/forensics';
+
+interface AuthScreenProps {
+  onSuccess: (user: AuthMeResponse) => void;
+  isLocalSandbox: boolean;
+}
+
+export function AuthScreen({ onSuccess, isLocalSandbox }: AuthScreenProps) {
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const performLogin = async (user: string, pass: string) => {
+    setError(null);
+    setSubmitting(true);
+    try {
+      const authed = await apiClient.login(user, pass);
+      onSuccess(authed);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setError(err.detail || 'Authentication failed.');
+      } else {
+        setError('Unable to reach authentication service.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmedUser = username.trim();
+    if (!trimmedUser || !password) {
+      setError('Enter both username and password.');
+      return;
+    }
+    await performLogin(trimmedUser, password);
+  };
+
+  const handleOneClickLogin = async () => {
+    await performLogin('admin', 'admin123');
+  };
+
+  return (
+    <main className="min-h-screen w-full bg-[var(--background)] text-[var(--text)] flex items-center justify-center p-4 sm:p-8 overflow-y-auto">
+      <div className="w-full max-w-[920px] grid grid-cols-1 md:grid-cols-12 rounded-[22px] overflow-hidden border border-[var(--border-subtle)] bg-[var(--surface-card)] shadow-[0_24px_64px_color-mix(in_srgb,var(--text)_10%,transparent)]">
+        {/* Left Editorial Showcase (mirrors workspace dark-ink rail + Fibonacci violet & gold cards) */}
+        <section className="md:col-span-5 bg-[var(--text)] text-[var(--background)] p-7 sm:p-8 flex flex-col justify-between gap-8">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-[10px] bg-[var(--primary)] text-[var(--text)] flex items-center justify-center">
+                <Lock size={16} strokeWidth={2} aria-hidden="true" />
+              </div>
+              <span className="font-display text-[21px] font-bold tracking-tight text-[var(--background)]">
+                TraceX
+              </span>
+            </div>
+
+            <h2 className="font-display text-[26px] sm:text-[28px] font-bold leading-[1.15] mt-8 text-[var(--background)]">
+              Graph-first blockchain forensic intelligence.
+            </h2>
+            <p className="mt-3 text-[13px] leading-relaxed text-[color-mix(in_srgb,var(--background)_72%,transparent)]">
+              Trace attributed fund flows hop-by-hop across wallets, isolate bridge boundaries, and inspect verifiable evidence bundles in 2D or 3D plane projection.
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            <div className="rounded-[14px] bg-[var(--primary)] text-[var(--text)] p-4 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider opacity-80">
+                  Spatial topology
+                </div>
+                <div className="font-display text-[17px] font-bold mt-0.5">
+                  2D & 3D Plane Views
+                </div>
+              </div>
+              <span className="w-8 h-8 rounded-full bg-[var(--text)] text-[var(--background)] flex items-center justify-center shrink-0">
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </span>
+            </div>
+
+            <div className="rounded-[14px] bg-[var(--accent)] text-[var(--text)] p-4 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wider opacity-80">
+                  Case evidence
+                </div>
+                <div className="font-display text-[17px] font-bold mt-0.5">
+                  Auditable Attribution
+                </div>
+              </div>
+              <span className="w-8 h-8 rounded-full bg-[var(--text)] text-[var(--background)] flex items-center justify-center shrink-0">
+                <ArrowUpRight size={15} aria-hidden="true" />
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* Right Sign-In Form */}
+        <section
+          aria-labelledby="auth-heading"
+          className="md:col-span-7 p-7 sm:p-10 flex flex-col justify-center bg-[var(--background)]"
+        >
+          <div className="max-w-[360px] w-full mx-auto">
+            <span className="inline-block text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[var(--primary-deep)]">
+              Analyst Access
+            </span>
+            <h1
+              id="auth-heading"
+              className="font-display text-[26px] font-bold text-[var(--text)] mt-1"
+            >
+              Sign in to TraceX
+            </h1>
+            <p className="text-[13px] text-[var(--text-muted)] mt-1.5 mb-6">
+              Access active investigations, transaction trees, and verified forensic reports.
+            </p>
+
+            <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+              <div>
+                <label
+                  htmlFor="login-username"
+                  className="block text-[12.5px] font-semibold text-[var(--text)] mb-1.5"
+                >
+                  Username
+                </label>
+                <input
+                  id="login-username"
+                  name="username"
+                  type="text"
+                  autoComplete="username"
+                  required
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="analyst"
+                  className="w-full h-10 px-3.5 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[13.5px] text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="login-password"
+                  className="block text-[12.5px] font-semibold text-[var(--text)] mb-1.5"
+                >
+                  Password
+                </label>
+                <input
+                  id="login-password"
+                  name="password"
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-10 px-3.5 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[13.5px] text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
+                />
+              </div>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="text-[12.5px] text-[var(--text)] bg-[var(--surface-accent)] border border-[var(--accent-deep)] rounded-[10px] px-3.5 py-2.5"
+                >
+                  {error}
+                </div>
+              )}
+
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full h-10 rounded-[10px] bg-[var(--primary)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] text-[13.5px] font-semibold transition-all cursor-pointer"
+                >
+                  {submitting ? 'Signing in…' : 'Sign In'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleOneClickLogin}
+                  disabled={submitting}
+                  className="w-full h-10 rounded-[10px] bg-[var(--accent)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] text-[13.5px] font-semibold inline-flex items-center justify-center gap-2 transition-all cursor-pointer"
+                >
+                  <LogIn size={15} strokeWidth={1.9} aria-hidden="true" />
+                  <span>One-Click Login</span>
+                </button>
+              </div>
+            </form>
+
+            {isLocalSandbox && (
+              <div className="mt-6 pt-4 border-t border-[var(--border-subtle)] text-[12px] text-[var(--text-muted)] font-numeric">
+                Sandbox accounts: admin / admin123 · analyst / analyst123
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </main>
+  );
+}
+````
+
+## File: new-ui/src/components/CasesDrawer.tsx
+````typescript
+import { useMemo, useState } from 'react';
+import { ArrowUpRight, Plus, Search, X } from 'lucide-react';
+import type { CaseRecord } from '../types/forensics';
+import { formatStatusLabel } from '../utils/formatters';
+
+interface CasesDrawerProps {
+  open: boolean;
+  cases: CaseRecord[];
+  activeCaseId: string | null;
+  onSelectCase: (caseId: string) => void;
+  onOpenNewCase: () => void;
+  onClose: () => void;
+}
+
+export function CasesDrawer({
+  open,
+  cases,
+  activeCaseId,
+  onSelectCase,
+  onOpenNewCase,
+  onClose,
+}: CasesDrawerProps) {
+  const [query, setQuery] = useState('');
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return cases;
+    return cases.filter(
+      (c) =>
+        c.reference.toLowerCase().includes(q) ||
+        c.mode.toLowerCase().includes(q) ||
+        c.status.toLowerCase().includes(q)
+    );
+  }, [cases, query]);
+
+  if (!open) return null;
+
+  return (
+    <aside
+      aria-label="Case navigation"
+      className="w-full lg:w-[340px] shrink-0 h-full bg-[var(--surface-card)] border border-[var(--border-subtle)] rounded-[18px] flex flex-col overflow-hidden"
+    >
+      <div className="px-4 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-baseline gap-2">
+          <h2 className="font-display text-[16px] font-bold text-[var(--text)]">
+            Investigations
+          </h2>
+          <span className="text-[12px] font-numeric font-semibold text-[var(--primary-deep)]">
+            {cases.length}
+          </span>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              onClose();
+              onOpenNewCase();
+            }}
+            aria-label="Create new case"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-full bg-[var(--primary)] text-[var(--text)] hover:brightness-95 cursor-pointer"
+          >
+            <Plus size={15} strokeWidth={2.1} />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close cases drawer"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+          >
+            <X size={15} strokeWidth={1.8} />
+          </button>
+        </div>
+      </div>
+
+      {cases.length > 2 && (
+        <div className="px-3.5 py-2.5 border-b border-[var(--border-subtle)] shrink-0">
+          <div className="relative">
+            <Search
+              size={14}
+              className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-subtle)]"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter cases…"
+              aria-label="Filter cases"
+              className="w-full h-9 pl-9 pr-3 rounded-[10px] bg-[var(--background)] border border-[var(--border-subtle)] text-[12.5px] text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+        </div>
+      )}
+
+      <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+        {filtered.length === 0 ? (
+          <p className="p-3 text-[12.5px] text-[var(--text-muted)]">
+            {cases.length === 0
+              ? 'No cases recorded yet. Start a new forensic trace.'
+              : 'No matching cases.'}
+          </p>
+        ) : (
+          filtered.map((c) => {
+            const isActive = c.id === activeCaseId;
+            return (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => {
+                  onSelectCase(c.id);
+                  onClose();
+                }}
+                className={`w-full text-left p-3.5 rounded-[14px] border transition-colors cursor-pointer ${
+                  isActive
+                    ? 'bg-[var(--text)] text-[var(--background)] border-[var(--text)]'
+                    : 'bg-[var(--background)] hover:bg-[var(--surface-hover)] text-[var(--text)] border-[var(--border-subtle)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-display font-numeric text-[14px] font-bold truncate">
+                    {c.reference}
+                  </span>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${
+                      isActive
+                        ? 'bg-[var(--accent)] text-[var(--text)]'
+                        : 'bg-[var(--surface-card)] text-[var(--primary-deep)]'
+                    }`}
+                  >
+                    {formatStatusLabel(c.status)}
+                  </span>
+                </div>
+                <div
+                  className={`text-[12px] mt-1.5 flex items-center justify-between gap-2 ${
+                    isActive ? 'opacity-80' : 'text-[var(--text-muted)]'
+                  }`}
+                >
+                  <span className="truncate">
+                    {c.mode === 'DEMONSTRATION' ? 'Demonstration' : 'Investigation'}
+                    {c.result
+                      ? ` · ${c.result.nodes.length.toLocaleString()} wallets · ${c.result.chain}`
+                      : ''}
+                  </span>
+                  <ArrowUpRight size={14} className="shrink-0 opacity-75" aria-hidden="true" />
+                </div>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+}
+````
+
+## File: new-ui/src/components/InvestigationStrip.tsx
+````typescript
+import { ArrowUpRight } from 'lucide-react';
+import type { CaseRecord } from '../types/forensics';
+import { deriveCaseKpis } from '../utils/formatters';
+
+interface InvestigationStripProps {
+  activeCase: CaseRecord | null;
+  clusterCount: number;
+  findingsCount: number;
+  findingsOpen: boolean;
+  onToggleFindings: () => void;
+}
+
+export function InvestigationStrip({
+  activeCase,
+  clusterCount,
+  findingsCount,
+  findingsOpen,
+  onToggleFindings,
+}: InvestigationStripProps) {
+  const kpis = deriveCaseKpis(activeCase?.result);
+  const hasResult = Boolean(activeCase?.result);
+
+  return (
+    <section
+      aria-label="Investigation summary"
+      className="shrink-0 px-3.5 sm:px-5 pb-3 grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3"
+    >
+      {/* Tile 1: Traced Principal (Fibonacci Accent Gold card matching reference left card) */}
+      <div className="rounded-[15px] bg-[var(--accent)] text-[var(--text)] px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2 min-w-0">
+        <div className="min-w-0">
+          <div className="text-[11px] sm:text-[11.5px] font-semibold opacity-80 truncate">
+            Traced Principal
+          </div>
+          <div
+            className="font-display font-numeric text-[16px] sm:text-[19px] font-bold leading-tight mt-0.5 truncate"
+            data-testid="kpi-principal"
+          >
+            {kpis.tracedPrincipal}
+          </div>
+        </div>
+        <span
+          className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-[var(--text)] text-[var(--background)] flex items-center justify-center shrink-0"
+          aria-hidden="true"
+        >
+          <ArrowUpRight size={13} strokeWidth={2} />
+        </span>
+      </div>
+
+      {/* Tile 2: Wallets Examined (Fibonacci Primary Violet card matching reference center card) */}
+      <div className="rounded-[15px] bg-[var(--primary)] text-[var(--text)] px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2 min-w-0">
+        <div className="min-w-0">
+          <div className="text-[11px] sm:text-[11.5px] font-semibold opacity-85 truncate">
+            Wallets Examined
+          </div>
+          <div className="flex items-baseline gap-1.5 mt-0.5 min-w-0">
+            <span
+              className="font-display font-numeric text-[16px] sm:text-[19px] font-bold leading-tight shrink-0"
+              data-testid="kpi-wallets"
+            >
+              {hasResult ? kpis.walletsExamined.toLocaleString() : '—'}
+            </span>
+            {hasResult && clusterCount > 0 && (
+              <span className="text-[10.5px] sm:text-[11px] font-medium opacity-80 truncate hidden sm:inline">
+                · {clusterCount} clusters
+              </span>
+            )}
+          </div>
+        </div>
+        <span
+          className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-[var(--text)] text-[var(--background)] flex items-center justify-center shrink-0"
+          aria-hidden="true"
+        >
+          <ArrowUpRight size={13} strokeWidth={2} />
+        </span>
+      </div>
+
+      {/* Tile 3: Observed Transfers (Tonal Surface Card) */}
+      <div className="rounded-[15px] bg-[var(--surface-card)] border border-[var(--border-subtle)] text-[var(--text)] px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2 min-w-0">
+        <div className="min-w-0">
+          <div className="text-[11px] sm:text-[11.5px] font-semibold text-[var(--text-muted)] truncate">
+            Observed Transfers
+          </div>
+          <div className="flex items-baseline gap-1.5 mt-0.5">
+            <span
+              className="font-display font-numeric text-[16px] sm:text-[19px] font-bold leading-tight"
+              data-testid="kpi-transfers"
+            >
+              {hasResult ? kpis.observedTransfers.toLocaleString() : '—'}
+            </span>
+            {hasResult && (
+              <span className="text-[11px] text-[var(--text-muted)] truncate hidden sm:inline">
+                · {kpis.coverageText}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Tile 4: Exits & Boundaries + Quick Findings Trigger */}
+      <button
+        type="button"
+        onClick={onToggleFindings}
+        aria-expanded={findingsOpen}
+        className={`rounded-[15px] border px-3 sm:px-4 py-2.5 flex items-center justify-between gap-1.5 sm:gap-2 min-w-0 text-left transition-colors cursor-pointer ${
+          findingsOpen
+            ? 'bg-[var(--text)] text-[var(--background)] border-[var(--text)]'
+            : 'bg-[var(--surface-accent)] hover:brightness-95 border-[var(--border-subtle)] text-[var(--text)]'
+        }`}
+      >
+        <div className="min-w-0">
+          <div
+            className={`text-[11px] sm:text-[11.5px] font-semibold truncate ${
+              findingsOpen ? 'opacity-80' : 'text-[var(--text-muted)]'
+            }`}
+          >
+            Exits &amp; Boundaries
+          </div>
+          <div
+            className="font-display font-numeric text-[14px] sm:text-[17px] font-bold leading-tight mt-0.5 truncate"
+            data-testid="kpi-exits"
+          >
+            {hasResult
+              ? `${kpis.exitsCount} exits · ${kpis.boundariesCount} bnd`
+              : '—'}
+          </div>
+        </div>
+        <span
+          className={`shrink-0 px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-semibold font-numeric ${
+            findingsOpen
+              ? 'bg-[var(--accent)] text-[var(--text)]'
+              : 'bg-[var(--text)] text-[var(--background)]'
+          }`}
+        >
+          {findingsCount} flags
+        </span>
+      </button>
+    </section>
+  );
+}
+````
+
+## File: new-ui/src/components/NewCaseModal.tsx
+````typescript
+import { useState, type FormEvent } from 'react';
+import { ChevronDown, ChevronRight, X } from 'lucide-react';
+import { ApiError, apiClient } from '../api/client';
+import type { CaseRecord, SupportedChain } from '../types/forensics';
+import { isTransactionHash } from '../utils/formatters';
+
+interface NewCaseModalProps {
+  open: boolean;
+  onClose: () => void;
+  onCaseCreated: (created: CaseRecord) => void;
+}
+
+const CHAINS: SupportedChain[] = ['ETH', 'POLYGON', 'BSC', 'TRON'];
+
+export function NewCaseModal({ open, onClose, onCaseCreated }: NewCaseModalProps) {
+  const [chain, setChain] = useState<SupportedChain>('ETH');
+  const [targetInput, setTargetInput] = useState('');
+  const [reference, setReference] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const [eventIndex, setEventIndex] = useState('0');
+  const [maxHops, setMaxHops] = useState('4');
+  const [maxNodes, setMaxNodes] = useState('250');
+  const [endTimestamp, setEndTimestamp] = useState('');
+  const [includeInternal, setIncludeInternal] = useState(false);
+
+  const [submitting, setSubmitting] = useState(false);
+  const [loadingDemo, setLoadingDemo] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const parseAdvancedOptions = () => {
+    const parsedEventIndex = Number.parseInt(eventIndex, 10);
+    const parsedMaxHops = Number.parseInt(maxHops, 10);
+    const parsedMaxNodes = Number.parseInt(maxNodes, 10);
+    let parsedEndTs: number | undefined;
+
+    if (endTimestamp.trim()) {
+      const numeric = Number(endTimestamp.trim());
+      if (Number.isFinite(numeric) && numeric > 0) {
+        parsedEndTs = Math.floor(numeric);
+      } else {
+        const ms = Date.parse(endTimestamp.trim());
+        if (!Number.isNaN(ms)) parsedEndTs = Math.floor(ms / 1000);
+      }
+    }
+
+    return {
+      event_index: Number.isFinite(parsedEventIndex) ? parsedEventIndex : undefined,
+      max_hops: Number.isFinite(parsedMaxHops) ? parsedMaxHops : undefined,
+      max_nodes: Number.isFinite(parsedMaxNodes) ? parsedMaxNodes : undefined,
+      end_timestamp: parsedEndTs,
+      include_internal: includeInternal,
+    };
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanedTarget = targetInput.trim();
+    const cleanedRef = reference.trim();
+
+    if (!cleanedTarget) {
+      setError('Enter a transaction hash or wallet address.');
+      return;
+    }
+    if (!cleanedRef) {
+      setError('Enter a case reference.');
+      return;
+    }
+
+    setError(null);
+    setSubmitting(true);
+    const adv = parseAdvancedOptions();
+
+    try {
+      let created: CaseRecord;
+      if (isTransactionHash(cleanedTarget)) {
+        const complaint = await apiClient.fromTransaction({
+          chain,
+          tx_hash: cleanedTarget,
+          event_index: adv.event_index,
+          reference: cleanedRef,
+        });
+        created = await apiClient.confirmComplaint({
+          complaint_id: complaint.complaint_id || complaint.id,
+          candidate_id: complaint.candidates?.[0]?.id,
+          chain,
+          tx_hash: cleanedTarget,
+          reference: cleanedRef,
+          event_index: adv.event_index,
+          max_hops: adv.max_hops,
+          max_nodes: adv.max_nodes,
+          end_timestamp: adv.end_timestamp,
+          include_internal: adv.include_internal,
+        });
+      } else {
+        created = await apiClient.createCase({
+          chain,
+          address: cleanedTarget,
+          reference: cleanedRef,
+          mode: 'INVESTIGATION',
+          ...adv,
+        });
+      }
+
+      onCaseCreated(created);
+      onClose();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setError(err.detail || 'Failed to create case.');
+      } else {
+        setError('Unable to submit new case.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLoadDemo = async () => {
+    setError(null);
+    setLoadingDemo(true);
+    try {
+      const demoRef =
+        reference.trim() || `DEMO-SCAM-${String(Math.floor(Date.now() / 1000) % 10000)}`;
+      const created = await apiClient.createCase({
+        chain,
+        reference: demoRef,
+        mode: 'DEMONSTRATION',
+        tx_hash: '0x' + 'a'.repeat(64),
+        event_index: 0,
+        max_hops: 8,
+        max_nodes: 1000,
+        demo_preset: 'top_tier_scam',
+      });
+      onCaseCreated(created);
+      onClose();
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setError(err.detail || 'Failed to create demonstration case.');
+      } else {
+        setError('Unable to create demonstration case.');
+      }
+    } finally {
+      setLoadingDemo(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[var(--text)]/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="new-case-title"
+    >
+      <div className="w-full max-w-[470px] bg-[var(--background)] border border-[var(--border-strong)] rounded-[20px] overflow-hidden shadow-2xl">
+        <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-center justify-between bg-[var(--surface-card)]">
+          <h2 id="new-case-title" className="font-display text-[17px] font-bold text-[var(--text)]">
+            New Forensic Case
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close new case dialog"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+          >
+            <X size={16} strokeWidth={1.8} />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-5 space-y-4" noValidate>
+          <div>
+            <label
+              htmlFor="case-chain"
+              className="block text-[12px] font-semibold text-[var(--text)] mb-1.5"
+            >
+              Chain
+            </label>
+            <select
+              id="case-chain"
+              value={chain}
+              onChange={(e) => setChain(e.target.value as SupportedChain)}
+              className="w-full h-10 px-3 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[13px] text-[var(--text)] focus:outline-none focus:border-[var(--primary)]"
+            >
+              {CHAINS.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="case-target"
+              className="block text-[12px] font-semibold text-[var(--text)] mb-1.5"
+            >
+              Transaction Hash or Wallet Address
+            </label>
+            <input
+              id="case-target"
+              type="text"
+              value={targetInput}
+              onChange={(e) => setTargetInput(e.target.value)}
+              placeholder="0x... transaction hash or wallet address"
+              className="w-full h-10 px-3 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[12.5px] font-numeric text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="case-reference"
+              className="block text-[12px] font-semibold text-[var(--text)] mb-1.5"
+            >
+              Case Reference
+            </label>
+            <input
+              id="case-reference"
+              type="text"
+              value={reference}
+              onChange={(e) => setReference(e.target.value)}
+              placeholder="CASE-2026-041"
+              className="w-full h-10 px-3 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] text-[13px] font-numeric text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+
+          {/* Collapsed Advanced Options */}
+          <div className="border-t border-[var(--border-subtle)] pt-3">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              aria-expanded={showAdvanced}
+              className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+            >
+              {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              <span>Advanced Options</span>
+            </button>
+
+            {showAdvanced && (
+              <div className="mt-3 grid grid-cols-2 gap-3 bg-[var(--surface-card)] border border-[var(--border-subtle)] rounded-[12px] p-3.5">
+                <div>
+                  <label htmlFor="adv-event-index" className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                    event_index
+                  </label>
+                  <input
+                    id="adv-event-index"
+                    type="number"
+                    min={0}
+                    value={eventIndex}
+                    onChange={(e) => setEventIndex(e.target.value)}
+                    className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] font-numeric text-[var(--text)]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="adv-max-hops" className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                    max_hops
+                  </label>
+                  <input
+                    id="adv-max-hops"
+                    type="number"
+                    min={1}
+                    max={12}
+                    value={maxHops}
+                    onChange={(e) => setMaxHops(e.target.value)}
+                    className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] font-numeric text-[var(--text)]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="adv-max-nodes" className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                    max_nodes
+                  </label>
+                  <input
+                    id="adv-max-nodes"
+                    type="number"
+                    min={10}
+                    max={5000}
+                    value={maxNodes}
+                    onChange={(e) => setMaxNodes(e.target.value)}
+                    className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] font-numeric text-[var(--text)]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="adv-end-ts" className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">
+                    end_timestamp
+                  </label>
+                  <input
+                    id="adv-end-ts"
+                    type="text"
+                    value={endTimestamp}
+                    onChange={(e) => setEndTimestamp(e.target.value)}
+                    placeholder="Unix or ISO"
+                    className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] font-numeric text-[var(--text)] placeholder-[var(--text-subtle)]"
+                  />
+                </div>
+                <label className="col-span-2 flex items-center gap-2 text-[12px] text-[var(--text)] cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={includeInternal}
+                    onChange={(e) => setIncludeInternal(e.target.checked)}
+                    className="rounded border-[var(--border-strong)]"
+                  />
+                  <span>include_internal</span>
+                </label>
+              </div>
+            )}
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className="text-[12px] text-[var(--text)] bg-[var(--surface-accent)] border border-[var(--accent-deep)] rounded-[10px] px-3 py-2"
+            >
+              {error}
+            </div>
+          )}
+
+          <div className="pt-1 flex flex-col gap-2">
+            <button
+              type="submit"
+              disabled={submitting || loadingDemo}
+              className="w-full h-10 rounded-[10px] bg-[var(--primary)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] text-[13px] font-semibold transition-all cursor-pointer"
+            >
+              {submitting ? 'Creating Case…' : 'Start Investigation Trace'}
+            </button>
+
+            <button
+              type="button"
+              disabled={submitting || loadingDemo}
+              onClick={handleLoadDemo}
+              className="w-full h-10 rounded-[10px] bg-[var(--accent)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] text-[12.5px] font-semibold transition-all cursor-pointer"
+            >
+              {loadingDemo
+                ? 'Generating 2,000+ Wallet Demo…'
+                : 'Load 2,000+ Wallet Scam Demo'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+````
+
+## File: new-ui/src/components/ReportAndVerifyModals.tsx
+````typescript
+import { useState, type ChangeEvent, type FormEvent } from 'react';
+import { X } from 'lucide-react';
+import { ApiError, apiClient } from '../api/client';
+import type { EvidenceVerifyResponse } from '../types/forensics';
+
+interface HtmlReportModalProps {
+  open: boolean;
+  html: string;
+  caseReference: string;
+  onClose: () => void;
+}
+
+export function HtmlReportModal({
+  open,
+  html,
+  caseReference,
+  onClose,
+}: HtmlReportModalProps) {
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[var(--text)]/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="html-report-title"
+    >
+      <div className="w-full max-w-[900px] h-[82vh] bg-[var(--background)] border border-[var(--border-strong)] rounded-[20px] flex flex-col overflow-hidden shadow-2xl">
+        <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--surface-card)] flex items-center justify-between shrink-0">
+          <h2 id="html-report-title" className="font-display text-[17px] font-bold text-[var(--text)]">
+            Forensic Report — <span className="font-numeric">{caseReference}</span>
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close report viewer"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+          >
+            <X size={16} strokeWidth={1.8} />
+          </button>
+        </div>
+        <iframe
+          title={`Forensic report for ${caseReference}`}
+          srcDoc={html}
+          sandbox=""
+          className="flex-1 w-full bg-[var(--background)] border-0"
+        />
+      </div>
+    </div>
+  );
+}
+
+interface VerifyEvidenceModalProps {
+  open: boolean;
+  caseId: string | null;
+  caseReference: string;
+  onClose: () => void;
+}
+
+export function VerifyEvidenceModal({
+  open,
+  caseId,
+  caseReference,
+  onClose,
+}: VerifyEvidenceModalProps) {
+  const [rawJson, setRawJson] = useState('');
+  const [verifying, setVerifying] = useState(false);
+  const [result, setResult] = useState<EvidenceVerifyResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!open || !caseId) return null;
+
+  const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setRawJson(text);
+    setResult(null);
+    setError(null);
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!rawJson.trim()) {
+      setError('Select an exported evidence JSON file or paste its contents.');
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      setError('Input is not valid JSON.');
+      return;
+    }
+
+    setError(null);
+    setVerifying(true);
+    try {
+      const res = await apiClient.verifyEvidence(caseId, parsed);
+      setResult(res);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : 'Verification request failed.');
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[var(--text)]/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="verify-evidence-title"
+    >
+      <div className="w-full max-w-[520px] bg-[var(--background)] border border-[var(--border-strong)] rounded-[20px] overflow-hidden shadow-2xl">
+        <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--surface-card)] flex items-center justify-between">
+          <h2 id="verify-evidence-title" className="font-display text-[17px] font-bold text-[var(--text)]">
+            Verify Evidence File — <span className="font-numeric">{caseReference}</span>
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close verify evidence dialog"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+          >
+            <X size={16} strokeWidth={1.8} />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-5 space-y-4 text-[12.5px]">
+          <div>
+            <label
+              htmlFor="evidence-file-input"
+              className="block text-[12px] font-semibold text-[var(--text)] mb-1.5"
+            >
+              Evidence JSON File
+            </label>
+            <input
+              id="evidence-file-input"
+              type="file"
+              accept=".json,application/json"
+              onChange={handleFileChange}
+              className="block w-full text-[12px] text-[var(--text-muted)] file:mr-3 file:py-1.5 file:px-3.5 file:rounded-[9px] file:border file:border-[var(--border-strong)] file:bg-[var(--surface-card)] file:text-[var(--text)] file:font-semibold file:text-[12px] file:cursor-pointer"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="evidence-json-text"
+              className="block text-[12px] font-semibold text-[var(--text)] mb-1.5"
+            >
+              Or Paste Evidence JSON
+            </label>
+            <textarea
+              id="evidence-json-text"
+              rows={6}
+              value={rawJson}
+              onChange={(e) => setRawJson(e.target.value)}
+              placeholder='{"case_id": "...", "sha256": "..."}'
+              className="w-full p-3 rounded-[10px] bg-[var(--surface-card)] border border-[var(--border-strong)] font-numeric text-[12px] text-[var(--text)] placeholder-[var(--text-subtle)] focus:outline-none focus:border-[var(--primary)]"
+            />
+          </div>
+
+          {error && (
+            <div
+              role="alert"
+              className="px-3.5 py-2.5 rounded-[10px] bg-[var(--surface-accent)] border border-[var(--accent-deep)] text-[var(--text)] font-medium"
+            >
+              {error}
+            </div>
+          )}
+
+          {result && (
+            <div
+              className={`p-3.5 rounded-[12px] border ${
+                result.valid
+                  ? 'bg-[var(--surface-hover)] border-[var(--primary)] text-[var(--text)]'
+                  : 'bg-[var(--surface-accent)] border-[var(--accent-deep)] text-[var(--text)]'
+              }`}
+            >
+              <div className="font-display font-bold text-[14px]">
+                {result.valid ? 'Evidence Verified' : 'Verification Failed'}
+              </div>
+              {result.message && <div className="mt-1">{result.message}</div>}
+              {result.digest && (
+                <div className="mt-1 font-numeric text-[11px] text-[var(--text-muted)] break-all">
+                  Digest: {result.digest}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-9 px-4 rounded-[9px] bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] text-[var(--text)] font-semibold cursor-pointer"
+            >
+              Close
+            </button>
+            <button
+              type="submit"
+              disabled={verifying}
+              className="h-9 px-4 rounded-[9px] bg-[var(--primary)] hover:brightness-95 disabled:opacity-60 text-[var(--text)] font-semibold cursor-pointer"
+            >
+              {verifying ? 'Verifying…' : 'Verify Evidence'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+````
+
+## File: new-ui/src/components/TopNavBar.tsx
+````typescript
+import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ChevronDown,
+  FileCheck2,
+  FileCode2,
+  FileDown,
+  FileText,
+  Maximize2,
+  Menu,
+  Plus,
+} from 'lucide-react';
+import type {
+  CaseRecord,
+  ContextualBranchCategory,
+  GraphInteractionMode,
+} from '../types/forensics';
+import { formatStatusLabel, truncateHex } from '../utils/formatters';
+
+interface TopNavBarProps {
+  activeCase: CaseRecord | null;
+  interactionMode: GraphInteractionMode;
+  selectedAddress: string | null;
+  focusedCategory: ContextualBranchCategory | null;
+  onOpenMobileMenu: () => void;
+  onReturnToOverview: () => void;
+  onOpenNewCase: () => void;
+  onEnterPresent: () => void;
+  onViewHtmlReport: () => void;
+  onDownloadPdfReport: () => void;
+  onExportEvidenceJson: () => void;
+  onOpenVerifyEvidence: () => void;
+}
+
+const CATEGORY_LABELS: Record<ContextualBranchCategory, string> = {
+  incoming: 'Incoming transfers',
+  outgoing: 'Outgoing transfers',
+  upstream: 'Upstream wallets',
+  downstream: 'Downstream wallets',
+  exits: 'Exchange exits',
+  boundaries: 'Bridge boundaries',
+  findings: 'Linked findings',
+  evidence: 'Related evidence',
+};
+
+export function TopNavBar({
+  activeCase,
+  interactionMode,
+  selectedAddress,
+  focusedCategory,
+  onOpenMobileMenu,
+  onReturnToOverview,
+  onOpenNewCase,
+  onEnterPresent,
+  onViewHtmlReport,
+  onDownloadPdfReport,
+  onExportEvidenceJson,
+  onOpenVerifyEvidence,
+}: TopNavBarProps) {
+  const [reportMenuOpen, setReportMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!reportMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setReportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [reportMenuOpen]);
+
+  return (
+    <header className="shrink-0 px-3.5 sm:px-5 pt-3 sm:pt-3.5 pb-2.5 flex items-center justify-between gap-2.5 sm:gap-3 z-30 bg-[var(--background)]">
+      {/* Left zone: Mobile drawer toggle + Editorial active case title & subtitle + Contextual breadcrumb */}
+      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 overflow-hidden">
+        <button
+          type="button"
+          onClick={onOpenMobileMenu}
+          aria-label="Open navigation menu"
+          className="lg:hidden w-9 h-9 rounded-full bg-[var(--surface-card)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--text)] shrink-0 cursor-pointer"
+        >
+          <Menu size={16} />
+        </button>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-col sm:flex-row sm:items-baseline sm:gap-2.5 min-w-0">
+            <h1 className="font-display text-[17px] sm:text-[22px] font-bold tracking-tight text-[var(--primary-deep)] truncate leading-tight">
+              {activeCase ? activeCase.reference : 'Forensic Workspace'}
+            </h1>
+            {activeCase && (
+              <span className="text-[11px] sm:text-[12px] font-medium text-[var(--text-muted)] truncate">
+                {activeCase.mode === 'DEMONSTRATION' ? 'Demo' : 'Investigation'} ·{' '}
+                <span className="font-semibold text-[var(--text)]">
+                  {formatStatusLabel(activeCase.status)}
+                </span>
+                {activeCase.result ? ` · ${activeCase.result.chain}` : ''}
+              </span>
+            )}
+          </div>
+
+          {interactionMode !== 'overview' && selectedAddress && (
+            <div className="flex items-center gap-1.5 sm:gap-2 mt-0.5 text-[11.5px] sm:text-[12px] min-w-0 overflow-hidden">
+              <button
+                type="button"
+                onClick={onReturnToOverview}
+                className="inline-flex items-center gap-1 font-semibold text-[var(--primary-deep)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowLeft size={12.5} strokeWidth={2} aria-hidden="true" />
+                <span>Network</span>
+              </button>
+              <span className="text-[var(--text-subtle)]" aria-hidden="true">
+                /
+              </span>
+              <span className="font-numeric font-medium text-[var(--text)] whitespace-nowrap shrink-0">
+                {truncateHex(selectedAddress, 6, 4)}
+              </span>
+              {interactionMode === 'focused' && focusedCategory && (
+                <>
+                  <span className="text-[var(--text-subtle)]" aria-hidden="true">
+                    /
+                  </span>
+                  <span className="text-[var(--text-muted)] truncate">
+                    {CATEGORY_LABELS[focusedCategory]}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Right zone: Clean Report & Evidence dropdown, Present, New Case */}
+      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="relative shrink-0" ref={menuRef}>
+          <button
+            type="button"
+            disabled={!activeCase}
+            onClick={() => setReportMenuOpen((o) => !o)}
+            aria-expanded={reportMenuOpen}
+            aria-haspopup="menu"
+            className="h-9 px-2.5 sm:px-3.5 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] disabled:opacity-45 border border-[var(--border-subtle)] text-[12px] sm:text-[12.5px] font-medium text-[var(--text)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <span className="sm:hidden">Reports</span>
+            <span className="hidden sm:inline">Report &amp; Evidence</span>
+            <ChevronDown size={13} strokeWidth={1.8} aria-hidden="true" />
+          </button>
+
+          {reportMenuOpen && activeCase && (
+            <div
+              role="menu"
+              className="absolute right-0 mt-1.5 w-56 z-50 rounded-[14px] border border-[var(--border-strong)] bg-[var(--background)] py-1.5 shadow-xl"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setReportMenuOpen(false);
+                  onViewHtmlReport();
+                }}
+                className="w-full px-3.5 py-2 text-left text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <FileText size={14} strokeWidth={1.7} className="text-[var(--primary-deep)]" />
+                <span>View HTML Report</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setReportMenuOpen(false);
+                  onDownloadPdfReport();
+                }}
+                className="w-full px-3.5 py-2 text-left text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <FileDown size={14} strokeWidth={1.7} className="text-[var(--primary-deep)]" />
+                <span>Download PDF Report</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setReportMenuOpen(false);
+                  onExportEvidenceJson();
+                }}
+                className="w-full px-3.5 py-2 text-left text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <FileCode2 size={14} strokeWidth={1.7} className="text-[var(--primary-deep)]" />
+                <span>Export Evidence JSON</span>
+              </button>
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setReportMenuOpen(false);
+                  onOpenVerifyEvidence();
+                }}
+                className="w-full px-3.5 py-2 text-left text-[12.5px] font-medium text-[var(--text)] hover:bg-[var(--surface-hover)] flex items-center gap-2.5 cursor-pointer"
+              >
+                <FileCheck2 size={14} strokeWidth={1.8} className="text-[var(--accent-deep)]" />
+                <span>Verify Evidence File</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={onEnterPresent}
+          disabled={!activeCase?.result}
+          aria-label="Enter full-screen presentation mode"
+          className="h-9 px-3.5 inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-card)] hover:bg-[var(--surface-hover)] disabled:opacity-45 border border-[var(--border-subtle)] text-[12.5px] font-medium text-[var(--text)] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Maximize2 size={13.5} strokeWidth={1.7} aria-hidden="true" />
+          <span className="hidden sm:inline">Present</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenNewCase}
+          className="h-9 px-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--primary)] hover:brightness-95 text-[var(--text)] text-[12.5px] font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Plus size={14} strokeWidth={2.1} aria-hidden="true" />
+          <span className="hidden sm:inline">New Case</span>
+        </button>
+      </div>
+    </header>
+  );
+}
+````
+
+## File: new-ui/src/engine/networkModel.ts
+````typescript
+import {
+  forceCollide,
+  forceLink,
+  forceManyBody,
+  forceSimulation,
+  forceX,
+  forceY,
+  type SimulationLinkDatum,
+  type SimulationNodeDatum,
+} from 'd3-force';
+import type {
+  CaseBoundary,
+  CaseEdge,
+  CaseExit,
+  CaseFinding,
+  CaseResult,
+  ContextualBranchCategory,
+  NodeRole,
+} from '../types/forensics';
+
+export type ForensicTier = 'major' | 'significant' | 'standard' | 'supporting';
+
+export interface ForensicWalletNode {
+  index: number;
+  address: string;
+  lowerAddress: string;
+  role: NodeRole;
+  tier: ForensicTier;
+  hop: number;
+  parentIndex: number;
+  childrenIndices: number[];
+  communityId: string;
+  radius: number; // Screen px radius at 1x zoom (diameter 5..40)
+  attributedInRaw: bigint;
+  attributedOutRaw: bigint;
+  incomingEdgeIds: string[];
+  outgoingEdgeIds: string[];
+  exitInfo: CaseExit | null;
+  boundaryInfo: CaseBoundary | null;
+  findingIndices: number[];
+  evidenceIds: string[];
+  downstreamExitAddresses: string[];
+  downstreamBoundaryAddresses: string[];
+  label: string;
+}
+
+export interface ForensicEdge {
+  index: number;
+  edge: CaseEdge;
+  fromIndex: number;
+  toIndex: number;
+  hop: number;
+  attributedBig: bigint;
+}
+
+export interface ForensicNetwork {
+  result: CaseResult;
+  wallets: ForensicWalletNode[];
+  edges: ForensicEdge[];
+  walletIndexByLower: Map<string, number>;
+  edgeIndexById: Map<string, number>;
+  originIndex: number;
+  maxHop: number;
+  roleCounts: Record<NodeRole, number>;
+}
+
+export interface SceneNode {
+  id: string;
+  isCluster: boolean;
+  address: string | null;
+  walletIndex: number | null;
+  clusterId: string;
+  communityId: string;
+  label: string;
+  sublabel?: string;
+  role: NodeRole;
+  tier: ForensicTier;
+  hop: number;
+  minHop: number;
+  maxHop: number;
+  walletCount: number;
+  memberAddresses: string[];
+  exitCount: number;
+  boundaryCount: number;
+  findingCount: number;
+  totalFlowRaw: bigint;
+  radius: number; // Base screen px radius at 1x zoom
+  x: number;
+  y: number;
+  parentSceneId: string | null;
+}
+
+export interface SceneEdge {
+  id: string;
+  sourceId: string;
+  targetId: string;
+  hop: number;
+  weightRaw: bigint;
+  edgeCount: number;
+  primaryEdgeId: string | null;
+}
+
+export interface VisibleNetworkScene {
+  nodes: SceneNode[];
+  edges: SceneEdge[];
+  nodeById: Map<string, SceneNode>;
+  walletToSceneNodeId: Map<string, string>; // lowerAddress -> sceneNode.id
+  totalClusters: number;
+  expandedClusters: number;
+  maxHop: number;
+}
+
+export interface ContextualBranchItem {
+  category: ContextualBranchCategory;
+  label: string;
+  count: number;
+  accentColor: string;
+}
+
+export interface ButterflyEndpoint {
+  id: string;
+  wing: 'left' | 'right';
+  kind: 'wallet' | 'edge' | 'exit' | 'boundary' | 'finding' | 'evidence' | 'group';
+  address?: string;
+  edgeId?: string;
+  findingIndex?: number;
+  label: string;
+  sublabel: string;
+  role: NodeRole;
+  amountRaw: bigint;
+  radius: number;
+  x: number;
+  y: number;
+  c1x: number;
+  c1y: number;
+  c2x: number;
+  c2y: number;
+  anchorX: number;
+  anchorY: number;
+  hiddenCount?: number;
+}
+
+export interface BilateralButterflyLayout {
+  centerAddress: string;
+  centerLabel: string;
+  centerRole: NodeRole;
+  centerRadius: number;
+  activeCategory: ContextualBranchCategory;
+  leftEndpoints: ButterflyEndpoint[];
+  rightEndpoints: ButterflyEndpoint[];
+  totalLeftCount: number;
+  totalRightCount: number;
+}
+
+export interface ActivityBucket {
+  label: string;
+  timestampStart: number;
+  timestampEnd: number;
+  inflowNum: number;
+  outflowNum: number;
+  txCount: number;
+}
+
+function hashString(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function seededUnit(seed: number): number {
+  let x = (seed ^ 0x9e3779b9) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b) >>> 0;
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return x / 4294967296;
+}
+
+function parseBigIntSafe(raw: string | undefined): bigint {
+  if (!raw) return 0n;
+  try {
+    return BigInt(raw);
+  } catch {
+    return 0n;
+  }
+}
+
+function shortAddr(addr: string): string {
+  if (!addr) return '';
+  if (addr.length <= 13) return addr;
+  return `${addr.slice(0, 6)}…${addr.slice(-4)}`;
+}
+
+export function buildForensicNetwork(result: CaseResult): ForensicNetwork {
+  const exitByLower = new Map<string, CaseExit>();
+  for (const ex of result.exits) {
+    exitByLower.set(ex.address.toLowerCase(), ex);
+  }
+
+  const boundaryByLower = new Map<string, CaseBoundary>();
+  for (const bd of result.boundaries) {
+    boundaryByLower.set(bd.address.toLowerCase(), bd);
+  }
+
+  const addresses: string[] = [];
+  const walletIndexByLower = new Map<string, number>();
+
+  const registerAddress = (addr: string) => {
+    if (!addr) return;
+    const lower = addr.toLowerCase();
+    if (!walletIndexByLower.has(lower)) {
+      walletIndexByLower.set(lower, addresses.length);
+      addresses.push(addr);
+    }
+  };
+
+  if (result.incident?.from) registerAddress(result.incident.from);
+  if (result.incident?.to) registerAddress(result.incident.to);
+  for (const n of result.nodes) registerAddress(n);
+  for (const e of result.edges) {
+    registerAddress(e.from);
+    registerAddress(e.to);
+  }
+
+  const originLower = (result.incident?.from || result.nodes[0] || '').toLowerCase();
+  const originIndex = walletIndexByLower.get(originLower) ?? 0;
+
+  const hopByIdx = new Int32Array(addresses.length).fill(-1);
+  const parentByIdx = new Int32Array(addresses.length).fill(-1);
+  const bestWeightByIdx = new Array<bigint>(addresses.length).fill(-1n);
+
+  if (addresses.length > 0) {
+    hopByIdx[originIndex] = 0;
+  }
+
+  const sortedEdges = [...result.edges].sort((a, b) => {
+    if (a.hop_number !== b.hop_number) return a.hop_number - b.hop_number;
+    return a.id.localeCompare(b.id);
+  });
+
+  if (result.incident?.from && result.incident?.to) {
+    const fi = walletIndexByLower.get(result.incident.from.toLowerCase());
+    const ti = walletIndexByLower.get(result.incident.to.toLowerCase());
+    if (fi !== undefined && ti !== undefined && fi !== ti) {
+      const h = Math.max(1, result.incident.hop_number || 1);
+      hopByIdx[ti] = h;
+      parentByIdx[ti] = fi;
+      bestWeightByIdx[ti] = parseBigIntSafe(result.incident.attributed_raw);
+    }
+  }
+
+  for (const edge of sortedEdges) {
+    const fi = walletIndexByLower.get(edge.from.toLowerCase());
+    const ti = walletIndexByLower.get(edge.to.toLowerCase());
+    if (fi === undefined || ti === undefined || fi === ti) continue;
+
+    if (hopByIdx[fi] === -1) {
+      hopByIdx[fi] = Math.max(0, edge.hop_number - 1);
+    }
+    const candidateHop = Math.max(hopByIdx[fi] + 1, edge.hop_number);
+    const weight = parseBigIntSafe(edge.attributed_raw);
+
+    if (hopByIdx[ti] === -1 || candidateHop < hopByIdx[ti]) {
+      hopByIdx[ti] = candidateHop;
+      parentByIdx[ti] = fi;
+      bestWeightByIdx[ti] = weight;
+    } else if (
+      candidateHop === hopByIdx[ti] &&
+      parentByIdx[ti] !== fi &&
+      weight > bestWeightByIdx[ti]
+    ) {
+      parentByIdx[ti] = fi;
+      bestWeightByIdx[ti] = weight;
+    }
+  }
+
+  let maxHop = 0;
+  for (let i = 0; i < addresses.length; i++) {
+    if (hopByIdx[i] < 0) hopByIdx[i] = 1;
+    if (hopByIdx[i] > maxHop) maxHop = hopByIdx[i];
+  }
+
+  const childrenByIdx: number[][] = Array.from({ length: addresses.length }, () => []);
+  for (let i = 0; i < addresses.length; i++) {
+    const p = parentByIdx[i];
+    if (p >= 0 && p !== i) {
+      childrenByIdx[p].push(i);
+    }
+  }
+
+  const incomingIdsByIdx: string[][] = Array.from({ length: addresses.length }, () => []);
+  const outgoingIdsByIdx: string[][] = Array.from({ length: addresses.length }, () => []);
+  const attrInByIdx = new Array<bigint>(addresses.length).fill(0n);
+  const attrOutByIdx = new Array<bigint>(addresses.length).fill(0n);
+  const evidenceSets: Set<string>[] = Array.from({ length: addresses.length }, () => new Set());
+  const findingIndicesByIdx: number[][] = Array.from({ length: addresses.length }, () => []);
+
+  if (result.incident) {
+    const incF = walletIndexByLower.get(result.incident.from.toLowerCase());
+    const incT = walletIndexByLower.get(result.incident.to.toLowerCase());
+    if (incF !== undefined && result.incident.evidence_id) {
+      evidenceSets[incF].add(result.incident.evidence_id);
+    }
+    if (incT !== undefined && result.incident.evidence_id) {
+      evidenceSets[incT].add(result.incident.evidence_id);
+    }
+  }
+
+  const edges: ForensicEdge[] = [];
+  const edgeIndexById = new Map<string, number>();
+
+  for (const edge of sortedEdges) {
+    const fi = walletIndexByLower.get(edge.from.toLowerCase());
+    const ti = walletIndexByLower.get(edge.to.toLowerCase());
+    if (fi === undefined || ti === undefined) continue;
+
+    const attr = parseBigIntSafe(edge.attributed_raw);
+    outgoingIdsByIdx[fi].push(edge.id);
+    incomingIdsByIdx[ti].push(edge.id);
+    attrOutByIdx[fi] += attr;
+    attrInByIdx[ti] += attr;
+    if (edge.evidence_id) {
+      evidenceSets[fi].add(edge.evidence_id);
+      evidenceSets[ti].add(edge.evidence_id);
+    }
+
+    const idx = edges.length;
+    edgeIndexById.set(edge.id, idx);
+    edges.push({
+      index: idx,
+      edge,
+      fromIndex: fi,
+      toIndex: ti,
+      hop: Math.max(hopByIdx[ti], edge.hop_number),
+      attributedBig: attr,
+    });
+  }
+
+  result.findings.forEach((f: CaseFinding, fIdx: number) => {
+    const mainIdx = walletIndexByLower.get(f.address.toLowerCase());
+    if (mainIdx !== undefined) {
+      findingIndicesByIdx[mainIdx].push(fIdx);
+      f.evidence_ids.forEach((eid) => evidenceSets[mainIdx].add(eid));
+    }
+    f.related_addresses?.forEach((rel) => {
+      const ri = walletIndexByLower.get(rel.toLowerCase());
+      if (ri !== undefined && ri !== mainIdx) {
+        findingIndicesByIdx[ri].push(fIdx);
+        f.evidence_ids.forEach((eid) => evidenceSets[ri].add(eid));
+      }
+    });
+  });
+
+  // Determine community assignment by tracing each node up to its Hop 2 branch anchor
+  // (or Hop 1 if Hop <= 1) — genuine ancestry communities grounded in transaction flow
+  const communityByIdx = new Array<string>(addresses.length).fill('comm-root');
+  for (let i = 0; i < addresses.length; i++) {
+    let curr = i;
+    let guard = 0;
+    while (curr >= 0 && hopByIdx[curr] > 2 && parentByIdx[curr] >= 0 && guard < 20) {
+      curr = parentByIdx[curr];
+      guard++;
+    }
+    if (hopByIdx[curr] === 0) {
+      communityByIdx[i] = `comm-${addresses[originIndex].toLowerCase()}`;
+    } else {
+      communityByIdx[i] = `comm-${addresses[curr].toLowerCase()}`;
+    }
+  }
+
+  // Compute downstream exits and boundaries reachable from each wallet iteratively (bottom-up DAG)
+  const downstreamExitsByIdx: Set<string>[] = Array.from({ length: addresses.length }, () => new Set());
+  const downstreamBoundariesByIdx: Set<string>[] = Array.from({ length: addresses.length }, () => new Set());
+
+  const orderByHopDesc = Array.from({ length: addresses.length }, (_, i) => i).sort(
+    (a, b) => hopByIdx[b] - hopByIdx[a]
+  );
+
+  for (const idx of orderByHopDesc) {
+    const lower = addresses[idx].toLowerCase();
+    if (exitByLower.has(lower)) {
+      downstreamExitsByIdx[idx].add(addresses[idx]);
+    }
+    if (boundaryByLower.has(lower)) {
+      downstreamBoundariesByIdx[idx].add(addresses[idx]);
+    }
+    for (const childIdx of childrenByIdx[idx]) {
+      downstreamExitsByIdx[childIdx].forEach((addr) => downstreamExitsByIdx[idx].add(addr));
+      downstreamBoundariesByIdx[childIdx].forEach((addr) => downstreamBoundariesByIdx[idx].add(addr));
+    }
+  }
+
+  const principalBig = parseBigIntSafe(result.principal_raw) || 1n;
+  const roleCounts: Record<NodeRole, number> = {
+    origin: 0,
+    intermediate: 0,
+    boundary: 0,
+    exit: 0,
+  };
+
+  const wallets: ForensicWalletNode[] = addresses.map((address, i) => {
+    const lower = address.toLowerCase();
+    const exitInfo = exitByLower.get(lower) ?? null;
+    const boundaryInfo = boundaryByLower.get(lower) ?? null;
+
+    let role: NodeRole = 'intermediate';
+    if (i === originIndex || hopByIdx[i] === 0) {
+      role = 'origin';
+    } else if (exitInfo) {
+      role = 'exit';
+    } else if (boundaryInfo) {
+      role = 'boundary';
+    }
+    roleCounts[role] += 1;
+
+    const totalFlow = attrInByIdx[i] > attrOutByIdx[i] ? attrInByIdx[i] : attrOutByIdx[i];
+    const flowPct = Number((totalFlow * 1000n) / principalBig) / 1000;
+    const degree = incomingIdsByIdx[i].length + outgoingIdsByIdx[i].length;
+
+    // Assign forensic tier & diameter per Section 5:
+    // Supporting: 5-8px (r=2.8..4), Standard: 10-16px (r=5..8), Significant: 18-28px (r=9..14), Major: 28-40px (r=14..20)
+    let tier: ForensicTier = 'supporting';
+    let radius = 3.5;
+
+    if (role === 'origin') {
+      tier = 'major';
+      radius = 16; // 32px diameter
+    } else if (role === 'exit') {
+      tier = 'significant';
+      radius = Math.min(13.5, 9.5 + Math.min(4, flowPct * 12)); // 19-27px diameter
+    } else if (role === 'boundary') {
+      tier = 'significant';
+      radius = Math.min(12.5, 9 + Math.min(3.5, flowPct * 10)); // 18-25px diameter
+    } else if (hopByIdx[i] === 1 || degree >= 5 || findingIndicesByIdx[i].length > 0 || flowPct >= 0.14) {
+      tier = hopByIdx[i] === 1 && childrenByIdx[i].length >= 4 ? 'major' : 'significant';
+      radius = tier === 'major' ? 14.5 : Math.min(12.5, 9 + Math.sqrt(degree) * 1.1);
+    } else if (childrenByIdx[i].length > 0 || degree >= 2 || flowPct >= 0.02) {
+      tier = 'standard';
+      radius = Math.min(8, 5.2 + Math.sqrt(degree) * 0.85);
+    } else {
+      tier = 'supporting';
+      radius = 3.4;
+    }
+
+    const label = exitInfo
+      ? exitInfo.name
+      : boundaryInfo
+      ? `${boundaryInfo.kind === 'MIXER' ? 'Mixer' : 'Bridge'} · ${shortAddr(address)}`
+      : shortAddr(address);
+
+    return {
+      index: i,
+      address,
+      lowerAddress: lower,
+      role,
+      tier,
+      hop: hopByIdx[i],
+      parentIndex: parentByIdx[i],
+      childrenIndices: childrenByIdx[i],
+      communityId: communityByIdx[i],
+      radius,
+      attributedInRaw: attrInByIdx[i],
+      attributedOutRaw: attrOutByIdx[i],
+      incomingEdgeIds: incomingIdsByIdx[i],
+      outgoingEdgeIds: outgoingIdsByIdx[i],
+      exitInfo,
+      boundaryInfo,
+      findingIndices: findingIndicesByIdx[i],
+      evidenceIds: Array.from(evidenceSets[i]),
+      downstreamExitAddresses: Array.from(downstreamExitsByIdx[i]),
+      downstreamBoundaryAddresses: Array.from(downstreamBoundariesByIdx[i]),
+      label,
+    };
+  });
+
+  return {
+    result,
+    wallets,
+    edges,
+    walletIndexByLower,
+    edgeIndexById,
+    originIndex,
+    maxHop,
+    roleCounts,
+  };
+}
+
+interface SimNode extends SimulationNodeDatum {
+  id: string;
+  communityId: string;
+  hop: number;
+  radius: number;
+  targetX: number;
+  targetY: number;
+}
+
+interface SimLink extends SimulationLinkDatum<SimNode> {
+  source: string | SimNode;
+  target: string | SimNode;
+  distance: number;
+  strength: number;
+}
+
+/**
+ * Builds the deterministic overview scene with progressive disclosure & semantic clustering.
+ * - For investigations <= 130 wallets: displays all individual wallets in organic clustered communities.
+ * - For large investigations (> 130 wallets): aggregates dense downstream subtrees into cluster nodes
+ *   displaying constituent wallet counts, expandable smoothly on click or semantic zoom.
+ */
+export function buildVisibleNetworkScene(
+  network: ForensicNetwork,
+  expandedClusterIds: Set<string>,
+  forceShowAll = false
+): VisibleNetworkScene {
+  const { wallets, edges, originIndex, maxHop } = network;
+  const isLargeGraph = wallets.length > 130 && !forceShowAll;
+
+  const sceneNodes: SceneNode[] = [];
+  const walletToSceneNodeId = new Map<string, string>();
+  const clusterGroups = new Map<string, number[]>();
+
+  if (!isLargeGraph) {
+    // Individual organic community mode
+    for (const w of wallets) {
+      const id = `w:${w.lowerAddress}`;
+      walletToSceneNodeId.set(w.lowerAddress, id);
+      sceneNodes.push({
+        id,
+        isCluster: false,
+        address: w.address,
+        walletIndex: w.index,
+        clusterId: w.communityId,
+        communityId: w.communityId,
+        label: w.label,
+        role: w.role,
+        tier: w.tier,
+        hop: w.hop,
+        minHop: w.hop,
+        maxHop: w.hop,
+        walletCount: 1,
+        memberAddresses: [w.address],
+        exitCount: w.role === 'exit' ? 1 : 0,
+        boundaryCount: w.role === 'boundary' ? 1 : 0,
+        findingCount: w.findingIndices.length,
+        totalFlowRaw: w.attributedInRaw > w.attributedOutRaw ? w.attributedInRaw : w.attributedOutRaw,
+        radius: w.radius,
+        x: 0,
+        y: 0,
+        parentSceneId: w.parentIndex >= 0 ? `w:${wallets[w.parentIndex].lowerAddress}` : null,
+      });
+    }
+  } else {
+    // Progressive disclosure: keep Origin, Hop 1 hubs, major Hop 2 anchors, and any Finding/Exit/Boundary
+    // anchors whose community cluster is expanded, OR aggregate each Hop 2/Hop 3 community into a clear cluster node.
+    const primaryWalletIndices = new Set<number>();
+    primaryWalletIndices.add(originIndex);
+
+    for (const w of wallets) {
+      if (w.hop <= 1) {
+        primaryWalletIndices.add(w.index);
+      } else if (w.hop === 2 && w.childrenIndices.length >= 2) {
+        primaryWalletIndices.add(w.index);
+      }
+    }
+
+    // Compute subtree sizes so oversized Hop-2 clusters naturally split at Hop-3
+    const subtreeSize = new Int32Array(wallets.length);
+    const byHopDesc = Array.from({ length: wallets.length }, (_, i) => i).sort(
+      (a, b) => wallets[b].hop - wallets[a].hop
+    );
+    for (const idx of byHopDesc) {
+      let s = 1;
+      for (const c of wallets[idx].childrenIndices) s += subtreeSize[c];
+      subtreeSize[idx] = s;
+    }
+
+    // Group non-primary wallets by their nearest primary ancestor (or Hop-3 sub-hub for large subtrees)
+    for (const w of wallets) {
+      if (primaryWalletIndices.has(w.index)) continue;
+
+      let anchor = w.parentIndex;
+      let guard = 0;
+      while (anchor >= 0 && !primaryWalletIndices.has(anchor) && guard < 12) {
+        anchor = wallets[anchor].parentIndex;
+        guard++;
+      }
+      if (anchor < 0) anchor = originIndex;
+
+      let clusterAnchor = anchor;
+      if (wallets[anchor].hop <= 1 && w.hop >= 2) {
+        let step = w.index;
+        let g = 0;
+        while (step >= 0 && wallets[step].hop > 2 && wallets[step].parentIndex >= 0 && g < 12) {
+          step = wallets[step].parentIndex;
+          g++;
+        }
+        clusterAnchor = step;
+      }
+
+      // If a Hop-2 cluster has > 210 wallets and this node is Hop >= 3, split at Hop-3 sub-hub
+      if (wallets[clusterAnchor].hop === 2 && subtreeSize[clusterAnchor] > 210 && w.hop >= 3) {
+        let step3 = w.index;
+        let g3 = 0;
+        while (step3 >= 0 && wallets[step3].hop > 3 && wallets[step3].parentIndex >= 0 && g3 < 12) {
+          step3 = wallets[step3].parentIndex;
+          g3++;
+        }
+        if (wallets[step3].hop === 3 && subtreeSize[step3] >= 12) {
+          clusterAnchor = step3;
+        }
+      }
+
+      const cid = `cluster:${wallets[clusterAnchor].lowerAddress}`;
+      let arr = clusterGroups.get(cid);
+      if (!arr) {
+        arr = [];
+        clusterGroups.set(cid, arr);
+      }
+      arr.push(w.index);
+    }
+
+    // Add primary individual nodes
+    for (const idx of primaryWalletIndices) {
+      const w = wallets[idx];
+      const id = `w:${w.lowerAddress}`;
+      walletToSceneNodeId.set(w.lowerAddress, id);
+      sceneNodes.push({
+        id,
+        isCluster: false,
+        address: w.address,
+        walletIndex: w.index,
+        clusterId: w.communityId,
+        communityId: w.communityId,
+        label: w.label,
+        role: w.role,
+        tier: w.tier,
+        hop: w.hop,
+        minHop: w.hop,
+        maxHop: w.hop,
+        walletCount: 1,
+        memberAddresses: [w.address],
+        exitCount: w.role === 'exit' ? 1 : 0,
+        boundaryCount: w.role === 'boundary' ? 1 : 0,
+        findingCount: w.findingIndices.length,
+        totalFlowRaw: w.attributedInRaw > w.attributedOutRaw ? w.attributedInRaw : w.attributedOutRaw,
+        radius: w.radius,
+        x: 0,
+        y: 0,
+        parentSceneId:
+          w.parentIndex >= 0 && primaryWalletIndices.has(w.parentIndex)
+            ? `w:${wallets[w.parentIndex].lowerAddress}`
+            : null,
+      });
+    }
+
+    // Add cluster aggregate nodes OR expanded constituent nodes
+    for (const [cid, memberIdxs] of clusterGroups.entries()) {
+      const isExpanded = expandedClusterIds.has(cid);
+      if (isExpanded || memberIdxs.length <= 2) {
+        // Expand constituent wallets cleanly
+        for (const mIdx of memberIdxs) {
+          const w = wallets[mIdx];
+          const id = `w:${w.lowerAddress}`;
+          walletToSceneNodeId.set(w.lowerAddress, id);
+          sceneNodes.push({
+            id,
+            isCluster: false,
+            address: w.address,
+            walletIndex: w.index,
+            clusterId: cid,
+            communityId: w.communityId,
+            label: w.label,
+            role: w.role,
+            tier: w.tier,
+            hop: w.hop,
+            minHop: w.hop,
+            maxHop: w.hop,
+            walletCount: 1,
+            memberAddresses: [w.address],
+            exitCount: w.role === 'exit' ? 1 : 0,
+            boundaryCount: w.role === 'boundary' ? 1 : 0,
+            findingCount: w.findingIndices.length,
+            totalFlowRaw:
+              w.attributedInRaw > w.attributedOutRaw ? w.attributedInRaw : w.attributedOutRaw,
+            radius: w.radius,
+            x: 0,
+            y: 0,
+            parentSceneId: null,
+          });
+        }
+      } else {
+        // Aggregate into a cluster node (28-40px diameter => radius 14-20px)
+        let exitCount = 0;
+        let boundaryCount = 0;
+        let findingCount = 0;
+        let minHop = 999;
+        let cMaxHop = 0;
+        let totalFlowRaw = 0n;
+        const memberAddresses: string[] = [];
+
+        // Representative anchor wallet (parent of cluster members)
+        const firstW = wallets[memberIdxs[0]];
+        const anchorWallet =
+          firstW.parentIndex >= 0 && primaryWalletIndices.has(firstW.parentIndex)
+            ? wallets[firstW.parentIndex]
+            : firstW;
+
+        for (const mIdx of memberIdxs) {
+          const w = wallets[mIdx];
+          memberAddresses.push(w.address);
+          walletToSceneNodeId.set(w.lowerAddress, cid);
+          if (w.role === 'exit') exitCount += 1;
+          if (w.role === 'boundary') boundaryCount += 1;
+          findingCount += w.findingIndices.length;
+          if (w.hop < minHop) minHop = w.hop;
+          if (w.hop > cMaxHop) cMaxHop = w.hop;
+          if (w.hop === minHop) {
+            totalFlowRaw += w.attributedInRaw;
+          }
+        }
+
+        let dominantRole: NodeRole = 'intermediate';
+        if (exitCount > 0 && exitCount >= boundaryCount) dominantRole = 'exit';
+        else if (boundaryCount > 0) dominantRole = 'boundary';
+
+        const radius = Math.min(20, Math.max(14, 13.5 + Math.log10(memberIdxs.length + 1) * 2.9));
+
+        const subParts: string[] = [];
+        if (exitCount > 0) subParts.push(`${exitCount} exit${exitCount > 1 ? 's' : ''}`);
+        if (boundaryCount > 0) subParts.push(`${boundaryCount} boundary`);
+
+        sceneNodes.push({
+          id: cid,
+          isCluster: true,
+          address: null,
+          walletIndex: null,
+          clusterId: cid,
+          communityId: anchorWallet.communityId,
+          label: `${memberIdxs.length.toLocaleString()} wallets`,
+          sublabel: subParts.length > 0 ? subParts.join(' · ') : `Hops ${minHop}–${cMaxHop}`,
+          role: dominantRole,
+          tier: 'major',
+          hop: minHop,
+          minHop,
+          maxHop: cMaxHop,
+          walletCount: memberIdxs.length,
+          memberAddresses,
+          exitCount,
+          boundaryCount,
+          findingCount,
+          totalFlowRaw,
+          radius,
+          x: 0,
+          y: 0,
+          parentSceneId: `w:${anchorWallet.lowerAddress}`,
+        });
+      }
+    }
+  }
+
+  const nodeById = new Map<string, SceneNode>();
+  sceneNodes.forEach((n) => nodeById.set(n.id, n));
+
+  // Deduplicate & aggregate visible scene edges
+  const sceneEdgeMap = new Map<string, SceneEdge>();
+  for (const e of edges) {
+    const srcId = walletToSceneNodeId.get(e.edge.from.toLowerCase());
+    const dstId = walletToSceneNodeId.get(e.edge.to.toLowerCase());
+    if (!srcId || !dstId || srcId === dstId) continue;
+    const pairKey = `${srcId}->${dstId}`;
+    const existing = sceneEdgeMap.get(pairKey);
+    if (existing) {
+      existing.weightRaw += e.attributedBig;
+      existing.edgeCount += 1;
+    } else {
+      sceneEdgeMap.set(pairKey, {
+        id: pairKey,
+        sourceId: srcId,
+        targetId: dstId,
+        hop: e.hop,
+        weightRaw: e.attributedBig,
+        edgeCount: 1,
+        primaryEdgeId: e.edge.id,
+      });
+    }
+  }
+  const sceneEdges = Array.from(sceneEdgeMap.values());
+
+  const isDenseFullScene = sceneNodes.length > 400;
+  const hasClusters = clusterGroups.size > 0;
+  const hasPartiallyExpanded = hasClusters && expandedClusterIds.size > 0;
+  const communities = Array.from(new Set(sceneNodes.map((n) => n.communityId))).sort();
+  const communityAnchor = new Map<string, { x: number; y: number }>();
+  communities.forEach((cid, idx) => {
+    const u1 = seededUnit(hashString(cid));
+    const u2 = seededUnit(hashString(cid) ^ 0x517cc1b7);
+    // Distribute communities organically across wide landscape bands with intentional negative space
+    const bandSpanY = isDenseFullScene ? 1120 : hasPartiallyExpanded ? 820 : hasClusters ? 640 : 480;
+    const bandY = communities.length <= 1 ? 0 : ((idx / (communities.length - 1)) - 0.5) * bandSpanY;
+    const jitterY = (u1 - 0.5) * (isDenseFullScene ? 110 : 72);
+    const bandX = (isDenseFullScene ? -240 : -140) + (idx % 3) * (isDenseFullScene ? 260 : 180) + (u2 - 0.5) * 80;
+    communityAnchor.set(cid, { x: bandX, y: bandY + jitterY });
+  });
+
+  const simNodes: SimNode[] = sceneNodes.map((n) => {
+    const h = hashString(n.id);
+    const u1 = seededUnit(h);
+    const u2 = seededUnit(h ^ 0x9e3779b1);
+    const anchor = communityAnchor.get(n.communityId) || { x: 0, y: 0 };
+
+    // Strong hop-column X stratification keeps hops legible from left to right in both 2D & 3D tilted views
+    const hopSpan = Math.max(1, maxHop);
+    const hopStart = isDenseFullScene ? -860 : hasPartiallyExpanded ? -640 : hasClusters ? -520 : -400;
+    const hopFlowStart = isDenseFullScene ? -640 : hasPartiallyExpanded ? -440 : hasClusters ? -340 : -260;
+    const hopFlowWidth = isDenseFullScene ? 1480 : hasPartiallyExpanded ? 1120 : hasClusters ? 880 : 680;
+    const hopX = n.hop === 0 ? hopStart : hopFlowStart + (n.hop / hopSpan) * hopFlowWidth;
+    const targetX = n.hop === 0 ? hopStart : hopX * 0.88 + anchor.x * 0.12;
+    const targetY = n.hop === 0 ? 0 : anchor.y + (u2 - 0.5) * (n.isCluster ? 64 : isDenseFullScene ? 185 : 105);
+
+    return {
+      id: n.id,
+      communityId: n.communityId,
+      hop: n.hop,
+      radius: isDenseFullScene && !n.isCluster && n.role === 'intermediate' ? Math.min(n.radius, 4.8) : n.radius,
+      targetX,
+      targetY,
+      x: targetX + (u1 - 0.5) * 44,
+      y: targetY + (u2 - 0.5) * 44,
+    };
+  });
+
+  const simNodeById = new Map<string, SimNode>();
+  simNodes.forEach((sn) => simNodeById.set(sn.id, sn));
+
+  const simLinks: SimLink[] = sceneEdges
+    .filter((se) => simNodeById.has(se.sourceId) && simNodeById.has(se.targetId))
+    .map((se) => {
+      const s = simNodeById.get(se.sourceId)!;
+      const t = simNodeById.get(se.targetId)!;
+      const clusterBonus = s.id.startsWith('cluster:') || t.id.startsWith('cluster:') ? 44 : 0;
+      const baseDist = isDenseFullScene ? 92 : hasClusters ? 76 : 64;
+      const dist = baseDist + s.radius + t.radius + clusterBonus + (t.hop === 1 ? 42 : 0);
+      return {
+        source: se.sourceId,
+        target: se.targetId,
+        distance: dist,
+        strength: s.communityId === t.communityId ? 0.44 : 0.18,
+      };
+    });
+
+  const chargeStrength = hasClusters ? -490 : isDenseFullScene ? -170 : sceneNodes.length > 80 ? -230 : -260;
+  const sim = forceSimulation<SimNode>(simNodes)
+    .force(
+      'link',
+      forceLink<SimNode, SimLink>(simLinks)
+        .id((d) => d.id)
+        .distance((d) => d.distance)
+        .strength((d) => d.strength)
+    )
+    .force(
+      'charge',
+      forceManyBody<SimNode>()
+        .strength(chargeStrength)
+        .distanceMax(isDenseFullScene ? 540 : 480)
+        .theta(isDenseFullScene ? 0.98 : 0.9)
+    )
+    .force(
+      'collide',
+      forceCollide<SimNode>((d) =>
+        d.radius + (isDenseFullScene ? 7.5 : d.radius >= 14 ? 26 : 13)
+      ).iterations(isDenseFullScene ? 1 : 3)
+    )
+    .force(
+      'x',
+      forceX<SimNode>((d) => d.targetX).strength((d) =>
+        d.hop === 0 ? 0.72 : hasClusters ? 0.42 : isDenseFullScene ? 0.34 : 0.24
+      )
+    )
+    .force(
+      'y',
+      forceY<SimNode>((d) => d.targetY).strength((d) =>
+        d.hop === 0 ? 0.72 : isDenseFullScene ? 0.24 : 0.18
+      )
+    )
+    .stop();
+
+  const ticks = isDenseFullScene ? 55 : sceneNodes.length > 100 ? 175 : 210;
+  for (let i = 0; i < ticks; i++) {
+    sim.tick();
+  }
+
+  // Center and gently normalize scene bounds so composition balances cleanly inside landscape viewport
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (const sn of simNodes) {
+    const x = sn.x ?? 0;
+    const y = sn.y ?? 0;
+    if (x - sn.radius < minX) minX = x - sn.radius;
+    if (x + sn.radius > maxX) maxX = x + sn.radius;
+    if (y - sn.radius < minY) minY = y - sn.radius;
+    if (y + sn.radius > maxY) maxY = y + sn.radius;
+  }
+
+  const spanX = Math.max(120, maxX - minX);
+  const spanY = Math.max(120, maxY - minY);
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const targetMaxW = isDenseFullScene ? 2160 : hasPartiallyExpanded ? 1560 : hasClusters ? 1240 : 940;
+  const targetMaxH = isDenseFullScene ? 1380 : hasPartiallyExpanded ? 940 : hasClusters ? 720 : 540;
+  const scaleFit = Math.min(targetMaxW / spanX, targetMaxH / spanY, 1.15);
+
+  simNodes.forEach((sn, idx) => {
+    sceneNodes[idx].x = ((sn.x ?? 0) - cx) * scaleFit;
+    sceneNodes[idx].y = ((sn.y ?? 0) - cy) * scaleFit;
+    if (isDenseFullScene) {
+      sceneNodes[idx].radius = sn.radius;
+    }
+  });
+
+  return {
+    nodes: sceneNodes,
+    edges: sceneEdges,
+    nodeById,
+    walletToSceneNodeId,
+    totalClusters: clusterGroups.size,
+    expandedClusters: Array.from(clusterGroups.keys()).filter((cid) =>
+      expandedClusterIds.has(cid)
+    ).length,
+    maxHop,
+  };
+}
+
+/**
+ * Computes smooth spatial displacement offsets around a selected wallet in contextual mode
+ * so neighboring nodes step aside cleanly to create room for contextual branches.
+ */
+export function computeClusterBreathingOffsets(
+  scene: VisibleNetworkScene,
+  selectedNodeId: string | null
+): Map<string, { dx: number; dy: number }> {
+  const offsets = new Map<string, { dx: number; dy: number }>();
+  if (!selectedNodeId) return offsets;
+  const sel = scene.nodeById.get(selectedNodeId);
+  if (!sel) return offsets;
+
+  const clearanceRadius = 210;
+  for (const node of scene.nodes) {
+    if (node.id === selectedNodeId) {
+      offsets.set(node.id, { dx: 0, dy: 0 });
+      continue;
+    }
+
+    const vx = node.x - sel.x;
+    const vy = node.y - sel.y;
+    const dist = Math.hypot(vx, vy);
+
+    // Push nodes sitting inside the right-hand branch corridor or within close radial range
+    const inRightCorridor = vx > -20 && vx < 270 && Math.abs(vy) < 165;
+    if (dist < clearanceRadius || inRightCorridor) {
+      const safeDist = Math.max(24, dist);
+      const ux = vx / safeDist;
+      const uy = vy / safeDist;
+      const radialPush = dist < clearanceRadius ? (1 - dist / clearanceRadius) * 85 : 0;
+      const corridorPushX = inRightCorridor ? 75 * (1 - Math.abs(vy) / 165) : 0;
+      offsets.set(node.id, {
+        dx: ux * radialPush + corridorPushX,
+        dy: uy * radialPush + (inRightCorridor ? (vy >= 0 ? 22 : -22) : 0),
+      });
+    }
+  }
+  return offsets;
+}
+
+/**
+ * Builds contextual branch categories directly supported by real forensic data for a wallet.
+ * Zero-count categories are omitted completely.
+ */
+export function buildContextualBranches(
+  network: ForensicNetwork,
+  address: string
+): ContextualBranchItem[] {
+  const idx = network.walletIndexByLower.get(address.toLowerCase());
+  if (idx === undefined) return [];
+  const w = network.wallets[idx];
+
+  const upstreamSet = new Set<string>();
+  for (const eid of w.incomingEdgeIds) {
+    const eIdx = network.edgeIndexById.get(eid);
+    if (eIdx !== undefined) {
+      upstreamSet.add(network.edges[eIdx].edge.from.toLowerCase());
+    }
+  }
+
+  const downstreamSet = new Set<string>();
+  for (const eid of w.outgoingEdgeIds) {
+    const eIdx = network.edgeIndexById.get(eid);
+    if (eIdx !== undefined) {
+      downstreamSet.add(network.edges[eIdx].edge.to.toLowerCase());
+    }
+  }
+
+  const candidates: ContextualBranchItem[] = [
+    {
+      category: 'incoming',
+      label: 'Incoming transfers',
+      count: w.incomingEdgeIds.length,
+      accentColor: '#8C66E3',
+    },
+    {
+      category: 'outgoing',
+      label: 'Outgoing transfers',
+      count: w.outgoingEdgeIds.length,
+      accentColor: '#E3BE66',
+    },
+    {
+      category: 'upstream',
+      label: 'Upstream wallets',
+      count: upstreamSet.size,
+      accentColor: '#F6F2FF',
+    },
+    {
+      category: 'downstream',
+      label: 'Downstream wallets',
+      count: downstreamSet.size,
+      accentColor: '#B59BF0',
+    },
+    {
+      category: 'exits',
+      label: 'Exchange exits',
+      count: w.downstreamExitAddresses.length,
+      accentColor: '#E3BE66',
+    },
+    {
+      category: 'boundaries',
+      label: 'Bridge boundaries',
+      count: w.downstreamBoundaryAddresses.length,
+      accentColor: '#C8B4F5',
+    },
+    {
+      category: 'findings',
+      label: 'Linked findings',
+      count: w.findingIndices.length,
+      accentColor: '#E3BE66',
+    },
+    {
+      category: 'evidence',
+      label: 'Related evidence',
+      count: w.evidenceIds.length,
+      accentColor: '#B5A7D9',
+    },
+  ];
+
+  return candidates.filter((c) => c.count > 0);
+}
+
+interface RawWingItem {
+  id: string;
+  kind: ButterflyEndpoint['kind'];
+  address?: string;
+  edgeId?: string;
+  findingIndex?: number;
+  label: string;
+  sublabel: string;
+  role: NodeRole;
+  amountRaw: bigint;
+}
+
+function layoutWingArc(
+  items: RawWingItem[],
+  wing: 'left' | 'right',
+  expanded: boolean,
+  centerRadius: number,
+  groupLabel: string
+): { endpoints: ButterflyEndpoint[]; totalCount: number } {
+  const MAX_COLLAPSED = 8;
+  const totalCount = items.length;
+  let visibleItems = items;
+
+  if (!expanded && items.length > MAX_COLLAPSED) {
+    const shown = items.slice(0, MAX_COLLAPSED - 1);
+    const hidden = items.slice(MAX_COLLAPSED - 1);
+    const hiddenSum = hidden.reduce((acc, it) => acc + it.amountRaw, 0n);
+    visibleItems = [
+      ...shown,
+      {
+        id: `group:${wing}`,
+        kind: 'group',
+        label: `+ ${hidden.length} more ${groupLabel}`,
+        sublabel: 'Click to expand all',
+        role: hidden[0]?.role ?? 'intermediate',
+        amountRaw: hiddenSum,
+      },
+    ];
+  }
+
+  const count = visibleItems.length;
+  if (count === 0) return { endpoints: [], totalCount: 0 };
+
+  const dir = wing === 'left' ? -1 : 1;
+  const baseSpanX = count > 10 ? 275 : 245;
+  const verticalSpacing = count > 12 ? 36 : count > 7 ? 44 : 54;
+  const totalHeight = Math.max(0, (count - 1) * verticalSpacing);
+
+  const endpoints: ButterflyEndpoint[] = visibleItems.map((it, i) => {
+    const t = count === 1 ? 0 : (i / (count - 1)) * 2 - 1; // -1 .. +1
+    const y = t * (totalHeight * 0.5);
+    // Outward-bulging arc profile (parabolic / cosine bulge)
+    const bulge = Math.cos(t * Math.PI * 0.44) * 52;
+    const x = dir * (baseSpanX + bulge);
+
+    const anchorX = dir * (centerRadius + 4);
+    const anchorY = 0;
+
+    // Smooth horizontal tangent cubic Bézier from central anchor to endpoint
+    const span = Math.abs(x - anchorX);
+    const c1x = anchorX + dir * (span * 0.48);
+    const c1y = anchorY;
+    const c2x = x - dir * (span * 0.46);
+    const c2y = y;
+
+    const radius =
+      it.kind === 'group'
+        ? 11
+        : it.role === 'exit' || it.role === 'boundary'
+        ? 10
+        : it.role === 'origin'
+        ? 11
+        : 7.5;
+
+    return {
+      id: it.id,
+      wing,
+      kind: it.kind,
+      address: it.address,
+      edgeId: it.edgeId,
+      findingIndex: it.findingIndex,
+      label: it.label,
+      sublabel: it.sublabel,
+      role: it.role,
+      amountRaw: it.amountRaw,
+      radius,
+      x,
+      y,
+      c1x,
+      c1y,
+      c2x,
+      c2y,
+      anchorX,
+      anchorY,
+      hiddenCount: it.kind === 'group' ? totalCount - (MAX_COLLAPSED - 1) : undefined,
+    };
+  });
+
+  return { endpoints, totalCount };
+}
+
+/**
+ * Builds the centered bilateral butterfly visualization for Second Interaction.
+ * Incoming/upstream relationships sit on the left arc; outgoing or selected category items sit on the right arc.
+ */
+export function buildBilateralButterfly(
+  network: ForensicNetwork,
+  centerAddress: string,
+  activeCategory: ContextualBranchCategory,
+  expandedWings: { left: boolean; right: boolean },
+  formatAmountFn: (raw: bigint) => string
+): BilateralButterflyLayout | null {
+  const idx = network.walletIndexByLower.get(centerAddress.toLowerCase());
+  if (idx === undefined) return null;
+  const center = network.wallets[idx];
+  const centerRadius = 22; // ~44px diameter focused entity
+
+  // Build Left Wing (Incoming transfers or Upstream wallets)
+  const leftItems: RawWingItem[] = [];
+  if (activeCategory === 'upstream') {
+    const bySource = new Map<string, bigint>();
+    for (const eid of center.incomingEdgeIds) {
+      const eIdx = network.edgeIndexById.get(eid);
+      if (eIdx === undefined) continue;
+      const edge = network.edges[eIdx];
+      bySource.set(edge.edge.from, (bySource.get(edge.edge.from) || 0n) + edge.attributedBig);
+    }
+    Array.from(bySource.entries())
+      .sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0))
+      .forEach(([addr, sum]) => {
+        const wi = network.walletIndexByLower.get(addr.toLowerCase());
+        const w = wi !== undefined ? network.wallets[wi] : null;
+        leftItems.push({
+          id: `up:${addr.toLowerCase()}`,
+          kind: 'wallet',
+          address: addr,
+          label: w?.label || shortAddr(addr),
+          sublabel: formatAmountFn(sum),
+          role: w?.role || 'intermediate',
+          amountRaw: sum,
+        });
+      });
+  } else {
+    // Incoming transfers sorted by attributed_raw desc
+    center.incomingEdgeIds
+      .map((eid) => network.edges[network.edgeIndexById.get(eid) ?? -1])
+      .filter(Boolean)
+      .sort((a, b) => (b.attributedBig > a.attributedBig ? 1 : b.attributedBig < a.attributedBig ? -1 : 0))
+      .forEach((fe) => {
+        const fi = network.walletIndexByLower.get(fe.edge.from.toLowerCase());
+        const fromW = fi !== undefined ? network.wallets[fi] : null;
+        leftItems.push({
+          id: `in:${fe.edge.id}`,
+          kind: 'edge',
+          address: fe.edge.from,
+          edgeId: fe.edge.id,
+          label: fromW?.label || shortAddr(fe.edge.from),
+          sublabel: formatAmountFn(fe.attributedBig),
+          role: fromW?.role || 'intermediate',
+          amountRaw: fe.attributedBig,
+        });
+      });
+  }
+
+  // Build Right Wing depending on activeCategory
+  const rightItems: RawWingItem[] = [];
+  if (activeCategory === 'downstream') {
+    const byTarget = new Map<string, bigint>();
+    for (const eid of center.outgoingEdgeIds) {
+      const eIdx = network.edgeIndexById.get(eid);
+      if (eIdx === undefined) continue;
+      const edge = network.edges[eIdx];
+      byTarget.set(edge.edge.to, (byTarget.get(edge.edge.to) || 0n) + edge.attributedBig);
+    }
+    Array.from(byTarget.entries())
+      .sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0))
+      .forEach(([addr, sum]) => {
+        const wi = network.walletIndexByLower.get(addr.toLowerCase());
+        const w = wi !== undefined ? network.wallets[wi] : null;
+        rightItems.push({
+          id: `down:${addr.toLowerCase()}`,
+          kind: 'wallet',
+          address: addr,
+          label: w?.label || shortAddr(addr),
+          sublabel: formatAmountFn(sum),
+          role: w?.role || 'intermediate',
+          amountRaw: sum,
+        });
+      });
+  } else if (activeCategory === 'exits') {
+    center.downstreamExitAddresses.forEach((addr) => {
+      const wi = network.walletIndexByLower.get(addr.toLowerCase());
+      const w = wi !== undefined ? network.wallets[wi] : null;
+      const amt = w?.attributedInRaw ?? 0n;
+      rightItems.push({
+        id: `exit:${addr.toLowerCase()}`,
+        kind: 'exit',
+        address: addr,
+        label: w?.exitInfo?.name || shortAddr(addr),
+        sublabel: `${shortAddr(addr)} · ${formatAmountFn(amt)}`,
+        role: 'exit',
+        amountRaw: amt,
+      });
+    });
+    rightItems.sort((a, b) => (b.amountRaw > a.amountRaw ? 1 : b.amountRaw < a.amountRaw ? -1 : 0));
+  } else if (activeCategory === 'boundaries') {
+    center.downstreamBoundaryAddresses.forEach((addr) => {
+      const wi = network.walletIndexByLower.get(addr.toLowerCase());
+      const w = wi !== undefined ? network.wallets[wi] : null;
+      const amt = w?.attributedInRaw ?? 0n;
+      rightItems.push({
+        id: `bnd:${addr.toLowerCase()}`,
+        kind: 'boundary',
+        address: addr,
+        label: w?.boundaryInfo ? `${w.boundaryInfo.kind} · ${shortAddr(addr)}` : shortAddr(addr),
+        sublabel: formatAmountFn(amt),
+        role: 'boundary',
+        amountRaw: amt,
+      });
+    });
+    rightItems.sort((a, b) => (b.amountRaw > a.amountRaw ? 1 : b.amountRaw < a.amountRaw ? -1 : 0));
+  } else if (activeCategory === 'findings') {
+    center.findingIndices.forEach((fIdx) => {
+      const f = network.result.findings[fIdx];
+      if (!f) return;
+      rightItems.push({
+        id: `find:${fIdx}`,
+        kind: 'finding',
+        address: f.address,
+        findingIndex: fIdx,
+        label: f.rule,
+        sublabel: f.classification,
+        role: center.role,
+        amountRaw: 1n,
+      });
+    });
+  } else if (activeCategory === 'evidence') {
+    center.evidenceIds.forEach((eid) => {
+      const matchingEdge = network.edges.find((e) => e.edge.evidence_id === eid);
+      rightItems.push({
+        id: `ev:${eid}`,
+        kind: 'evidence',
+        address: center.address,
+        edgeId: matchingEdge?.edge.id,
+        label: eid,
+        sublabel: matchingEdge ? `Hop ${matchingEdge.hop} transfer` : 'Case evidence',
+        role: center.role,
+        amountRaw: matchingEdge?.attributedBig ?? 1n,
+      });
+    });
+  } else {
+    // Outgoing transfers (also shown on right wing when 'outgoing' or 'incoming'/'upstream' focused)
+    center.outgoingEdgeIds
+      .map((eid) => network.edges[network.edgeIndexById.get(eid) ?? -1])
+      .filter(Boolean)
+      .sort((a, b) => (b.attributedBig > a.attributedBig ? 1 : b.attributedBig < a.attributedBig ? -1 : 0))
+      .forEach((fe) => {
+        const ti = network.walletIndexByLower.get(fe.edge.to.toLowerCase());
+        const toW = ti !== undefined ? network.wallets[ti] : null;
+        rightItems.push({
+          id: `out:${fe.edge.id}`,
+          kind: 'edge',
+          address: fe.edge.to,
+          edgeId: fe.edge.id,
+          label: toW?.label || shortAddr(fe.edge.to),
+          sublabel: formatAmountFn(fe.attributedBig),
+          role: toW?.role || 'intermediate',
+          amountRaw: fe.attributedBig,
+        });
+      });
+  }
+
+  const left = layoutWingArc(
+    leftItems,
+    'left',
+    expandedWings.left,
+    centerRadius,
+    activeCategory === 'upstream' ? 'wallets' : 'transfers'
+  );
+  const right = layoutWingArc(
+    rightItems,
+    'right',
+    expandedWings.right,
+    centerRadius,
+    activeCategory === 'exits'
+      ? 'exits'
+      : activeCategory === 'boundaries'
+      ? 'boundaries'
+      : activeCategory === 'findings'
+      ? 'findings'
+      : activeCategory === 'evidence'
+      ? 'records'
+      : activeCategory === 'downstream'
+      ? 'wallets'
+      : 'transfers'
+  );
+
+  return {
+    centerAddress: center.address,
+    centerLabel: center.label,
+    centerRole: center.role,
+    centerRadius,
+    activeCategory,
+    leftEndpoints: left.endpoints,
+    rightEndpoints: right.endpoints,
+    totalLeftCount: left.totalCount,
+    totalRightCount: right.totalCount,
+  };
+}
+
+/**
+ * Computes real chronological inflow/outflow activity buckets for a wallet strictly from observed edges.
+ * Returns [] if fewer than 2 transfers exist (never invents decorative charts).
+ */
+export function buildWalletActivitySeries(
+  network: ForensicNetwork,
+  address: string,
+  maxBuckets = 8
+): ActivityBucket[] {
+  const idx = network.walletIndexByLower.get(address.toLowerCase());
+  if (idx === undefined) return [];
+  const w = network.wallets[idx];
+
+  const allEvents: Array<{ ts: number; inflow: number; outflow: number }> = [];
+  const scale = 10 ** Math.min(18, Math.max(0, network.result.decimals));
+
+  for (const eid of w.incomingEdgeIds) {
+    const fe = network.edges[network.edgeIndexById.get(eid) ?? -1];
+    if (!fe || !fe.edge.timestamp) continue;
+    allEvents.push({
+      ts: fe.edge.timestamp,
+      inflow: Number(fe.attributedBig) / scale,
+      outflow: 0,
+    });
+  }
+
+  for (const eid of w.outgoingEdgeIds) {
+    const fe = network.edges[network.edgeIndexById.get(eid) ?? -1];
+    if (!fe || !fe.edge.timestamp) continue;
+    allEvents.push({
+      ts: fe.edge.timestamp,
+      inflow: 0,
+      outflow: Number(fe.attributedBig) / scale,
+    });
+  }
+
+  if (allEvents.length < 2) return [];
+  allEvents.sort((a, b) => a.ts - b.ts);
+
+  const minTs = allEvents[0].ts;
+  const maxTs = allEvents[allEvents.length - 1].ts;
+  if (minTs === maxTs) return [];
+
+  const bucketCount = Math.min(maxBuckets, Math.max(2, allEvents.length));
+  const span = Math.max(1, maxTs - minTs + 1);
+  const step = span / bucketCount;
+
+  const buckets: ActivityBucket[] = Array.from({ length: bucketCount }, (_, i) => {
+    const start = Math.floor(minTs + i * step);
+    const end = Math.floor(minTs + (i + 1) * step);
+    const d = new Date((start > 1e12 ? start : start * 1000));
+    const hh = String(d.getUTCHours()).padStart(2, '0');
+    const mm = String(d.getUTCMinutes()).padStart(2, '0');
+    return {
+      label: `${hh}:${mm}`,
+      timestampStart: start,
+      timestampEnd: end,
+      inflowNum: 0,
+      outflowNum: 0,
+      txCount: 0,
+    };
+  });
+
+  for (const ev of allEvents) {
+    const bIdx = Math.min(bucketCount - 1, Math.floor((ev.ts - minTs) / step));
+    buckets[bIdx].inflowNum += ev.inflow;
+    buckets[bIdx].outflowNum += ev.outflow;
+    buckets[bIdx].txCount += 1;
+  }
+
+  return buckets;
+}
+````
+
+## File: new-ui/src/main.tsx
+````typescript
+import {createRoot} from 'react-dom/client';
+import App from './App.tsx';
+import './index.css';
+
+createRoot(document.getElementById('root')!).render(<App />);
+````
+
+## File: new-ui/.env.example
+````
+# TraceX Frontend — Environment Variables
+# Copy this to .env.local for local dev, or set these in Vercel dashboard
+
+# Render backend URL (no trailing slash)
+VITE_API_URL=https://tracex-backend-h8f4.onrender.com
+VITE_WS_URL=wss://tracex-backend-h8f4.onrender.com
+````
+
+## File: new-ui/vite.config.ts
+````typescript
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import path from 'path';
+import {defineConfig} from 'vite';
+
+export default defineConfig(() => {
+  return {
+    plugins: [react(), tailwindcss()],
+    resolve: {
+      alias: {
+        '@': path.resolve(__dirname, '.'),
+      },
+    },
+    server: {
+      host: '127.0.0.1',
+      port: 3000,
+      proxy: {
+        '/api': 'http://127.0.0.1:8000',
+        '/ws': {target: 'ws://127.0.0.1:8000', ws: true},
+      },
+      // HMR is disabled in AI Studio via DISABLE_HMR env var.
+      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
+      hmr: process.env.DISABLE_HMR !== 'true',
+      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
+      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+  };
+});
+````
+
+## File: scripts/seed_exchanges.py
+````python
+"""Retired: labels require authenticated human review and supporting provenance."""
+if __name__ == '__main__':
+    raise SystemExit('Automatic label seeding is disabled. Use the ADMIN-only POST /api/v1/labels endpoint. Existing legacy data can be quarantined with scripts/quarantine_legacy_labels.py.')
+````
+
+## File: .env.example
+````
+# Private configuration. Never commit your populated .env.
+DATABASE_URL=sqlite:///./cryptofraud.db
+# Set false ONLY for loopback HTTP development. Keep true behind production TLS.
+COOKIE_SECURE=false
+# Optional loopback-only development login bypass; never enable for deployment.
+TRACEX_DEV_AUTH_BYPASS=false
+ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
+POSTGRES_PASSWORD=
+ETH_RPC_URL=
+POLYGON_RPC_URL=
+BSC_RPC_URL=
+ETHERSCAN_API_KEY=
+TRONGRID_API_KEY=
+EVM_CONFIRMATIONS=12
+# Automatic 180-second work slices before a one-click resource-budget pause.
+# Range 1-100. Saved evidence is reused; this does not change tracing depth.
+TRACEX_MAX_WORK_SLICES=20
+# Operator-reviewed CCTP v1 contract/domain registry; empty means unresolved.
+CCTP_V1_TRANSMITTERS={}
+
+# Reviewed direct Uniswap v2 pool registry; empty rejects swap continuation.
+V2_POOL_REGISTRY={}
+````
+
+## File: backend/investigation/api.py
+````python
+import hashlib
+import os
+import secrets
+import time
+import uuid
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select, delete
+from backend.investigation.store import Session, Case, Evidence, Export, Label, AuditEvent, User, LoginSession, LoginAttempt, TraceWork, canonical, digest, audit
+from backend.investigation.auth import current_user, permitted, verify_password, token_digest, password_hash
+from backend.investigation.models import CreateCase, Credentials
+from backend.investigation.engine import VERSION
+
+router = APIRouter(prefix='/api/v1')
+DUMMY_HASH = password_hash('not-a-valid-password')
+
+class RetentionInput(BaseModel):
+    hold: bool
+    reason: str = Field(min_length=15, max_length=2000)
+
+@router.post('/cases/{case_id}/retention')
+def retention(case_id: str, payload: RetentionInput, user=Depends(current_user)):
+    from backend.investigation.store import RetentionControl
+    if user.role != 'ADMIN':
+        raise HTTPException(403, 'Administrator required')
+    with Session() as db:
+        permitted(db, case_id, user)
+        db.merge(RetentionControl(case_id=case_id, hold=int(payload.hold), reason=payload.reason))
+        audit(db, case_id, user.username, 'retention_reviewed', payload.model_dump())
+        db.commit()
+    return payload.model_dump()
+
+class PurgeInput(BaseModel):
+    confirm_case_id: str
+    reason: str = Field(min_length=15, max_length=2000)
+    dry_run: bool = True
+
+@router.post('/cases/{case_id}/purge')
+def purge(case_id: str, payload: PurgeInput, user=Depends(current_user)):
+    from backend.investigation.store import RetentionControl, Watch, Alert, CaseReview
+    if user.role != 'ADMIN' or payload.confirm_case_id != case_id:
+        raise HTTPException(403, 'Administrator and exact case confirmation required')
+    with Session() as db:
+        case=permitted(db, case_id, user)
+        control=db.get(RetentionControl, case_id)
+        if not control or control.hold or case.status in ('queued','running'):
+            raise HTTPException(409, 'Case is held by default or still running; explicit retention review required')
+        counts={table.__tablename__:len(db.scalars(select(table).where(table.case_id==case_id)).all())
+                for table in (Evidence, Export, AuditEvent)}
+        if not payload.dry_run:
+            for table in (Evidence, Export, AuditEvent, RetentionControl, Watch, Alert, CaseReview, TraceWork):
+                db.execute(delete(table).where(table.case_id==case_id))
+            db.delete(case)
+        audit(db, 'system', user.username, 'purge_preview' if payload.dry_run else 'case_purged',
+              {'case_id':case_id,'reason':payload.reason,'counts':counts,'backup_erasure':'separate operator responsibility'})
+        db.commit()
+        return {'dry_run':payload.dry_run,'counts':counts,'backups_deleted':False}
+
+def csrf(token):
+    return hashlib.sha256(('csrf:'+token).encode()).hexdigest()
+
+def public_case(case):
+    from sqlalchemy.orm import object_session
+    db = object_session(case)
+    work = db.get(TraceWork, case.id) if db else None
+    progress = {k: work.payload.get(k) for k in ('phase', 'slices', 'saved_responses', 'updated', 'paused_for_budget', 'retry_at')} if work else None
+    if progress:
+        frontier=work.payload.get('frontier') or {}
+        progress['interrupted_address']=(frontier.get('active_scan') or [None])[0]
+    return {'id': case.id, 'owner': case.owner, 'reference': case.reference, 'mode': case.mode,
+            'request': case.request, 'status': case.status, 'result': case.result, 'error': case.error,
+            'created': case.created, 'attempts': case.attempts, 'progress': progress}
+
+@router.post('/cases/{case_id}/resume')
+def resume(case_id: str, user=Depends(current_user)):
+    from backend.investigation.worker import slice_allowance
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        work = db.get(TraceWork, case_id)
+        if case.status != 'partial' or not work or not work.payload.get('paused_for_budget'):
+            raise HTTPException(409, 'This case has no paused automatic-continuation checkpoint')
+        if work.payload['version'] != VERSION or work.payload['request_sha256'] != digest(case.request):
+            raise HTTPException(409, 'Checkpoint version or request changed; start a new investigation')
+        if len(db.scalars(select(Case).where(Case.owner == case.owner, Case.status.in_(['queued','running']))).all()) >= 3:
+            raise HTTPException(429, 'At most three active cases per user')
+        work.payload = {**work.payload, 'slice_limit': work.payload['slices'] + slice_allowance(),
+                        'paused_for_budget': False, 'phase': 'continuing automatically', 'updated': time.time()}
+        case.status, case.error, case.attempts = 'queued', None, 0
+        audit(db, case_id, user.username, 'continuation_requested', {'run_id':work.payload['run_id'], 'slice_limit':work.payload['slice_limit']})
+        db.commit()
+        return public_case(case)
+
+@router.post('/cases/{case_id}/rerun', status_code=201)
+def rerun(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        original = permitted(db, case_id, user)
+        if original.status in ('queued','running'):
+            raise HTTPException(409, 'This investigation is already running')
+        if len(db.scalars(select(Case).where(Case.owner == user.username, Case.status.in_(['queued','running']))).all()) >= 3:
+            raise HTTPException(429, 'At most three active cases per user')
+        # Copy the trusted persisted request, never accept a client-supplied
+        # principal cap or protocol proof through this convenience endpoint.
+        request = {**original.request, 'rerun_of': original.id}
+        request.pop('monitor_parent', None)
+        case = Case(id=str(uuid.uuid4()), owner=user.username, reference=original.reference,
+                    mode=original.mode, request=request)
+        db.add(case)
+        audit(db, case.id, user.username, 'fresh_run_requested',
+              {'previous_case_id': original.id, 'previous_result_sha256':digest(original.result), 'request':request})
+        db.commit()
+        return public_case(case)
+
+@router.post('/auth/login')
+def login(credentials: Credentials, request: Request, response: Response):
+    key = digest({'username': credentials.username})
+    ip_key = digest({'ip': request.client.host if request.client else ''})
+    with Session() as db:
+        db.execute(delete(LoginAttempt).where(LoginAttempt.timestamp < time.time()-900))
+        count = len(db.scalars(select(LoginAttempt).where(LoginAttempt.key == key)).all())
+        ip_count = len(db.scalars(select(LoginAttempt).where(LoginAttempt.key == ip_key)).all())
+        if count >= 10 or ip_count >= 30:
+            raise HTTPException(429, 'Too many login attempts; retry in 15 minutes')
+        db.add(LoginAttempt(key=key))
+        db.add(LoginAttempt(key=ip_key))
+        db.commit()
+        user = db.get(User, credentials.username)
+        valid = verify_password(credentials.password, user.password_hash if user else DUMMY_HASH)
+        if not valid or not user or user.disabled:
+            raise HTTPException(401, 'Invalid credentials')
+        token = secrets.token_urlsafe(48)
+        db.add(LoginSession(token_hash=token_digest(token), username=user.username, expires=time.time()+28800))
+        db.execute(delete(LoginSession).where(LoginSession.expires < time.time()))
+        audit(db, 'system', user.username, 'login', {})
+        db.commit()
+        response.set_cookie('tracex_session', token, httponly=True, secure=os.getenv('COOKIE_SECURE', 'true') == 'true',
+                            samesite='strict', max_age=28800, path='/')
+        return {'username': user.username, 'role': user.role, 'csrf': csrf(token)}
+
+@router.get('/auth/me')
+def me(request: Request, user=Depends(current_user)):
+    from backend.investigation.auth import development_access, DEV_CSRF
+    if development_access(request):
+        return {'username': user.username, 'role': user.role, 'csrf': DEV_CSRF, 'development_mode': True}
+    return {'username': user.username, 'role': user.role, 'csrf': csrf(request.cookies['tracex_session'])}
+
+@router.post('/auth/logout')
+def logout(request: Request, response: Response, user=Depends(current_user)):
+    from backend.investigation.auth import development_access
+    if development_access(request):
+        return {'status': 'development_mode', 'detail': 'Disable TRACEX_DEV_AUTH_BYPASS to restore login'}
+    with Session() as db:
+        db.execute(delete(LoginSession).where(LoginSession.token_hash == token_digest(request.cookies['tracex_session'])))
+        audit(db, 'system', user.username, 'logout', {})
+        db.commit()
+    response.delete_cookie('tracex_session', path='/')
+    return {'status': 'logged_out'}
+
+@router.post('/cases', status_code=201)
+def create_case(payload: CreateCase, user=Depends(current_user)):
+    if payload.mode == 'DEMONSTRATION' and payload.chain != 'ETH':
+        raise HTTPException(422, 'The explicit demonstration fixture uses ETH only')
+    with Session() as db:
+        if len(db.scalars(select(Case).where(Case.owner == user.username, Case.status.in_(['queued', 'running']))).all()) >= 3:
+            raise HTTPException(429, 'At most three queued/running investigations per user')
+        case = Case(id=str(uuid.uuid4()), owner=user.username, reference=payload.reference.strip(),
+                    mode=payload.mode, request=payload.model_dump(), status='queued')
+        db.add(case)
+        audit(db, case.id, user.username, 'case_created', {'request': payload.model_dump(), 'software': VERSION})
+        db.commit()
+        return public_case(case)
+
+@router.get('/cases')
+def list_cases(user=Depends(current_user), limit: int = 50):
+    if not 1 <= limit <= 200:
+        raise HTTPException(422, 'Limit must be 1–200')
+    with Session() as db:
+        query = select(Case).order_by(Case.created.desc()).limit(limit)
+        if user.role not in ('ADMIN', 'SUPERVISOR'):
+            query = query.where(Case.owner == user.username)
+        return [public_case(c) for c in db.scalars(query)]
+
+@router.get('/cases/{case_id}')
+def get_case(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        should_run = bool(
+            os.getenv('VERCEL')
+            and case.status == 'queued'
+            and (case.lease_until or 0) <= time.time()
+            and (case.attempts or 0) < 3
+        )
+    if should_run:
+        from backend.investigation.worker import run_one
+        try:
+            run_one()
+        except Exception:
+            pass
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        audit(db, case_id, user.username, 'case_viewed', {})
+        db.commit()
+        return public_case(case)
+
+@router.post('/cases/{case_id}/cancel')
+def cancel(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if case.status not in ('queued', 'running'):
+            raise HTTPException(409, 'Case is not running')
+        case.status, case.lease_token = 'cancelled', None
+        audit(db, case_id, user.username, 'cancelled', {})
+        db.commit()
+        return public_case(case)
+
+class Annotation(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    classification: str = Field(pattern='^(observation|inference|exchange_confirmed_identity)$')
+    evidence_ids: list[str] = Field(default_factory=list, max_length=30)
+
+@router.post('/cases/{case_id}/annotations')
+def annotate(case_id: str, payload: Annotation, user=Depends(current_user)):
+    with Session() as db:
+        permitted(db, case_id, user)
+        for eid in payload.evidence_ids:
+            evidence = db.get(Evidence, eid)
+            if not evidence or evidence.case_id != case_id:
+                raise HTTPException(422, 'Evidence must belong to this case')
+        if payload.classification == 'exchange_confirmed_identity':
+            if user.role not in ('ADMIN','SUPERVISOR') or not payload.evidence_ids:
+                raise HTTPException(422, 'Exchange identity confirmation requires supervisor review and supporting evidence')
+            if not any(db.get(Evidence,eid).content.get('kind') == 'exchange_response' for eid in payload.evidence_ids):
+                raise HTTPException(422, 'Attach the exchange response; chain receipts alone do not establish customer identity')
+        audit(db, case_id, user.username, 'annotation', payload.model_dump())
+        db.commit()
+    return {'status': 'recorded'}
+
+@router.get('/cases/{case_id}/audit')
+def audit_events(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        permitted(db, case_id, user)
+        return [{'id': a.id, 'actor': a.actor, 'action': a.action, 'timestamp': a.timestamp,
+                 'details': a.details, 'sha256': a.content_hash}
+                for a in db.scalars(select(AuditEvent).where(AuditEvent.case_id == case_id).order_by(AuditEvent.timestamp))]
+
+@router.get('/cases/{case_id}/evidence/{evidence_id}')
+def evidence(case_id: str, evidence_id: str, user=Depends(current_user)):
+    with Session() as db:
+        permitted(db, case_id, user)
+        record = db.get(Evidence, evidence_id)
+        if not record or record.case_id != case_id:
+            raise HTTPException(404, 'Evidence not found')
+        audit(db, case_id, user.username, 'evidence_viewed', {'evidence_id': evidence_id})
+        db.commit()
+        return {'id': record.id, 'content': record.content, 'captured': record.captured}
+
+@router.post('/cases/{case_id}/evidence/export')
+def export(case_id: str, user=Depends(current_user)):
+    from backend.investigation.store import CaseReview, Alert, Watch
+    from backend.investigation.discovery import discovery
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if case.status in ('queued', 'running'):
+            raise HTTPException(409, 'Export requires a terminal investigation state')
+        export_id = str(uuid.uuid4())
+        audit(db, case_id, user.username, 'export_created', {'export_id': export_id, 'mode': case.mode})
+        db.flush()
+        evidence_rows = db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.id)).all()
+        audit_rows = db.scalars(select(AuditEvent).where(AuditEvent.case_id == case_id).order_by(AuditEvent.timestamp)).all()
+        for e in evidence_rows:
+            if digest(e.content) != e.id:
+                raise HTTPException(409, 'Preserved evidence integrity mismatch; export refused')
+        for a in audit_rows:
+            expected={'case_id':a.case_id,'actor':a.actor,'action':a.action,'details':a.details,'timestamp':a.timestamp}
+            if digest(expected) != a.content_hash:
+                raise HTTPException(409, 'Audit record integrity mismatch; export refused')
+        files = {'investigation.json': canonical(public_case(case)),
+                 'discovery.json':canonical(discovery(case.result) if case.result else None),
+                 'reviews.json':canonical([{'actor':r.actor,'decision':r.decision,'note':r.note,'result_sha256':r.result_sha256,'created':r.created} for r in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id))]),
+                 'alerts.json':canonical([{'id':a.id,'kind':a.kind,'payload':a.payload,'created':a.created,'acknowledged_by':a.acknowledged_by} for a in db.scalars(select(Alert).where(Alert.case_id==case_id))]),
+                 'evidence.json': canonical([{'id': e.id, 'content': e.content} for e in evidence_rows]),
+                 'audit.json': canonical([{'actor': a.actor, 'action': a.action, 'timestamp': a.timestamp,
+                                          'details': a.details, 'sha256': a.content_hash} for a in audit_rows]),
+                 'readme.txt': f'Mode: {case.mode}\nSoftware: {VERSION}\nIntegrity hashes do not establish truth, ownership, admissibility, or official certification. Attribution is an investigative hypothesis. Legal review pending.\n'}
+        manifest = {'export_id': export_id, 'case_id': case_id, 'mode': case.mode, 'software': VERSION,
+                    'created_at': time.time(), 'files': {name: {'sha256': hashlib.sha256(content.encode()).hexdigest(),
+                    'bytes': len(content.encode())} for name, content in files.items()}}
+        bundle = {'manifest': manifest, 'manifest_sha256': digest(manifest), 'files': files}
+        db.add(Export(id=export_id, case_id=case_id, manifest=manifest, bundle=bundle))
+        db.commit()
+        return bundle
+
+class VerifyPayload(BaseModel):
+    export_id: str
+    files: dict[str, str]
+    manifest: dict
+
+@router.post('/cases/{case_id}/evidence/verify')
+def verify(case_id: str, payload: VerifyPayload, user=Depends(current_user)):
+    with Session() as db:
+        permitted(db, case_id, user)
+        saved = db.get(Export, payload.export_id)
+        if not saved or saved.case_id != case_id:
+            raise HTTPException(404, 'Trusted export manifest not found')
+        expected = saved.manifest['files']
+        errors = []
+        if payload.manifest != saved.manifest:
+            errors.append('Manifest differs from server-retained original')
+        if set(payload.files) != set(expected):
+            errors.append('Missing or unexpected files')
+        for name, definition in expected.items():
+            content = payload.files.get(name)
+            if content is None or len(content.encode()) != definition['bytes'] or hashlib.sha256(content.encode()).hexdigest() != definition['sha256']:
+                errors.append(f'Integrity mismatch: {name}')
+        audit(db, case_id, user.username, 'export_verified', {'export_id': payload.export_id, 'errors': errors})
+        db.commit()
+        return {'valid': not errors, 'errors': errors, 'scope': 'Byte integrity against server-retained manifest, not factual/legal authenticity'}
+
+class Chat(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+@router.post('/cases/{case_id}/copilot/chat')
+def chat(case_id: str, payload: Chat, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        result = case.result or {}
+        audit(db, case_id, user.username, 'assistant_query', {'message': payload.message, 'software': VERSION})
+        db.commit()
+        return {'mode': case.mode, 'engine': 'deterministic_evidence_summary', 'is_llm': False,
+                'reply': f"Case {case.reference}: {case.status}. {len(result.get('edges', []))} observed/simulated events. This summary does not determine guilt or customer identity.",
+                'findings': result.get('findings', []), 'limitations': result.get('limitations', []),
+                'citations': sorted({e['evidence_id'] for e in result.get('edges', [])})}
+
+class Notice(BaseModel):
+    label_id: str
+
+@router.post('/cases/{case_id}/notice-draft')
+def notice(case_id: str, payload: Notice, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if case.status not in ('partial','completed'):
+            raise HTTPException(409, 'A finished investigation result is required before drafting a request')
+        result = case.result or {}
+        match = next((x for x in result.get('exits', []) if x['id'] == payload.label_id), None)
+        if not match or case.mode != 'INVESTIGATION':
+            raise HTTPException(422, 'A sourced exchange endpoint in an investigation is required')
+        selected = [e for e in result['edges'] if e['to'] == match['address']]
+        draft = {'title': 'Investigative information request — unsigned draft', 'case_reference': case.reference,
+                 'recipient': match['name'], 'address': match['address'], 'source': match['source'],
+                 'compliance_contact':match.get('details',{}).get('compliance_contact'),
+                 'contact_review_status':match.get('details',{}).get('contact_review_status','review_required'),
+                 'contact_instruction':'Reverify contact details and authority before sending; no communication has been sent',
+                 'events': selected, 'request': 'Please review and preserve relevant account and transaction records, subject to applicable authority and procedure.',
+                 'legal_review': 'PENDING', 'legal_basis': None, 'signatory': None,
+                 'bsa_section_63_preparation': {'record_description': 'Attached investigation and original provider records',
+                    'production_method': VERSION, 'device_details': None, 'lawful_control_and_operation': None,
+                    'responsible_person': None, 'expert_part': None, 'hash_report': 'Use server-retained evidence export manifest'},
+                 'disclaimer': 'Not a freeze order, certificate, government communication, or determination of admissibility. Applicable authority and BSA Section 63 certificate schedule must be reviewed and completed by qualified authorized persons.'}
+        audit(db, case_id, user.username, 'notice_draft', draft)
+        db.commit()
+        return draft
+
+from backend.investigation.registry import LabelInput, save_label, ImportInput, ImportApproval, revision, seed_starter_labels
+
+@router.post('/labels')
+def label(payload:LabelInput,user=Depends(current_user)):
+    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
+    with Session() as db:
+        data=save_label(db,payload,user.username)
+        db.commit()
+        return data
+
+@router.post('/registry/seed-starter')
+def seed_starter_registry(user=Depends(current_user)):
+    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
+    with Session() as db:
+        result=seed_starter_labels(db,user.username)
+        db.commit()
+        return result
+
+@router.post('/registry/imports',status_code=201)
+def stage_registry_import(payload:ImportInput,user=Depends(current_user)):
+    from backend.investigation.store import RegistryImport
+    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
+    with Session() as db:
+        rows=[r.model_dump() for r in payload.records]
+        expected={f"{r.chain}:{r.address}":revision(db.get(Label,f"{r.chain}:{r.address}")) for r in payload.records}
+        data={'records':rows,'expected_revisions':expected,'source_description':payload.source_description}
+        row=RegistryImport(id=str(uuid.uuid4()),owner=user.username,payload=data,sha256=digest(data),expires=time.time()+1800)
+        db.add(row);audit(db,'system',user.username,'registry_import_staged',{'id':row.id,'sha256':row.sha256,'count':len(rows)})
+        db.commit()
+        return {'id':row.id,'records':rows,'updates_existing':[key for key,value in expected.items() if value is not None],
+                'expires':row.expires,'warning':'No labels changed. Review every source and contact before approving. Uploaded claims are not independently verified by TraceX.'}
+
+@router.post('/registry/imports/{import_id}/approve')
+def approve_registry_import(import_id:str,payload:ImportApproval,user=Depends(current_user)):
+    from backend.investigation.store import RegistryImport
+    if user.role!='ADMIN':raise HTTPException(403,'Administrator review required')
+    with Session() as db:
+        row=db.scalar(select(RegistryImport).where(RegistryImport.id==import_id).with_for_update())
+        if not row:raise HTTPException(404,'Import not found')
+        if row.approved_at:return {'id':row.id,'status':'already_approved'}
+        if row.expires<time.time():raise HTTPException(409,'Import preview expired; upload again for current conflict checks')
+        if digest(row.payload)!=row.sha256:raise HTTPException(409,'Import integrity mismatch')
+        for lid,expected in row.payload['expected_revisions'].items():
+            current=db.scalar(select(Label).where(Label.id==lid).with_for_update())
+            if revision(current)!=expected:raise HTTPException(409,'Registry changed after preview; upload again and review the conflict')
+        # Revalidate expiry/date policy at approval, not only at upload time.
+        try:records=[LabelInput.model_validate(data) for data in row.payload['records']]
+        except ValueError:raise HTTPException(409,'Review dates are no longer valid; stage a corrected import') from None
+        for record in records:save_label(db,record,user.username)
+        row.approved_at=time.time()
+        audit(db,'system',user.username,'registry_import_approved',{'id':row.id,'sha256':row.sha256,'count':len(records),'review_note':payload.review_note})
+        from sqlalchemy.exc import IntegrityError, OperationalError
+        try:db.commit()
+        except (IntegrityError,OperationalError):
+            db.rollback()
+            raise HTTPException(409,'Concurrent registry update; no batch committed. Preview again before approval') from None
+        return {'id':row.id,'status':'approved','count':len(records)}
+
+class EvidenceUpload(BaseModel):
+    filename: str = Field(min_length=1,max_length=200)
+    content: str = Field(max_length=5_000_000)
+    source_description: str = Field(min_length=10,max_length=2000)
+    kind: str = Field(pattern='^(exchange_response|external_document)$')
+
+@router.post('/cases/{case_id}/evidence/attach')
+def attach_evidence(case_id: str, payload: EvidenceUpload, user=Depends(current_user)):
+    with Session() as db:
+        case=permitted(db,case_id,user)
+        content={'case_id':case_id,'mode':case.mode,'submitted_by':user.username,'submitted_at':time.time(),
+                 'authenticity':'unverified_submission','file_sha256':hashlib.sha256(payload.content.encode()).hexdigest(),**payload.model_dump()}
+        eid=digest(content)
+        db.add(Evidence(id=eid,case_id=case_id,content=content))
+        audit(db,case_id,user.username,'external_evidence_attached',{'evidence_id':eid,'filename':payload.filename,'kind':payload.kind})
+        db.commit()
+        return {'evidence_id':eid,'authenticity':'unverified_submission'}
+
+@router.post('/cases/{case_id}/replay')
+def replay_case(case_id: str, user=Depends(current_user)):
+    from backend.investigation.replay import replay
+    from backend.investigation.providers import Unavailable
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if case.mode != 'INVESTIGATION' or not case.result:
+            raise HTTPException(409, 'Replay requires a preserved investigation result')
+        if case.status in ('queued', 'running'):
+            raise HTTPException(409, 'Wait for the background investigation to finish before replay')
+        if case.result.get('version') != VERSION:
+            raise HTTPException(409, 'Replay requires the original software version; this result predates the current tracing method. Preserve it and create a new run for current analysis.')
+        records = [r for r in db.scalars(select(Evidence).where(Evidence.case_id == case_id).order_by(Evidence.captured))
+                   if (r.content.get('run_id') == case.result['run_id'] if case.result.get('run_id')
+                       else r.content.get('attempt_id') == case.result.get('attempt_id'))]
+        try:
+            if any(digest(r.content) != r.id for r in records):
+                raise HTTPException(409, 'Preserved evidence integrity mismatch; replay refused')
+            replayed = replay(case.result.get('execution_request', case.request), records, case.result.get('label_snapshot', []))
+        except (Unavailable, ValueError):
+            raise HTTPException(409, 'Recorded evidence is insufficient for offline replay') from None
+        original = {k:v for k,v in case.result.items() if k not in ('attempt_id','label_snapshot','run_id','execution_request')}
+        same = digest(original) == digest(replayed)
+        audit(db, case_id, user.username, 'offline_replay', {'matches':same,'original':digest(original),'replayed':digest(replayed)})
+        db.commit()
+        return {'matches':same,'original_sha256':digest(original),'replayed_sha256':digest(replayed),'network_used':False}
+
+class BridgeLink(BaseModel):
+    destination_case_id: str
+    source_evidence_id: str
+    destination_evidence_id: str
+
+@router.post('/cases/{case_id}/bridge-links')
+def bridge_link(case_id: str, payload: BridgeLink, user=Depends(current_user)):
+    import json
+    from backend.investigation.bridges import cctp_v1_link
+    with Session() as db:
+        source = permitted(db, case_id, user)
+        destination = permitted(db, payload.destination_case_id, user)
+        if source.mode != 'INVESTIGATION' or destination.mode != 'INVESTIGATION':
+            raise HTTPException(422, 'Bridge proof requires investigation evidence')
+        if source.request['chain'] == destination.request['chain']:
+            raise HTTPException(422, 'Different chains required')
+        try:
+            configs=json.loads(os.getenv('CCTP_V1_TRANSMITTERS') or '{}')
+        except ValueError:
+            raise HTTPException(503, 'Invalid bridge registry configuration') from None
+        if not all(c.request['chain'] in configs for c in (source,destination)):
+            raise HTTPException(409, 'Verified CCTP v1 contract/domain registry is not configured')
+        receipts=[]
+        for case,eid in ((source,payload.source_evidence_id),(destination,payload.destination_evidence_id)):
+            record=db.get(Evidence,eid)
+            if record and digest(record.content) != record.id:
+                raise HTTPException(409, 'Preserved evidence integrity mismatch')
+            if not record or record.case_id!=case.id or record.content.get('query',{}).get('payload',{}).get('method')!='eth_getTransactionReceipt':
+                raise HTTPException(422, 'Preserved receipt evidence required for each case')
+            receipt=record.content['response'].get('result',{})
+            if receipt.get('transactionHash') not in {e['tx_hash'] for e in (case.result or {}).get('edges',[])}:
+                raise HTTPException(422, 'Receipt must correspond to a persisted case event')
+            receipts.append(receipt)
+        result=cctp_v1_link(*receipts,configs[source.request['chain']],configs[destination.request['chain']])
+        result['evidence_ids']=[payload.source_evidence_id,payload.destination_evidence_id]
+        audit(db,case_id,user.username,'bridge_link_reviewed',result)
+        audit(db,destination.id,user.username,'bridge_link_reviewed',result)
+        db.commit()
+        return result
+````
+
+## File: backend/investigation/workflow.py
+````python
+"""Authenticated complaint intake and investigator workflow."""
+import time
+import uuid
+import html
+from datetime import datetime, timezone
+from typing import Literal
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import select, func
+from backend.investigation.auth import current_user, permitted
+from backend.investigation.store import Session, Complaint, Case, Evidence, User, CaseReview, Watch, Alert, Label, LabelVersion, audit, digest
+from backend.investigation.intake import Intake, discover
+from backend.investigation.models import CreateCase
+from backend.investigation.providers import provider_for, Unavailable
+
+router=APIRouter(prefix='/api/v1')
+
+def complaint_access(db,cid,user):
+    row=db.get(Complaint,cid)
+    if not row or (row.owner!=user.username and user.role not in ('ADMIN','SUPERVISOR')):raise HTTPException(404,'Complaint not found')
+    return row
+
+class TransactionLookup(BaseModel):
+    reference: str = Field(min_length=1, max_length=160)
+    chain: Literal['ETH','POLYGON','BSC','TRON'] = 'ETH'
+    tx_hash: str
+
+    @model_validator(mode='after')
+    def normalize(self):
+        validated = CreateCase(reference=self.reference.strip(), chain=self.chain, tx_hash=self.tx_hash.strip())
+        self.reference, self.tx_hash = validated.reference, validated.tx_hash
+        return self
+
+@router.post('/complaints/from-transaction', status_code=201)
+def transaction_complaint(payload:TransactionLookup, user=Depends(current_user)):
+    """Decode a known transaction so officers need not find a token or log index."""
+    from backend.investigation.engine import amount
+    cid = str(uuid.uuid4())
+    reported = {**payload.model_dump(), 'source_system':'manual_transaction_lookup'}
+    with Session() as db:
+        db.add(Complaint(id=cid, owner=user.username, payload=reported))
+        audit(db,cid,user.username,'transaction_lookup_requested',reported)
+        db.commit()
+    def capture(data):
+        content={'case_id':cid,'purpose':'complaint_candidate_discovery',**data}
+        eid=digest(content)
+        with Session() as db:
+            db.merge(Evidence(id=eid,case_id=cid,content=content));db.commit()
+        return eid
+    candidates=[]
+    try:
+        provider=provider_for(payload.chain,capture,pages=1)
+        provider.deadline=time.monotonic()+60
+        candidates=[{**event,'amount':amount(event['raw_amount'],event['decimals']),
+                     'reported_amount_matches':None} for event in provider.events(payload.tx_hash)]
+        limitations=sorted(provider.reasons)
+        status='candidates_ready'
+    except (Unavailable,ValueError) as exc:
+        limitations=[str(exc)];status='unavailable'
+    except Exception as exc:
+        import logging
+        logging.error('Transaction lookup %s failed with %s',cid,type(exc).__name__)
+        limitations=['Provider response could not be interpreted; no replacement data was generated'];status='unavailable'
+    with Session() as db:
+        row=db.get(Complaint,cid)
+        row.candidates,row.limitations,row.status=candidates,limitations,status
+        audit(db,cid,user.username,'candidate_search_finished',{'count':len(candidates),'limitations':limitations})
+        db.commit()
+    return {'id':cid,'status':status,'candidates':candidates,'limitations':limitations,'selection_required':True}
+
+@router.post('/complaints',status_code=201)
+def complaint(payload:Intake,user=Depends(current_user)):
+    if payload.incident_timestamp>time.time()+300:raise HTTPException(422,'Incident time cannot be in the future')
+    with Session() as db:
+        row=Complaint(id=str(uuid.uuid4()),owner=user.username,payload=payload.model_dump())
+        db.add(row);audit(db,row.id,user.username,'complaint_received',payload.model_dump());db.commit();cid=row.id
+    def capture(data):
+        content={'case_id':cid,'purpose':'complaint_candidate_discovery',**data};eid=digest(content)
+        with Session() as db:
+            db.merge(Evidence(id=eid,case_id=cid,content=content));db.commit()
+        return eid
+    try:
+        provider=provider_for(payload.chain,capture,pages=3)
+        provider.deadline=time.monotonic()+60
+        candidates,limitations=discover(payload,provider)
+        status='candidates_ready'
+    except (Unavailable,ValueError) as exc:
+        candidates,limitations,status=[],[str(exc)],'unavailable'
+    except Exception as exc:
+        import logging
+        logging.error('Complaint %s lookup failed with %s',cid,type(exc).__name__)
+        candidates,limitations,status=[],['Provider response could not be interpreted; no replacement data was generated'],'unavailable'
+    with Session() as db:
+        row=db.get(Complaint,cid);row.candidates=candidates;row.limitations=limitations;row.status=status
+        audit(db,cid,user.username,'candidate_search_finished',{'count':len(candidates),'limitations':limitations});db.commit()
+    return {'id':cid,'status':status,'candidates':candidates,'limitations':limitations,'selection_required':True}
+
+@router.get('/complaints')
+def complaints(user=Depends(current_user)):
+    with Session() as db:
+        query=select(Complaint).order_by(Complaint.created.desc()).limit(100)
+        if user.role not in ('ADMIN','SUPERVISOR'):query=query.where(Complaint.owner==user.username)
+        return [{'id':r.id,'payload':r.payload,'status':r.status,'candidates':r.candidates,'limitations':r.limitations} for r in db.scalars(query)]
+
+class Confirm(BaseModel):
+    candidate_id:str
+    max_hops:int=Field(default=5,ge=1,le=15)
+    max_nodes:int=Field(default=100,ge=2,le=1000)
+
+@router.post('/complaints/{complaint_id}/confirm',status_code=201)
+def confirm(complaint_id:str,payload:Confirm,user=Depends(current_user)):
+    with Session() as db:
+        row=complaint_access(db,complaint_id,user)
+        event=next((e for e in row.candidates if e['id']==payload.candidate_id),None)
+        if not event:raise HTTPException(422,'Select a preserved candidate transfer')
+        if len(db.scalars(select(Case).where(Case.owner==user.username,Case.status.in_(['queued','running']))).all())>=3:raise HTTPException(429,'At most three active cases per user')
+        evidence=db.get(Evidence,event['evidence_id'])
+        if not evidence or digest(evidence.content)!=evidence.id:raise HTTPException(409,'Candidate evidence is missing or altered')
+        request=CreateCase(reference=row.payload['reference'],chain=row.payload['chain'],tx_hash=event['tx_hash'],event_index=event['event_index'],max_hops=payload.max_hops,max_nodes=payload.max_nodes).model_dump()
+        request['complaint']={'id':row.id,'reported':row.payload,'selected_event':event,'limitations':row.limitations}
+        request['expected_root']={k:event[k] for k in ('id','from','to','asset','raw_amount','decimals','block')}
+        case=Case(id=str(uuid.uuid4()),owner=user.username,reference=row.payload['reference'],mode='INVESTIGATION',request=request)
+        db.add(case)
+        copied=[]
+        for original in db.scalars(select(Evidence).where(Evidence.case_id==row.id)):
+            if digest(original.content)!=original.id:raise HTTPException(409,'Intake evidence integrity mismatch')
+            content={**original.content,'case_id':case.id,'original_evidence_id':original.id}
+            eid=digest(content);db.add(Evidence(id=eid,case_id=case.id,content=content));copied.append(eid)
+        audit(db,case.id,user.username,'incident_confirmed',{'complaint_id':row.id,'candidate':event,'evidence_ids':copied})
+        db.commit();return {'id':case.id,'status':'queued'}
+
+class Assign(BaseModel):
+    username:str=Field(min_length=1,max_length=80)
+    reason:str=Field(min_length=10,max_length=2000)
+
+@router.post('/cases/{case_id}/assign')
+def assign(case_id:str,payload:Assign,user=Depends(current_user)):
+    if user.role not in ('ADMIN','SUPERVISOR'):raise HTTPException(403,'Supervisor required')
+    with Session() as db:
+        case=permitted(db,case_id,user);target=db.get(User,payload.username)
+        if not target or target.disabled:raise HTTPException(422,'Active provisioned user required')
+        previous=case.owner;case.owner=target.username
+        watch=db.get(Watch,case_id)
+        if watch:watch.owner=target.username
+        audit(db,case_id,user.username,'case_assigned',{'previous':previous,**payload.model_dump()});db.commit()
+    return {'owner':payload.username}
+
+class Review(BaseModel):
+    decision:Literal['approved_for_followup','changes_requested','inconclusive']
+    note:str=Field(min_length=10,max_length=4000)
+
+@router.post('/cases/{case_id}/review')
+def review(case_id:str,payload:Review,user=Depends(current_user)):
+    if user.role not in ('ADMIN','SUPERVISOR'):raise HTTPException(403,'Supervisor required')
+    with Session() as db:
+        case=permitted(db,case_id,user)
+        if not case.result or case.status not in ('partial','completed'):raise HTTPException(409,'Finished result required')
+        row=CaseReview(case_id=case_id,actor=user.username,result_sha256=digest(case.result),**payload.model_dump());db.add(row)
+        audit(db,case_id,user.username,'supervisor_review',{**payload.model_dump(),'result_sha256':row.result_sha256});db.commit()
+    return {'status':'recorded','meaning':'Workflow review only; not proof of guilt or legal certification'}
+
+@router.get('/cases/{case_id}/workflow')
+def workflow(case_id:str,user=Depends(current_user)):
+    with Session() as db:
+        case=permitted(db,case_id,user)
+        reviews=[{'actor':r.actor,'decision':r.decision,'note':r.note,'created':r.created,'result_sha256':r.result_sha256} for r in db.scalars(select(CaseReview).where(CaseReview.case_id==case_id).order_by(CaseReview.created))]
+        watch=db.get(Watch,case_id)
+        return {'owner':case.owner,'reviews':reviews,'watch':None if not watch else {'enabled':bool(watch.enabled),'interval':watch.interval,'next_run':watch.next_run,'last_case_id':watch.last_case_id,'state':watch.state}}
+
+class WatchInput(BaseModel):
+    enabled:bool=True
+    interval:int=Field(default=300,ge=60,le=86400)
+
+@router.post('/cases/{case_id}/watch')
+def watch_case(case_id:str,payload:WatchInput,user=Depends(current_user)):
+    with Session() as db:
+        case=permitted(db,case_id,user)
+        if case.mode!='INVESTIGATION' or not case.result or case.status not in ('partial','completed'):raise HTTPException(409,'A finished investigation result is required to establish a monitoring baseline')
+        if case.request.get('end_timestamp'):raise HTTPException(422,'A fixed end-time case cannot monitor future transfers')
+        row=db.get(Watch,case_id)
+        if not row:
+            row=Watch(case_id=case_id,owner=case.owner,state={'seen_events':[e['id'] for e in case.result['edges']], 'seen_exits':[e['id'] for e in case.result['exits']]});db.add(row)
+        row.enabled=int(payload.enabled);row.interval=payload.interval;row.next_run=time.time()
+        audit(db,case_id,user.username,'monitor_configured',payload.model_dump());db.commit()
+    return {'status':'enabled' if payload.enabled else 'paused','delivery':'In-app only; periodic confirmed-data polling, not instant or exhaustive surveillance'}
+
+@router.get('/cases/{case_id}/alerts')
+def alerts(case_id:str,user=Depends(current_user)):
+    with Session() as db:
+        permitted(db,case_id,user)
+        return [{'id':a.id,'kind':a.kind,'payload':a.payload,'created':a.created,'acknowledged_by':a.acknowledged_by} for a in db.scalars(select(Alert).where(Alert.case_id==case_id).order_by(Alert.created.desc()).limit(200))]
+
+@router.post('/cases/{case_id}/alerts/{alert_id}/acknowledge')
+def acknowledge(case_id:str,alert_id:str,user=Depends(current_user)):
+    with Session() as db:
+        permitted(db,case_id,user);row=db.get(Alert,alert_id)
+        if not row or row.case_id!=case_id:raise HTTPException(404,'Alert not found')
+        row.acknowledged_by=user.username;audit(db,case_id,user.username,'alert_acknowledged',{'alert_id':alert_id});db.commit()
+    return {'status':'acknowledged'}
+
+@router.get('/registry')
+def registry(user=Depends(current_user)):
+    from backend.investigation.registry import eligibility, contact_status
+    with Session() as db:
+        return [{'id':r.id,'chain':r.chain,'address':r.address,'name':r.name,'kind':r.kind,'source':r.source,'verified_at':r.verified_at,'details':r.details,'eligibility':eligibility(r),'contact_review_status':contact_status(r)} for r in db.scalars(select(Label).order_by(Label.id).limit(1000))]
+
+@router.get('/registry/history')
+def registry_history(label_id:str,user=Depends(current_user)):
+    with Session() as db:
+        return [{'id':r.id,'payload':r.payload,'reviewer':r.reviewer,'created':r.created,'sha256':r.sha256} for r in db.scalars(select(LabelVersion).where(LabelVersion.label_id==label_id).order_by(LabelVersion.created))]
+
+@router.get('/integrations/status')
+def integrations(user=Depends(current_user)):
+    return {'NCRP':'Not connected: approved access and agreed schema required','SAHYOG':'Not connected: approved access and agreed schema required','authorized_import':'POST /api/v1/complaints with source_system=authorized_import and external_reference; same permissions and human confirmation as manual intake. This is not an approved NCRP/SAHYOG connector.'}
+
+def _utc_fmt(ts) -> str:
+    if ts is None:
+        return 'Not bounded'
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    except (ValueError, TypeError, OSError):
+        return str(ts)
+
+
+def _report_context(db, case):
+    from backend.investigation.discovery import discovery
+    from backend.investigation.engine import amount as fmt_amount
+    from backend.investigation.store import AuditEvent, Evidence, TraceWork
+
+    r = case.result or {}
+    d = discovery(r)
+    result_sha256 = digest(r)
+    sha_short = result_sha256[:16]
+    incident = r.get('incident') or {}
+    req = case.request or {}
+    exec_req = r.get('execution_request') or req
+    decimals = int(r.get('decimals', 18) or 0)
+    principal_raw = str(r.get('principal_raw', '0'))
+    principal_formatted = fmt_amount(principal_raw, decimals)
+    work = db.get(TraceWork, case.id)
+    saved_responses = (
+        work.payload.get('saved_responses')
+        if work and work.payload
+        else db.scalar(select(func.count()).select_from(Evidence).where(Evidence.case_id == case.id)) or 0
+    )
+    chain = r.get('chain') or req.get('chain') or 'ETH'
+    if case.mode == 'DEMONSTRATION':
+        provider_sources = 'Synthetic DemoProvider fixture (no external chain queries)'
+        legal_banner = 'SIMULATED DEMONSTRATION'
+    elif r.get('coverage') == 'partial':
+        provider_sources = 'TronGrid API' if chain == 'TRON' else 'Configured EVM JSON-RPC, Etherscan V2'
+        legal_banner = 'PARTIAL COVERAGE'
+    else:
+        provider_sources = 'TronGrid API' if chain == 'TRON' else 'Configured EVM JSON-RPC, Etherscan V2'
+        legal_banner = 'COMPLETE WITHIN SCOPE'
+
+    annotations = [
+        {'actor': x.actor, 'timestamp': x.timestamp, **x.details}
+        for x in db.scalars(select(AuditEvent).where(AuditEvent.case_id == case.id, AuditEvent.action == 'annotation'))
+    ]
+    reviews = [
+        {'actor': x.actor, 'decision': x.decision, 'note': x.note}
+        for x in db.scalars(select(CaseReview).where(CaseReview.case_id == case.id))
+    ]
+    return {
+        'case': case,
+        'r': r,
+        'd': d,
+        'result_sha256': result_sha256,
+        'sha_short': sha_short,
+        'legal_banner': legal_banner,
+        'coverage': r.get('coverage', 'partial'),
+        'chain': chain,
+        'asset': r.get('asset', 'native'),
+        'decimals': decimals,
+        'principal_raw': principal_raw,
+        'principal_formatted': principal_formatted,
+        'incident_tx_hash': incident.get('tx_hash') or req.get('tx_hash') or 'Unavailable',
+        'incident_event_index': incident.get('event_index', req.get('event_index', -1)),
+        'end_timestamp_utc': _utc_fmt(exec_req.get('end_timestamp')),
+        'created_at_utc': _utc_fmt(case.created),
+        'generated_at_utc': _utc_fmt(time.time()),
+        'saved_responses_count': saved_responses,
+        'provider_sources': provider_sources,
+        'annotations': annotations,
+        'reviews': reviews,
+    }
+
+
+@router.get('/cases/{case_id}/report', response_class=HTMLResponse)
+def report(case_id: str, user=Depends(current_user)):
+    esc = lambda x: html.escape(str(x))
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if not case.result or case.status not in ('partial', 'completed'):
+            raise HTTPException(409, 'Finished investigation result required')
+        ctx = _report_context(db, case)
+        r = ctx['r']
+        req = case.request or {}
+        audit(db, case_id, user.username, 'report_generated', {'result_sha256': ctx['result_sha256'], 'format': 'html'})
+        db.commit()
+
+        limitations = r.get('limitations') or []
+        limitations_html = (
+            ''.join(f'<li>{esc(x)}</li>' for x in limitations)
+            if limitations
+            else '<li>None recorded within configured scope.</li>'
+        )
+        stopped = r.get('stopped_branches') or []
+        stopped_rows = (
+            ''.join(
+                f"<tr><td>{esc(b.get('address',''))}</td><td>{esc(b.get('code',''))}</td>"
+                f"<td>{esc(b.get('explanation',''))}</td><td>{esc(b.get('event_id') or 'N/A')}</td></tr>"
+                for b in stopped
+            )
+            if stopped
+            else '<tr><td colspan="4">None established in this scope.</td></tr>'
+        )
+        exits = r.get('exits') or []
+        exit_rows = (
+            ''.join(
+                f"<tr><td>{esc(x.get('address',''))}</td><td>{esc(x.get('name',''))}</td><td>{esc(x.get('kind','EXCHANGE'))}</td>"
+                f"<td>{esc(x.get('source',''))}</td><td>{esc((x.get('details') or {}).get('compliance_contact','Not recorded'))} "
+                f"({esc((x.get('details') or {}).get('contact_review_status','review_required'))})</td></tr>"
+                for x in exits
+            )
+            if exits
+            else '<tr><td colspan="5">None established in this scope (unresolved; not proof of absence).</td></tr>'
+        )
+        boundaries = r.get('boundaries') or []
+        boundary_rows = (
+            ''.join(
+                f"<tr><td>{esc(b.get('address',''))}</td><td>{esc(b.get('kind',''))}</td>"
+                f"<td>{esc(b.get('source',''))}</td><td>{esc(b.get('status','unresolved'))} (protocol review required)</td></tr>"
+                for b in boundaries
+            )
+            if boundaries
+            else '<tr><td colspan="4">None established in this scope.</td></tr>'
+        )
+        findings = r.get('findings') or []
+        finding_rows = (
+            ''.join(
+                f"<tr><td>{esc(f.get('rule',''))}</td><td>{esc(f.get('classification',''))}</td>"
+                f"<td>{esc(f.get('address',''))}</td><td>{esc(f.get('explanation',''))}</td>"
+                f"<td>{esc(', '.join(f.get('evidence_ids') or []))}</td></tr>"
+                for f in findings
+            )
+            if findings
+            else '<tr><td colspan="5">None established in this scope.</td></tr>'
+        )
+        edges = r.get('edges') or []
+        edge_rows = (
+            ''.join(
+                f"<tr><td>Hop {esc(e.get('hop_number',0))}</td><td>{esc(e.get('from',''))}</td><td>{esc(e.get('to',''))}</td>"
+                f"<td>{esc(e.get('amount','0'))} {esc(ctx['asset'])}</td><td>{esc(e.get('attributed_raw','0'))}</td>"
+                f"<td>{esc(e.get('tx_hash',''))} / {esc(e.get('evidence_id',''))}</td></tr>"
+                for e in edges
+            )
+            if edges
+            else '<tr><td colspan="6">None established in this scope.</td></tr>'
+        )
+
+        return (
+            '<!doctype html><html><head><meta charset="utf-8">'
+            '<title>TraceX Blockchain Forensics Investigation Report</title>'
+            '<style>'
+            '@page{size:A4;margin:20mm 16mm}'
+            'body{font:13px/1.45 system-ui,-apple-system,sans-serif;color:#111827;margin:24px auto;max-width:1040px}'
+            '.hdr{font-size:10px;color:#4b5563;border-bottom:1px solid #d1d5db;padding-bottom:6px;margin-bottom:14px}'
+            '.ftr{font-size:10px;color:#4b5563;border-top:1px solid #d1d5db;padding-top:6px;margin-top:20px}'
+            '.banner{border:2px solid #92400e;background:#fffbeb;padding:12px 14px;margin:12px 0 18px}'
+            '.banner strong{display:block;font-size:13px;color:#78350f;margin-bottom:4px}'
+            'h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:20px 0 8px;border-bottom:1px solid #e5e7eb;padding-bottom:4px}'
+            'h3{font-size:13px;margin:14px 0 6px}'
+            'table{border-collapse:collapse;width:100%;font-size:11px;margin:8px 0 14px}'
+            'th,td{border:1px solid #9ca3af;padding:6px 8px;text-align:left;vertical-align:top;overflow-wrap:anywhere}'
+            'th{background:#f3f4f6;font-weight:600}.kpi th,.kpi td{text-align:center;width:25%}'
+            '.kpi td{font-size:16px;font-weight:600}.appendix{page-break-before:always;margin-top:28px}'
+            '</style></head><body>'
+            '<div class="hdr">TRACEX DIGITAL FORENSICS — CASE REPORT (SWGDE 18-Q-002 + BSA SEC. 63 DRAFT)</div>'
+            '<h1>TRACEX BLOCKCHAIN FORENSICS INVESTIGATION REPORT</h1>'
+            '<p>Technical Fund-Flow Reconstruction and Evidence Preservation Record (Structured per SWGDE 18-Q-002 with Draft BSA Section 63 Appendix)</p>'
+            f'<div class="banner"><strong>LEGAL &amp; OPERATIONAL STATUS: {esc(ctx["legal_banner"])} (UNSIGNED TECHNICAL DRAFT)</strong>'
+            f'Mode: {esc(case.mode)} | Coverage: {esc(ctx["coverage"])} | Legal Review: PENDING | Statutory Signatory: NONE (Unsigned Draft) | NCRP / SAHYOG Integration: NOT CONNECTED<br>'
+            'Notice: This technical report is not a judicial freeze order, is not a signed BSA Section 63 certificate, and does not establish legal guilt or customer KYC identity.</div>'
+            '<h2>1. Administrative and Case Identification</h2>'
+            '<p>This section records the administrative identifiers, target network parameters, and cryptographic fingerprints bound to this automated investigation run.</p>'
+            '<table>'
+            f'<tr><th>Case Reference</th><td>{esc(case.reference)}</td></tr>'
+            f'<tr><th>Case UUID</th><td>{esc(case.id)}</td></tr>'
+            f'<tr><th>Assigned Investigator</th><td>{esc(case.owner)}</td></tr>'
+            f'<tr><th>Engine &amp; Software Version</th><td>{esc(r.get("version",""))}</td></tr>'
+            f'<tr><th>Execution Mode</th><td>{esc(case.mode)}</td></tr>'
+            f'<tr><th>Blockchain Network &amp; Asset</th><td>{esc(ctx["chain"])} | Asset: {esc(ctx["asset"])} (Decimals: {esc(ctx["decimals"])})</td></tr>'
+            f'<tr><th>Root Incident TX Hash</th><td>{esc(ctx["incident_tx_hash"])} (Event Index: {esc(ctx["incident_event_index"])})</td></tr>'
+            f'<tr><th>Reported Principal Amount</th><td>{esc(ctx["principal_formatted"])} (Raw: {esc(ctx["principal_raw"])})</td></tr>'
+            f'<tr><th>Configured Budgets</th><td>Max Hops: {esc(req.get("max_hops",""))} | Max Addresses: {esc(req.get("max_nodes",""))} | Max Pages: {esc(req.get("max_pages",""))}</td></tr>'
+            f'<tr><th>Observation Window End (UTC)</th><td>{esc(ctx["end_timestamp_utc"])}</td></tr>'
+            f'<tr><th>Report Generated (UTC)</th><td>{esc(ctx["generated_at_utc"])}</td></tr>'
+            f'<tr><th>Result SHA-256 Digest</th><td>{esc(ctx["result_sha256"])}</td></tr>'
+            '</table>'
+            '<h2>2. Scope, Methodology, and Attribution Model</h2>'
+            f'<p>TraceX reconstructs downstream cryptocurrency movements using a bounded chronological graph traversal starting from the confirmed incident transfer. Only the single reported asset ({esc(ctx["asset"])}) is followed; quantities are computed in integer base units without floating-point rounding or unverified fiat conversions.</p>'
+            f'<p><strong>Allocation Method ({esc(r.get("attribution_method",""))}):</strong> {esc(r.get("attribution_explanation",""))} Address attribution relies strictly on operator-reviewed entries in the active label registry (investigation_labels) with recorded source URLs and verification dates; exchange identities are never inferred solely from transaction heuristics.</p>'
+            '<h2>3. Investigation Coverage and Explicit Limitations</h2>'
+            f'<p>Coverage status for this run is <strong>{esc(ctx["coverage"])}</strong>. Missing provider history, exhausted budgets, and unfollowed protocol boundaries are reported explicitly below rather than omitted.</p>'
+            '<table class="kpi"><tr><th>Addresses Examined</th><th>Observed Transfers</th><th>Reached VASP Exits</th><th>Unresolved Boundaries</th></tr>'
+            f'<tr><td>{len(r.get("nodes") or [])}</td><td>{len(edges)}</td><td>{len(exits)}</td><td>{len(boundaries)}</td></tr></table>'
+            f'<h3>3.1 Recorded Coverage Limitations</h3><ul>{limitations_html}</ul>'
+            '<h3>3.2 Stopped Traversal Branches</h3>'
+            f'<table><tr><th>Wallet / Contract Address</th><th>Stop Reason Code</th><th>Explanation</th><th>Transfer / Event ID</th></tr>{stopped_rows}</table>'
+            '<h2>4. Reached Service Endpoints and Protocol Boundaries</h2>'
+            '<p>An exchange address attribution identifies a sourced service endpoint on the ledger; it does not establish a customer KYC identity or account balance without formal VASP compliance verification.</p>'
+            f'<h3>4.1 Reached VASP / Exchange Endpoints ({len(exits)})</h3>'
+            f'<table><tr><th>Deposit Address</th><th>Entity / VASP Name</th><th>Kind</th><th>Registry Source</th><th>Compliance Contact / Review</th></tr>{exit_rows}</table>'
+            f'<h3>4.2 Unresolved Protocol Boundaries — Mixers &amp; Bridges ({len(boundaries)})</h3>'
+            f'<table><tr><th>Contract Address</th><th>Boundary Kind</th><th>Registry Source</th><th>Resolution Status</th></tr>{boundary_rows}</table>'
+            '<h2>5. Deterministic Pattern Observations</h2>'
+            '<p>The findings below are generated deterministically from observed transfer topology. They represent investigative observations and inferences for analyst triage, not automated determinations of guilt.</p>'
+            f'<table><tr><th>Rule</th><th>Classification</th><th>Address</th><th>Explanation</th><th>Supporting Evidence IDs</th></tr>{finding_rows}</table>'
+            '<h2>6. Chronological Multi-Hop Transfer Ledger</h2>'
+            '<p>Each row below represents a preserved on-chain transfer event ordered chronologically. Attributed amounts reflect the tracked_funds_first_upper_bound allocation across hops.</p>'
+            f'<table><tr><th>Hop</th><th>From Address</th><th>To Address</th><th>Observed Amount</th><th>Attributed (Raw)</th><th>TX Hash / Evidence ID</th></tr>{edge_rows}</table>'
+            '<h2>7. Evidence Integrity and Verification Procedure</h2>'
+            f'<p>All raw JSON-RPC, historical index, and receipt responses captured during this run are stored immutably and hashed with SHA-256. The integrity of any exported evidence bundle can be independently verified against the server-retained manifest via POST /api/v1/cases/{esc(case.id)}/evidence/verify.</p>'
+            '<table>'
+            f'<tr><th>Canonical Result SHA-256</th><td>{esc(ctx["result_sha256"])}</td></tr>'
+            f'<tr><th>Preserved Provider Responses</th><td>{esc(ctx["saved_responses_count"])}</td></tr>'
+            f'<tr><th>Export Manifest Verification</th><td>POST /api/v1/cases/{esc(case.id)}/evidence/verify</td></tr>'
+            f'<tr><th>Audit Log Endpoint</th><td>GET /api/v1/cases/{esc(case.id)}/audit</td></tr>'
+            '</table>'
+            '<div class="appendix">'
+            '<h2>Appendix A: Draft Electronic Evidence Certificate (BSA Section 63)</h2>'
+            '<p><strong>DRAFT ONLY — UNSIGNED:</strong> Prepared for review under Section 63(4)(c) of the Bharatiya Sakshya Adhiniyam, 2023. This appendix has no legal effect until verified, completed, and signed by the custodian and an authorized expert.</p>'
+            '<h3>Part A — Electronic Record Identification (System Pre-Filled Draft)</h3>'
+            '<table>'
+            f'<tr><th>System / Software</th><td>TraceX Automated Forensics Platform ({esc(r.get("version",""))})</td></tr>'
+            f'<tr><th>Case Reference / UUID</th><td>{esc(case.reference)} ({esc(case.id)})</td></tr>'
+            f'<tr><th>Data Sources Queried</th><td>{esc(ctx["provider_sources"])}</td></tr>'
+            f'<tr><th>Capture Timeframe (UTC)</th><td>{esc(ctx["created_at_utc"])} to {esc(ctx["end_timestamp_utc"])}</td></tr>'
+            f'<tr><th>Output File / Result SHA-256</th><td>{esc(ctx["result_sha256"])}</td></tr>'
+            '<tr><th>Name &amp; Designation of Submitting Officer</th><td>________________________________________ (Pending)</td></tr>'
+            '<tr><th>Date &amp; Signature (Part A)</th><td>________________________________________ (Unsigned Draft)</td></tr>'
+            '</table>'
+            '<h3>Part B — Technical Expert Certification (To Be Completed Manually)</h3>'
+            '<table>'
+            '<tr><th>Certifying Expert Name</th><td>________________________________________</td></tr>'
+            '<tr><th>Designation &amp; Organization</th><td>________________________________________</td></tr>'
+            '<tr><th>Verification Method Used</th><td>SHA-256 digest verification against preserved provider responses</td></tr>'
+            '<tr><th>Remarks / Qualifications</th><td>________________________________________</td></tr>'
+            '<tr><th>Date, Place &amp; Official Seal</th><td>________________________________________ (Pending Statutory Signatory)</td></tr>'
+            '</table>'
+            '</div>'
+            f'<div class="ftr">Case ID: {esc(case.id)} | Result SHA-256: {esc(ctx["sha_short"])}</div>'
+            '</body></html>'
+        )
+
+
+def _build_structured_pdf(sections: list[dict], appendix_items: list[dict], header_text: str, case_id: str, sha_short: str) -> bytes:
+    """Build a static, print-ready PDF 1.4 report with vector borders, running header/footer (Page X of Y), and zero active scripts."""
+    def _esc(s: str) -> str:
+        ascii_s = str(s).encode('latin-1', 'replace').decode('latin-1')
+        return ascii_s.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+
+    def _wrap(text: str, width: int) -> list[str]:
+        if not text:
+            return ['']
+        out_lines: list[str] = []
+        for para in str(text).splitlines() or ['']:
+            if not para:
+                out_lines.append('')
+                continue
+            cur = para
+            while len(cur) > width:
+                out_lines.append(cur[:width])
+                cur = cur[width:]
+            out_lines.append(cur)
+        return out_lines
+
+    pages: list[list[str]] = [[]]
+    y_cursor = [736.0]
+    MARGIN_X = 42.0
+    CONTENT_W = 528.0
+    BOTTOM_Y = 56.0
+
+    def new_page():
+        pages.append([])
+        y_cursor[0] = 736.0
+
+    def ensure(h: float):
+        if y_cursor[0] - h < BOTTOM_Y:
+            new_page()
+
+    def draw_text(x: float, y: float, text: str, bold: bool = False, size: float = 9.0):
+        font = '/F2' if bold else '/F1'
+        pages[-1].append(f'BT {font} {size:.1f} Tf {x:.1f} {y:.1f} Td ({_esc(text)}) Tj ET')
+
+    def draw_items(items: list[dict]):
+        for item in items:
+            kind = item['type']
+            if kind == 'title':
+                ensure(34)
+                draw_text(MARGIN_X, y_cursor[0], item['text'], bold=True, size=14.0)
+                y_cursor[0] -= 16
+                if item.get('sub'):
+                    for ln in _wrap(item['sub'], 96):
+                        ensure(12)
+                        draw_text(MARGIN_X, y_cursor[0], ln, bold=False, size=8.5)
+                        y_cursor[0] -= 11
+                y_cursor[0] -= 4
+            elif kind == 'banner':
+                lines = _wrap(item['text'], 94)
+                box_h = 12 + len(lines) * 11
+                ensure(box_h + 8)
+                top = y_cursor[0] + 6
+                pages[-1].append(f'0.6 w {MARGIN_X:.1f} {top - box_h:.1f} {CONTENT_W:.1f} {box_h:.1f} re S')
+                ty = y_cursor[0] - 5
+                for i, ln in enumerate(lines):
+                    draw_text(MARGIN_X + 6, ty, ln, bold=(i == 0), size=8.5)
+                    ty -= 11
+                y_cursor[0] = top - box_h - 10
+            elif kind == 'heading':
+                ensure(24)
+                y_cursor[0] -= 4
+                draw_text(MARGIN_X, y_cursor[0], item['text'], bold=True, size=11.0)
+                pages[-1].append(
+                    f'0.5 w {MARGIN_X:.1f} {y_cursor[0] - 4:.1f} m {MARGIN_X + CONTENT_W:.1f} {y_cursor[0] - 4:.1f} l S'
+                )
+                y_cursor[0] -= 16
+            elif kind == 'subheading':
+                ensure(18)
+                draw_text(MARGIN_X, y_cursor[0], item['text'], bold=True, size=9.5)
+                y_cursor[0] -= 13
+            elif kind == 'para':
+                for ln in _wrap(item['text'], 98):
+                    ensure(12)
+                    draw_text(MARGIN_X, y_cursor[0], ln, bold=False, size=8.5)
+                    y_cursor[0] -= 11
+                y_cursor[0] -= 3
+            elif kind == 'bullets':
+                for b in item['items']:
+                    wrapped = _wrap(f'- {b}', 95)
+                    ensure(len(wrapped) * 11 + 2)
+                    for ln in wrapped:
+                        draw_text(MARGIN_X + 6, y_cursor[0], ln, bold=False, size=8.5)
+                        y_cursor[0] -= 11
+                y_cursor[0] -= 4
+            elif kind == 'table':
+                cols = item['cols']
+                rows = item['rows']
+                col_widths = [CONTENT_W * w for _, w in cols]
+                hdr_lines = [_wrap(h, max(8, int(w / 5.2))) for (h, _), w in zip(cols, col_widths)]
+                hdr_h = 8 + max(len(ls) for ls in hdr_lines) * 10
+                ensure(hdr_h + 14)
+                cx = MARGIN_X
+                top = y_cursor[0] + 6
+                for (ls, cw) in zip(hdr_lines, col_widths):
+                    pages[-1].append(f'0.4 w {cx:.1f} {top - hdr_h:.1f} {cw:.1f} {hdr_h:.1f} re S')
+                    ly = top - 11
+                    for ln in ls:
+                        draw_text(cx + 3, ly, ln, bold=True, size=8.0)
+                        ly -= 10
+                    cx += cw
+                y_cursor[0] = top - hdr_h
+                for row in rows:
+                    cell_lines = [_wrap(str(val), max(8, int(w / 5.0))) for val, w in zip(row, col_widths)]
+                    row_h = 7 + max(len(ls) for ls in cell_lines) * 10
+                    if y_cursor[0] - row_h < BOTTOM_Y:
+                        new_page()
+                        cx = MARGIN_X
+                        top = y_cursor[0] + 6
+                        for (ls, cw) in zip(hdr_lines, col_widths):
+                            pages[-1].append(f'0.4 w {cx:.1f} {top - hdr_h:.1f} {cw:.1f} {hdr_h:.1f} re S')
+                            ly = top - 11
+                            for ln in ls:
+                                draw_text(cx + 3, ly, ln, bold=True, size=8.0)
+                                ly -= 10
+                            cx += cw
+                        y_cursor[0] = top - hdr_h
+                    cx = MARGIN_X
+                    row_top = y_cursor[0]
+                    for ls, cw in zip(cell_lines, col_widths):
+                        pages[-1].append(f'0.4 w {cx:.1f} {row_top - row_h:.1f} {cw:.1f} {row_h:.1f} re S')
+                        ly = row_top - 10
+                        for ln in ls:
+                            draw_text(cx + 3, ly, ln, bold=False, size=7.8)
+                            ly -= 10
+                        cx += cw
+                    y_cursor[0] = row_top - row_h
+                y_cursor[0] -= 10
+
+    draw_items(sections)
+    new_page()
+    draw_items(appendix_items)
+
+    total_pages = len(pages)
+    objects: list[bytes] = [b'<< /Type /Catalog /Pages 2 0 R >>']
+    page_ids = [5 + idx * 2 for idx in range(total_pages)]
+    kids = ' '.join(f'{pid} 0 R' for pid in page_ids).encode()
+    objects.append(b'<< /Type /Pages /Kids [ ' + kids + b' ] /Count ' + str(total_pages).encode() + b' >>')
+    objects.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>')
+    objects.append(b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>')
+
+    for p_idx, cmds in enumerate(pages, start=1):
+        hdr_cmd = (
+            f'BT /F1 7.5 Tf {MARGIN_X:.1f} 768.0 Td ({_esc(header_text)}) Tj ET\n'
+            f'0.4 w {MARGIN_X:.1f} 762.0 m {MARGIN_X + CONTENT_W:.1f} 762.0 l S'
+        )
+        ftr_text = f'Case ID: {case_id}  |  Result SHA-256: {sha_short}  |  Page {p_idx} of {total_pages}'
+        ftr_cmd = (
+            f'0.4 w {MARGIN_X:.1f} 42.0 m {MARGIN_X + CONTENT_W:.1f} 42.0 l S\n'
+            f'BT /F1 7.5 Tf {MARGIN_X:.1f} 30.0 Td ({_esc(ftr_text)}) Tj ET'
+        )
+        stream_bytes = '\n'.join([hdr_cmd, *cmds, ftr_cmd]).encode('latin-1')
+        content_id = 5 + (p_idx - 1) * 2 + 1
+        objects.append(
+            f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>'.encode()
+        )
+        objects.append(
+            b'<< /Length ' + str(len(stream_bytes)).encode() + b' >>\nstream\n' + stream_bytes + b'\nendstream'
+        )
+
+    out = bytearray(b'%PDF-1.4\n')
+    offsets = [0]
+    for i, obj in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f'{i} 0 obj\n'.encode())
+        out.extend(obj)
+        out.extend(b'\nendobj\n')
+    xref_pos = len(out)
+    out.extend(f'xref\n0 {len(objects) + 1}\n0000000000 65535 f \n'.encode())
+    for off in offsets[1:]:
+        out.extend(f'{off:010d} 00000 n \n'.encode())
+    out.extend(f'trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n'.encode())
+    return bytes(out)
+
+
+@router.get('/cases/{case_id}/report.pdf')
+def report_pdf(case_id: str, user=Depends(current_user)):
+    with Session() as db:
+        case = permitted(db, case_id, user)
+        if not case.result or case.status not in ('partial', 'completed'):
+            raise HTTPException(409, 'Finished investigation result required')
+        ctx = _report_context(db, case)
+        r = ctx['r']
+        req = case.request or {}
+        exits = r.get('exits') or []
+        boundaries = r.get('boundaries') or []
+        findings = r.get('findings') or []
+        edges = r.get('edges') or []
+        stopped = r.get('stopped_branches') or []
+        limitations = r.get('limitations') or ['None recorded within configured scope.']
+
+        sections = [
+            {
+                'type': 'title',
+                'text': 'TRACEX BLOCKCHAIN FORENSICS INVESTIGATION REPORT',
+                'sub': 'Technical Fund-Flow Reconstruction and Evidence Preservation Record (Structured per SWGDE 18-Q-002 with Draft BSA Section 63 Appendix)',
+            },
+            {
+                'type': 'banner',
+                'text': (
+                    f"LEGAL & OPERATIONAL STATUS: {ctx['legal_banner']} (UNSIGNED TECHNICAL DRAFT)\n"
+                    f"Mode: {case.mode} | Coverage: {ctx['coverage']} | Legal Review: PENDING | Statutory Signatory: NONE (Unsigned Draft) | NCRP / SAHYOG Integration: NOT CONNECTED\n"
+                    'Notice: This technical report is not a judicial freeze order, is not a signed BSA Section 63 certificate, and does not establish legal guilt or customer KYC identity.'
+                ),
+            },
+            {'type': 'heading', 'text': '1. Administrative and Case Identification'},
+            {'type': 'para', 'text': 'This section records the administrative identifiers, target network parameters, and cryptographic fingerprints bound to this automated investigation run.'},
+            {
+                'type': 'table',
+                'cols': [('Field', 0.34), ('Recorded Value', 0.66)],
+                'rows': [
+                    ['Case Reference', case.reference],
+                    ['Case UUID', case.id],
+                    ['Assigned Investigator', case.owner],
+                    ['Engine & Software Version', r.get('version', '')],
+                    ['Execution Mode', case.mode],
+                    ['Blockchain Network & Asset', f"{ctx['chain']} | Asset: {ctx['asset']} (Decimals: {ctx['decimals']})"],
+                    ['Root Incident TX Hash', f"{ctx['incident_tx_hash']} (Event Index: {ctx['incident_event_index']})"],
+                    ['Reported Principal Amount', f"{ctx['principal_formatted']} (Raw: {ctx['principal_raw']})"],
+                    ['Configured Budgets', f"Max Hops: {req.get('max_hops','')} | Max Addresses: {req.get('max_nodes','')} | Max Pages: {req.get('max_pages','')}"],
+                    ['Observation Window End (UTC)', ctx['end_timestamp_utc']],
+                    ['Report Generated (UTC)', ctx['generated_at_utc']],
+                    ['Result SHA-256 Digest', ctx['result_sha256']],
+                ],
+            },
+            {'type': 'heading', 'text': '2. Scope, Methodology, and Attribution Model'},
+            {
+                'type': 'para',
+                'text': f"TraceX reconstructs downstream cryptocurrency movements using a bounded chronological graph traversal starting from the confirmed incident transfer. Only the single reported asset ({ctx['asset']}) is followed; quantities are computed in integer base units without floating-point rounding or unverified fiat conversions.",
+            },
+            {
+                'type': 'para',
+                'text': f"Allocation Method ({r.get('attribution_method','')}): {r.get('attribution_explanation','')} Address attribution relies strictly on operator-reviewed entries in the active label registry (investigation_labels) with recorded source URLs and verification dates; exchange identities are never inferred solely from transaction heuristics.",
+            },
+            {'type': 'heading', 'text': '3. Investigation Coverage and Explicit Limitations'},
+            {'type': 'para', 'text': f"Coverage status for this run is {ctx['coverage']}. Missing provider history, exhausted budgets, and unfollowed protocol boundaries are reported explicitly below rather than omitted."},
+            {
+                'type': 'table',
+                'cols': [('Addresses Examined', 0.25), ('Observed Transfers', 0.25), ('Reached VASP Exits', 0.25), ('Unresolved Boundaries', 0.25)],
+                'rows': [[len(r.get('nodes') or []), len(edges), len(exits), len(boundaries)]],
+            },
+            {'type': 'subheading', 'text': '3.1 Recorded Coverage Limitations'},
+            {'type': 'bullets', 'items': limitations},
+            {'type': 'subheading', 'text': '3.2 Stopped Traversal Branches'},
+            {
+                'type': 'table',
+                'cols': [('Wallet / Contract Address', 0.28), ('Stop Reason Code', 0.18), ('Explanation', 0.34), ('Transfer / Event ID', 0.20)],
+                'rows': [
+                    [b.get('address', ''), b.get('code', ''), b.get('explanation', ''), b.get('event_id') or 'N/A']
+                    for b in stopped
+                ] if stopped else [['None established in this scope.', '-', '-', '-']],
+            },
+            {'type': 'heading', 'text': '4. Reached Service Endpoints and Protocol Boundaries'},
+            {'type': 'para', 'text': 'An exchange address attribution identifies a sourced service endpoint on the ledger; it does not establish a customer KYC identity or account balance without formal VASP compliance verification.'},
+            {'type': 'subheading', 'text': f'4.1 Reached VASP / Exchange Endpoints ({len(exits)})'},
+            {
+                'type': 'table',
+                'cols': [('Deposit Address', 0.24), ('Entity / VASP Name', 0.20), ('Kind', 0.10), ('Registry Source', 0.24), ('Compliance Contact', 0.22)],
+                'rows': [
+                    [
+                        x.get('address', ''),
+                        x.get('name', ''),
+                        x.get('kind', 'EXCHANGE'),
+                        x.get('source', ''),
+                        f"{(x.get('details') or {}).get('compliance_contact','Not recorded')} ({(x.get('details') or {}).get('contact_review_status','review_required')})",
+                    ]
+                    for x in exits
+                ] if exits else [['None established in this scope (unresolved; not proof of absence).', '-', '-', '-', '-']],
+            },
+            {'type': 'subheading', 'text': f'4.2 Unresolved Protocol Boundaries — Mixers & Bridges ({len(boundaries)})'},
+            {
+                'type': 'table',
+                'cols': [('Contract Address', 0.30), ('Boundary Kind', 0.16), ('Registry Source', 0.30), ('Resolution Status', 0.24)],
+                'rows': [
+                    [b.get('address', ''), b.get('kind', ''), b.get('source', ''), f"{b.get('status','unresolved')} (protocol review required)"]
+                    for b in boundaries
+                ] if boundaries else [['None established in this scope.', '-', '-', '-']],
+            },
+            {'type': 'heading', 'text': '5. Deterministic Pattern Observations'},
+            {'type': 'para', 'text': 'The findings below are generated deterministically from observed transfer topology. They represent investigative observations and inferences for analyst triage, not automated determinations of guilt.'},
+            {
+                'type': 'table',
+                'cols': [('Rule', 0.15), ('Classification', 0.13), ('Address', 0.22), ('Explanation', 0.32), ('Evidence IDs', 0.18)],
+                'rows': [
+                    [f.get('rule', ''), f.get('classification', ''), f.get('address', ''), f.get('explanation', ''), ', '.join(f.get('evidence_ids') or [])]
+                    for f in findings
+                ] if findings else [['None established in this scope.', '-', '-', '-', '-']],
+            },
+            {'type': 'heading', 'text': '6. Chronological Multi-Hop Transfer Ledger'},
+            {'type': 'para', 'text': 'Each row below represents a preserved on-chain transfer event ordered chronologically. Attributed amounts reflect the tracked_funds_first_upper_bound allocation across hops.'},
+            {
+                'type': 'table',
+                'cols': [('Hop', 0.08), ('From Address', 0.21), ('To Address', 0.21), ('Observed Amount', 0.16), ('Attr (Raw)', 0.12), ('TX Hash / Evidence ID', 0.22)],
+                'rows': [
+                    [f"Hop {e.get('hop_number',0)}", e.get('from', ''), e.get('to', ''), f"{e.get('amount','0')} {ctx['asset']}", e.get('attributed_raw', '0'), f"{e.get('tx_hash','')} / {e.get('evidence_id','')}"]
+                    for e in edges[:250]
+                ] if edges else [['-', 'None established in this scope.', '-', '-', '-', '-']],
+            },
+            {'type': 'heading', 'text': '7. Evidence Integrity and Verification Procedure'},
+            {'type': 'para', 'text': f"All raw JSON-RPC, historical index, and receipt responses captured during this run are stored immutably and hashed with SHA-256. The integrity of any exported evidence bundle can be independently verified against the server-retained manifest via POST /api/v1/cases/{case.id}/evidence/verify."},
+            {
+                'type': 'table',
+                'cols': [('Verification Field', 0.34), ('Value / Endpoint', 0.66)],
+                'rows': [
+                    ['Canonical Result SHA-256', ctx['result_sha256']],
+                    ['Preserved Provider Responses', ctx['saved_responses_count']],
+                    ['Export Manifest Verification', f'POST /api/v1/cases/{case.id}/evidence/verify'],
+                    ['Audit Log Endpoint', f'GET /api/v1/cases/{case.id}/audit'],
+                ],
+            },
+        ]
+
+        appendix_items = [
+            {'type': 'heading', 'text': 'Appendix A: Draft Electronic Evidence Certificate (BSA Section 63)'},
+            {'type': 'para', 'text': 'DRAFT ONLY — UNSIGNED: Prepared for review under Section 63(4)(c) of the Bharatiya Sakshya Adhiniyam, 2023. This appendix has no legal effect until verified, completed, and signed by the custodian and an authorized expert.'},
+            {'type': 'subheading', 'text': 'Part A — Electronic Record Identification (System Pre-Filled Draft)'},
+            {
+                'type': 'table',
+                'cols': [('Certificate Field', 0.36), ('Pre-Filled / Pending Value', 0.64)],
+                'rows': [
+                    ['System / Software', f"TraceX Automated Forensics Platform ({r.get('version','')})"],
+                    ['Case Reference / UUID', f'{case.reference} ({case.id})'],
+                    ['Data Sources Queried', ctx['provider_sources']],
+                    ['Capture Timeframe (UTC)', f"{ctx['created_at_utc']} to {ctx['end_timestamp_utc']}"],
+                    ['Output File / Result SHA-256', ctx['result_sha256']],
+                    ['Name & Designation of Submitting Officer', '________________________________________ (Pending)'],
+                    ['Date & Signature (Part A)', '________________________________________ (Unsigned Draft)'],
+                ],
+            },
+            {'type': 'subheading', 'text': 'Part B — Technical Expert Certification (To Be Completed Manually)'},
+            {
+                'type': 'table',
+                'cols': [('Certification Field', 0.36), ('Manual Entry', 0.64)],
+                'rows': [
+                    ['Certifying Expert Name', '________________________________________'],
+                    ['Designation & Organization', '________________________________________'],
+                    ['Verification Method Used', 'SHA-256 digest verification against preserved provider responses'],
+                    ['Remarks / Qualifications', '________________________________________'],
+                    ['Date, Place & Official Seal', '________________________________________ (Pending Statutory Signatory)'],
+                ],
+            },
+        ]
+
+        pdf_bytes = _build_structured_pdf(
+            sections,
+            appendix_items,
+            'TRACEX DIGITAL FORENSICS — CASE REPORT (SWGDE 18-Q-002 + BSA SEC. 63 DRAFT)',
+            case.id,
+            ctx['sha_short'],
+        )
+        audit(db, case_id, user.username, 'report_generated', {'result_sha256': ctx['result_sha256'], 'format': 'pdf'})
+        db.commit()
+        return Response(
+            content=pdf_bytes,
+            media_type='application/pdf',
+            headers={'Content-Disposition': f'attachment; filename="tracex_{case.id}_report.pdf"'},
+        )
+
+@router.get('/cases/{case_id}/discovery')
+def vasp_discovery(case_id:str,user=Depends(current_user)):
+    from backend.investigation.discovery import discovery
+    with Session() as db:
+        case=permitted(db,case_id,user)
+        if not case.result:raise HTTPException(409,'Result required')
+        return discovery(case.result)
+
+class SwapContinuation(BaseModel):
+    event_id:str
+
+class BridgeContinuation(BaseModel):
+    destination_case_id:str
+    source_evidence_id:str
+    destination_evidence_id:str
+
+def receipt_for(db,case,eid):
+    record=db.get(Evidence,eid)
+    if not record or record.case_id!=case.id or digest(record.content)!=record.id:raise HTTPException(409,'Preserved evidence missing or altered')
+    if record.content.get('query',{}).get('payload',{}).get('method')!='eth_getTransactionReceipt':raise HTTPException(422,'Receipt evidence required')
+    return record.content['response']['result']
+
+def queue_continuation(db,parent,user,chain,tx,proof,evidence_records):
+    if parent.status not in ('partial','completed'):raise HTTPException(409,'Finish the source investigation before protocol continuation')
+    if len(db.scalars(select(Case).where(Case.owner==user.username,Case.status.in_(['queued','running']))).all())>=3:raise HTTPException(429,'At most three active cases per user')
+    key=digest({'parent':parent.id,'chain':chain,'tx':tx,'proof':proof})
+    # Deterministic ID makes repeated submissions idempotent within the same parent proof.
+    cid=str(uuid.uuid5(uuid.NAMESPACE_URL,key))
+    existing=db.get(Case,cid)
+    if existing:
+        permitted(db,cid,user)
+        return {'id':cid,'status':existing.status,'existing':True}
+    request=CreateCase(reference=parent.reference[:120]+' [continuation]',chain=chain,tx_hash=tx,event_index=proof['event_index'],max_hops=parent.request['max_hops'],max_nodes=parent.request['max_nodes']).model_dump()
+    request.update(root_attributed_raw=proof['root_attributed_raw'],continuation={'parent_case_id':parent.id,'proof':proof},
+                   expected_root={'asset':proof['asset'],'raw_amount':proof['observed_output_raw']})
+    if proof.get('expected_decimals') is not None:request['expected_root']['decimals']=proof['expected_decimals']
+    case=Case(id=cid,owner=user.username,reference=request['reference'],mode='INVESTIGATION',request=request);db.add(case)
+    for record in evidence_records:
+        content={**record.content,'case_id':cid,'parent_evidence_id':record.id};eid=digest(content)
+        if not db.get(Evidence,eid):db.add(Evidence(id=eid,case_id=cid,content=content))
+    audit(db,cid,user.username,'supported_continuation_created',request['continuation'])
+    audit(db,parent.id,user.username,'supported_continuation_queued',{'case_id':cid,'proof':proof});db.commit()
+    return {'id':cid,'status':'queued','proof':proof,'warning':'Separate asset/chain accounting; do not add parent and child principals as new loss'}
+
+@router.post('/cases/{case_id}/continue-swap')
+def continue_swap(case_id:str,payload:SwapContinuation,user=Depends(current_user)):
+    import json,os
+    from backend.investigation.movements import v2_swap
+    with Session() as db:
+        case=permitted(db,case_id,user)
+        if case.mode!='INVESTIGATION' or not case.result:raise HTTPException(409,'Investigation result required')
+        edge=next((e for e in case.result['edges'] if e['id']==payload.event_id),None)
+        if not edge:raise HTTPException(422,'Persisted event required')
+        receipt=receipt_for(db,case,edge['evidence_id'])
+        try:
+            registry=json.loads(os.getenv('V2_POOL_REGISTRY') or '{}')
+            config=registry[case.request['chain']][edge['to']]
+            if not config.get('source') or not config.get('verified_at'):raise ValueError('Reviewed pool source/date required')
+            proof=v2_swap(receipt,edge,config)
+        except (KeyError,ValueError,TypeError):raise HTTPException(422,'No supported direct swap proof at a reviewed pool; routed/ambiguous swaps remain unresolved') from None
+        return queue_continuation(db,case,user,case.request['chain'],edge['tx_hash'],proof,[db.get(Evidence,edge['evidence_id'])])
+
+@router.get('/cases/{case_id}/protocol-candidates')
+def protocol_candidates(case_id:str,user=Depends(current_user)):
+    """Discover only receipt-proven routes, using authorized persisted cases."""
+    import json,os
+    from backend.investigation.movements import v2_swap,cctp_mint
+    from backend.investigation.bridges import cctp_v1_link
+    with Session() as db:
+        source=permitted(db,case_id,user)
+        if source.mode!='INVESTIGATION' or source.status not in ('partial','completed') or not source.result:
+            raise HTTPException(409,'Finished investigation required')
+        try:
+            pools=json.loads(os.getenv('V2_POOL_REGISTRY') or '{}')
+            transmitters=json.loads(os.getenv('CCTP_V1_TRANSMITTERS') or '{}')
+            if not isinstance(pools,dict) or not isinstance(transmitters,dict):raise ValueError()
+            if any(not isinstance(v,dict) for v in transmitters.values()):raise ValueError()
+            if any(not isinstance(v,dict) or any(not isinstance(p,dict) for p in v.values()) for v in pools.values()):raise ValueError()
+        except (ValueError,TypeError):raise HTTPException(409,'Administrator must correct the reviewed protocol registry') from None
+        found=[];unresolved=[];source_receipts={}
+        for edge in source.result['edges']:
+            if int(edge.get('attributed_raw','0'))<=0:continue
+            try:receipt=receipt_for(db,source,edge['evidence_id'])
+            except HTTPException:continue
+            source_receipts[edge['evidence_id']]=receipt
+            config=pools.get(source.request['chain'],{}).get(edge['to'])
+            if not config:continue
+            try:
+                if not config.get('source') or not config.get('verified_at'):raise ValueError('Pool source/date absent')
+                proof=v2_swap(receipt,edge,config)
+                found.append({'kind':'swap','event_id':edge['id'],'source_evidence_id':edge['evidence_id'],'proof':proof})
+            except (ValueError,KeyError,TypeError):
+                unresolved.append({'event_id':edge['id'],'reason':'Registered pool encountered, but no unambiguous supported direct-swap proof'})
+        limits=[];tested=0;seen=set()
+        sc=transmitters.get(source.request['chain'])
+        if sc:
+            query=select(Case).where(Case.mode=='INVESTIGATION',Case.status.in_(['partial','completed']),Case.id!=source.id).order_by(Case.created.desc()).limit(100)
+            if user.role not in ('ADMIN','SUPERVISOR'):query=query.where(Case.owner==user.username)
+            for destination in db.scalars(query):
+                dc=transmitters.get(destination.request.get('chain'))
+                if not dc or destination.request.get('chain')==source.request['chain'] or not destination.result:continue
+                ids={e['evidence_id'] for e in destination.result['edges']}
+                for did in sorted(ids):
+                    try:dr=receipt_for(db,destination,did)
+                    except HTTPException:continue
+                    for sid,sr in source_receipts.items():
+                        tested+=1
+                        if tested>1000:break
+                        try:
+                            message=cctp_v1_link(sr,dr,sc,dc)
+                            proof=cctp_mint(message,source.result['edges'],dr,sc,dc)
+                            identity=(destination.request['chain'],dr['transactionHash'],proof['event_index'])
+                            if identity in seen:continue
+                            seen.add(identity)
+                            found.append({'kind':'bridge','destination_case_id':destination.id,'source_evidence_id':sid,
+                                          'destination_evidence_id':did,'proof':proof})
+                        except (ValueError,KeyError,TypeError):continue
+                    if tested>1000:break
+                if tested>1000:
+                    limits.append('Receipt pairing limit reached (1000)');break
+        return {'candidates':found,'unresolved':unresolved,'limitations':limits,
+                'scope':'Registered direct v2 swaps and CCTP v1 matches within the most recent 100 authorized finished cases; no external destination discovery',
+                'warning':'Continuations are separate asset/chain analyses. Do not sum their principals as additional loss.'}
+
+@router.post('/cases/{case_id}/continue-bridge')
+def continue_bridge(case_id:str,payload:BridgeContinuation,user=Depends(current_user)):
+    import json,os
+    from backend.investigation.bridges import cctp_v1_link
+    from backend.investigation.movements import cctp_mint
+    with Session() as db:
+        source=permitted(db,case_id,user);destination=permitted(db,payload.destination_case_id,user)
+        if source.mode!='INVESTIGATION' or destination.mode!='INVESTIGATION' or not source.result or not destination.result or source.status not in ('partial','completed') or destination.status not in ('partial','completed'):raise HTTPException(409,'Two finished investigation results required')
+        if source.request['chain']==destination.request['chain']:raise HTTPException(422,'Different chains required')
+        sr=receipt_for(db,source,payload.source_evidence_id);dr=receipt_for(db,destination,payload.destination_evidence_id)
+        if dr.get('transactionHash') not in {e['tx_hash'] for e in destination.result['edges']}:raise HTTPException(422,'Destination receipt must be a case transfer')
+        try:
+            config=json.loads(os.getenv('CCTP_V1_TRANSMITTERS') or '{}');sc=config[source.request['chain']];dc=config[destination.request['chain']]
+            proof=cctp_v1_link(sr,dr,sc,dc)
+            mint=cctp_mint(proof,source.result['edges'],dr,sc,dc)
+            mint['message_proof']=proof
+        except (KeyError,ValueError,TypeError):raise HTTPException(422,'No supported burn/mint proof; verify transmitters, messengers, tokens and matching attributed events') from None
+        return queue_continuation(db,source,user,destination.request['chain'],dr['transactionHash'],mint,[db.get(Evidence,payload.source_evidence_id),db.get(Evidence,payload.destination_evidence_id)])
+
+@router.get('/metrics')
+def metrics(user=Depends(current_user)):
+    from backend.investigation.store import AuditEvent
+    from statistics import median
+    with Session() as db:
+        query=select(Case).where(Case.mode=='INVESTIGATION').order_by(Case.created.desc()).limit(1000)
+        if user.role not in ('ADMIN','SUPERVISOR'):query=query.where(Case.owner==user.username)
+        rows=db.scalars(query).all();durations=[];reached=0;unresolved=0;partial=0;replays=[]
+        for row in rows:
+            if row.result and row.status in ('partial','completed'):
+                reached+=bool(row.result.get('exits'));unresolved+=not bool(row.result.get('exits'));partial+=row.status=='partial'
+            events=db.scalars(select(AuditEvent).where(AuditEvent.case_id==row.id)).all()
+            starts=[a.timestamp for a in events if a.action=='trace_started'];finishes=[a.timestamp for a in events if a.action=='trace_finished']
+            if row.result and row.status in ('partial','completed') and row.result.get('exits') and starts and finishes:durations.append(max(finishes)-min(starts))
+            replays.extend(a.details['matches'] for a in events if a.action=='offline_replay')
+        return {'scope':'Most recent 1000 accessible investigation runs, including monitor/continuation runs; not unique complaints',
+                'runs':len(rows),'runs_with_result':sum(bool(r.result) and r.status in ('partial','completed') for r in rows),'running_runs':sum(r.status in ('queued','running') for r in rows),'runs_reaching_reviewed_vasp':reached,'unresolved_result_runs':unresolved,
+                'partial_result_runs':partial,'failed_runs':sum(r.status=='failed' for r in rows),
+                'median_worker_seconds_for_vasp_results':median(durations) if durations else None,
+                'replay_checks':len(replays),'replay_matches':sum(replays),
+                'accuracy':'Not established without independently reviewed ground truth','recovery':'Not measured','risk_model':'No validated fraud score is deployed'}
+````
+
+## File: docker/Dockerfile.frontend
+````
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY new-ui/package.json new-ui/package-lock.json ./
+RUN npm ci
+COPY new-ui ./
+RUN npm run build
+FROM nginx:alpine
+COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+````
+
+## File: new-ui/src/components/AdminToolsModal.tsx
+````typescript
+import { useEffect, useState, type FormEvent } from 'react';
+import { X } from 'lucide-react';
+import { ApiError, apiClient } from '../api/client';
+import type {
+  AuditEntry,
+  AuthUser,
+  CaseRecord,
+  RegistryLabel,
+} from '../types/forensics';
+import { truncateHex } from '../utils/formatters';
+
+interface AdminToolsModalProps {
+  open: boolean;
+  user: AuthUser;
+  activeCase: CaseRecord | null;
+  onClose: () => void;
+  onCaseUpdated: (updated: CaseRecord) => void;
+}
+
+export function AdminToolsModal({
+  open,
+  user,
+  activeCase,
+  onClose,
+  onCaseUpdated,
+}: AdminToolsModalProps) {
+  const [tab, setTab] = useState<'case' | 'registry'>('case');
+  const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [registryLabels, setRegistryLabels] = useState<RegistryLabel[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const [regAddress, setRegAddress] = useState('');
+  const [regName, setRegName] = useState('');
+  const [regKind, setRegKind] = useState<'EXCHANGE' | 'BRIDGE' | 'MIXER'>('EXCHANGE');
+  const [regSource, setRegSource] = useState('Operator Reviewed');
+
+  const [selectedBoundary, setSelectedBoundary] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    setFeedback(null);
+    setError(null);
+    if (activeCase?.result?.boundaries?.[0]) {
+      setSelectedBoundary(activeCase.result.boundaries[0].address);
+    } else {
+      setSelectedBoundary('');
+    }
+    loadData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, activeCase?.id]);
+
+  const loadData = async () => {
+    setLoading(true);
+    try {
+      const [labels, audit] = await Promise.all([
+        apiClient.listRegistry().catch(() => []),
+        activeCase ? apiClient.getCaseAudit(activeCase.id).catch(() => []) : Promise.resolve([]),
+      ]);
+      setRegistryLabels(labels);
+      setAuditEntries(audit);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  if (!open) return null;
+
+  const isAdmin = user.role.toUpperCase() === 'ADMIN';
+
+  const runCaseAction = async (label: string, fn: () => Promise<CaseRecord>) => {
+    setError(null);
+    setFeedback(null);
+    setLoading(true);
+    try {
+      const updated = await fn();
+      onCaseUpdated(updated);
+      if (activeCase) {
+        const audit = await apiClient.getCaseAudit(activeCase.id).catch(() => []);
+        setAuditEntries(audit);
+      }
+      setFeedback(`${label} completed.`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : `${label} failed.`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSeedStarter = async () => {
+    setError(null);
+    setFeedback(null);
+    setLoading(true);
+    try {
+      const res = await apiClient.seedStarterRegistry();
+      setRegistryLabels(res.labels);
+      setFeedback(`Seeded ${res.seeded} starter reviewed registry entries.`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : 'Failed to seed starter registry.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleAddLabel = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!regAddress.trim() || !regName.trim()) {
+      setError('Address and label name are required.');
+      return;
+    }
+    setError(null);
+    setFeedback(null);
+    setLoading(true);
+    try {
+      const created = await apiClient.addRegistryLabel({
+        address: regAddress.trim(),
+        name: regName.trim(),
+        kind: regKind,
+        source: regSource.trim() || 'Operator Reviewed',
+      });
+      setRegistryLabels((prev) => [created, ...prev]);
+      setRegAddress('');
+      setRegName('');
+      setFeedback('Registry label added.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : 'Failed to add registry label.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[var(--text)]/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="admin-tools-title"
+    >
+      <div className="w-full max-w-[700px] max-h-[85vh] bg-[var(--background)] border border-[var(--border-strong)] rounded-[20px] flex flex-col overflow-hidden shadow-2xl">
+        <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] bg-[var(--surface-card)] flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-4 flex-wrap">
+            <h2 id="admin-tools-title" className="font-display text-[17px] font-bold text-[var(--text)]">
+              Admin & Tools
+            </h2>
+            <div className="flex items-center gap-1 bg-[var(--background)] p-1 rounded-full border border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => setTab('case')}
+                className={`px-3 py-1 text-[12px] font-semibold rounded-full cursor-pointer transition-colors ${
+                  tab === 'case'
+                    ? 'bg-[var(--text)] text-[var(--background)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                Case Operations & Audit
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('registry')}
+                className={`px-3 py-1 text-[12px] font-semibold rounded-full cursor-pointer transition-colors ${
+                  tab === 'registry'
+                    ? 'bg-[var(--text)] text-[var(--background)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                Reviewed Registry
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close admin tools"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+          >
+            <X size={16} strokeWidth={1.8} />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-[12.5px]">
+          {feedback && (
+            <div className="px-3.5 py-2.5 rounded-[12px] bg-[var(--surface-hover)] border border-[var(--primary)] text-[var(--text)] font-medium">
+              {feedback}
+            </div>
+          )}
+          {error && (
+            <div
+              role="alert"
+              className="px-3.5 py-2.5 rounded-[12px] bg-[var(--surface-accent)] border border-[var(--accent-deep)] text-[var(--text)] font-medium"
+            >
+              {error}
+            </div>
+          )}
+
+          {tab === 'case' ? (
+            <>
+              {!activeCase ? (
+                <p className="text-[var(--text-muted)]">Select an active case to run operations.</p>
+              ) : (
+                <>
+                  <div className="bg-[var(--surface-card)] border border-[var(--border-subtle)] rounded-[14px] p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-[var(--text)]">
+                        Active Case: <span className="font-numeric">{activeCase.reference}</span>
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full bg-[var(--accent)] text-[var(--text)] text-[11px] font-semibold">
+                        {activeCase.status}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() =>
+                          runCaseAction('Replay Evidence', () =>
+                            apiClient.replayCase(activeCase.id)
+                          )
+                        }
+                        className="h-8 px-3.5 rounded-[9px] bg-[var(--background)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] text-[var(--text)] font-semibold cursor-pointer"
+                      >
+                        Replay Evidence
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() =>
+                          runCaseAction('Resume Case', () =>
+                            apiClient.resumeCase(activeCase.id)
+                          )
+                        }
+                        className="h-8 px-3.5 rounded-[9px] bg-[var(--background)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)] text-[var(--text)] font-semibold cursor-pointer"
+                      >
+                        Resume Trace
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() =>
+                          runCaseAction('Cancel Case', () =>
+                            apiClient.cancelCase(activeCase.id)
+                          )
+                        }
+                        className="h-8 px-3.5 rounded-[9px] bg-[var(--surface-accent)] hover:brightness-95 border border-[var(--accent-deep)] text-[var(--text)] font-semibold cursor-pointer"
+                      >
+                        Cancel Trace
+                      </button>
+                    </div>
+
+                    <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Boundary address for continuation"
+                        value={selectedBoundary}
+                        onChange={(e) => setSelectedBoundary(e.target.value)}
+                        className="flex-1 min-w-[200px] h-9 px-3 rounded-[9px] bg-[var(--background)] border border-[var(--border-strong)] font-numeric text-[12px] text-[var(--text)]"
+                      >
+                        {activeCase.result?.boundaries?.length ? (
+                          activeCase.result.boundaries.map((b) => (
+                            <option key={b.address} value={b.address}>
+                              {b.kind}: {truncateHex(b.address, 10, 6)}
+                            </option>
+                          ))
+                        ) : (
+                          <option value="">No unresolved boundaries</option>
+                        )}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={loading || !activeCase.result?.boundaries?.length}
+                        onClick={() =>
+                          runCaseAction('Bridge/Swap Continuation', () =>
+                            apiClient.continueCase(activeCase.id, {
+                              boundary_address: selectedBoundary || undefined,
+                            })
+                          )
+                        }
+                        className="h-9 px-3.5 rounded-[9px] bg-[var(--primary)] hover:brightness-95 disabled:opacity-45 text-[var(--text)] font-semibold cursor-pointer"
+                      >
+                        Bridge / Swap Continuation
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <h3 className="font-display text-[14px] font-bold text-[var(--text)] mb-2">
+                      Audit History ({auditEntries.length})
+                    </h3>
+                    {auditEntries.length === 0 ? (
+                      <p className="text-[var(--text-muted)]">No audit entries returned for this case.</p>
+                    ) : (
+                      <div className="border border-[var(--border-subtle)] rounded-[14px] overflow-hidden">
+                        <table className="w-full text-left border-collapse">
+                          <thead className="bg-[var(--surface-card)] text-[var(--text-muted)] text-[11.5px]">
+                            <tr>
+                              <th className="px-3 py-2 font-semibold">Timestamp</th>
+                              <th className="px-3 py-2 font-semibold">Actor</th>
+                              <th className="px-3 py-2 font-semibold">Action</th>
+                              <th className="px-3 py-2 font-semibold">Details</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[var(--border-subtle)] bg-[var(--background)]">
+                            {auditEntries.map((entry, idx) => (
+                              <tr key={entry.id || idx} className="text-[11.5px]">
+                                <td className="px-3 py-2 font-numeric text-[var(--text-muted)] whitespace-nowrap">
+                                  {typeof entry.timestamp === 'number'
+                                    ? new Date(entry.timestamp * 1000).toISOString().slice(0, 19).replace('T', ' ')
+                                    : String(entry.timestamp || '').slice(0, 19).replace('T', ' ')}
+                                </td>
+                                <td className="px-3 py-2 text-[var(--text)] font-medium">{String(entry.actor || '')}</td>
+                                <td className="px-3 py-2 font-numeric font-semibold text-[var(--primary-deep)]">
+                                  {String(entry.action || '')}
+                                </td>
+                                <td className="px-3 py-2 text-[var(--text-muted)] break-all max-w-[260px]">
+                                  {typeof entry.details === 'string'
+                                    ? entry.details
+                                    : entry.details
+                                    ? JSON.stringify(entry.details)
+                                    : '—'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              {isAdmin && (
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-[var(--primary)] text-[var(--text)] rounded-[14px] p-4">
+                  <div>
+                    <div className="font-display font-bold text-[14px]">Starter Reviewed Registry</div>
+                    <div className="text-[12px] opacity-85">
+                      Populate baseline reviewed exchange and bridge attributions.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handleSeedStarter}
+                    className="h-9 px-3.5 rounded-[9px] bg-[var(--text)] text-[var(--background)] font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    Seed Starter Reviewed Registry
+                  </button>
+                </div>
+              )}
+
+              <form
+                onSubmit={handleAddLabel}
+                className="bg-[var(--surface-card)] border border-[var(--border-subtle)] rounded-[14px] p-3.5 grid grid-cols-1 sm:grid-cols-4 gap-2"
+              >
+                <input
+                  type="text"
+                  value={regAddress}
+                  onChange={(e) => setRegAddress(e.target.value)}
+                  placeholder="Address (0x...)"
+                  aria-label="Registry address"
+                  className="sm:col-span-2 h-9 px-3 rounded-[9px] bg-[var(--background)] border border-[var(--border-strong)] font-numeric text-[12px] text-[var(--text)] placeholder-[var(--text-subtle)]"
+                />
+                <input
+                  type="text"
+                  value={regName}
+                  onChange={(e) => setRegName(e.target.value)}
+                  placeholder="Entity name"
+                  aria-label="Entity name"
+                  className="h-9 px-3 rounded-[9px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] text-[var(--text)] placeholder-[var(--text-subtle)]"
+                />
+                <div className="flex gap-1.5">
+                  <select
+                    aria-label="Entity kind"
+                    value={regKind}
+                    onChange={(e) =>
+                      setRegKind(e.target.value as 'EXCHANGE' | 'BRIDGE' | 'MIXER')
+                    }
+                    className="flex-1 h-9 px-2 rounded-[9px] bg-[var(--background)] border border-[var(--border-strong)] text-[11.5px] text-[var(--text)]"
+                  >
+                    <option value="EXCHANGE">EXCHANGE</option>
+                    <option value="BRIDGE">BRIDGE</option>
+                    <option value="MIXER">MIXER</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="h-9 px-3.5 rounded-[9px] bg-[var(--accent)] hover:brightness-95 text-[var(--text)] font-semibold cursor-pointer"
+                  >
+                    Add
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={regSource}
+                  onChange={(e) => setRegSource(e.target.value)}
+                  placeholder="Attribution source"
+                  aria-label="Attribution source"
+                  className="sm:col-span-4 h-9 px-3 rounded-[9px] bg-[var(--background)] border border-[var(--border-strong)] text-[12px] text-[var(--text)] placeholder-[var(--text-subtle)]"
+                />
+              </form>
+
+              <div className="border border-[var(--border-subtle)] rounded-[14px] overflow-hidden">
+                <table className="w-full text-left border-collapse">
+                  <thead className="bg-[var(--surface-card)] text-[var(--text-muted)] text-[11.5px]">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Address</th>
+                      <th className="px-3 py-2 font-semibold">Entity</th>
+                      <th className="px-3 py-2 font-semibold">Kind</th>
+                      <th className="px-3 py-2 font-semibold">Source</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)] bg-[var(--background)]">
+                    {registryLabels.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="px-3 py-4 text-center text-[var(--text-muted)]">
+                          No reviewed registry labels loaded.
+                        </td>
+                      </tr>
+                    ) : (
+                      registryLabels.map((item, idx) => (
+                        <tr key={item.id || `${item.address}-${idx}`} className="text-[11.5px]">
+                          <td className="px-3 py-2 font-numeric text-[var(--text)]">
+                            {truncateHex(item.address, 10, 6)}
+                          </td>
+                          <td className="px-3 py-2 text-[var(--text)] font-medium">{item.name}</td>
+                          <td className="px-3 py-2 text-[var(--primary-deep)] font-semibold">{item.kind}</td>
+                          <td className="px-3 py-2 text-[var(--text-muted)]">{item.source}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+````
+
+## File: new-ui/src/components/ForensicsNetworkCanvas.tsx
+````typescript
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react';
+import { quadtree } from 'd3-quadtree';
+import {
+  ArrowLeft,
+  Box,
+  Crosshair,
+  Layers,
+  Minimize2,
+  Pause,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import {
+  buildBilateralButterfly,
+  buildContextualBranches,
+  computeClusterBreathingOffsets,
+  type ButterflyEndpoint,
+  type ContextualBranchItem,
+  type ForensicNetwork,
+  type SceneNode,
+  type VisibleNetworkScene,
+} from '../engine/networkModel';
+import {
+  computeNodePlaneElevation,
+  projectWorldPoint,
+  type Camera3DPose,
+} from '../engine/projection3d';
+import type {
+  ContextualBranchCategory,
+  GraphInteractionMode,
+  NodeRole,
+  RoleVisibilityFilter,
+  WorkspaceLayoutMode,
+} from '../types/forensics';
+import { formatRawAmount, truncateHex } from '../utils/formatters';
+
+interface ForensicsNetworkCanvasProps {
+  caseId: string | null;
+  network: ForensicNetwork | null;
+  scene: VisibleNetworkScene | null;
+  roleFilter: RoleVisibilityFilter;
+  roleCounts: Record<NodeRole, number>;
+  highlightedAddresses: Set<string>;
+  interactionMode: GraphInteractionMode;
+  layoutMode: WorkspaceLayoutMode;
+  selectedAddress: string | null;
+  focusedCategory: ContextualBranchCategory | null;
+  selectedEdgeId: string | null;
+  expandedWings: { left: boolean; right: boolean };
+  forceShowAll: boolean;
+  isPresenting: boolean;
+  onToggleRole: (role: NodeRole) => void;
+  onToggleForceShowAll: () => void;
+  onSelectWallet: (address: string) => void;
+  onClearSelection: () => void;
+  onExpandCluster: (clusterId: string) => void;
+  onCollapseAllClusters: () => void;
+  onSelectBranchCategory: (category: ContextualBranchCategory) => void;
+  onSelectButterflyEndpoint: (ep: ButterflyEndpoint) => void;
+  onToggleExpandWing: (wing: 'left' | 'right') => void;
+  onOpenAnalyticsForWallet: () => void;
+  onExitPresentation: () => void;
+}
+
+const ROLE_COLORS: Record<NodeRole, string> = {
+  origin: '#F6F2FF',
+  intermediate: '#8C66E3',
+  boundary: '#C8B4F5',
+  exit: '#E3BE66',
+};
+
+const CANVAS_BG = '#0E0A17';
+const CANVAS_SURFACE = '#181229';
+const COLOR_PRIMARY = '#8C66E3';
+const COLOR_ACCENT = '#E3BE66';
+const COLOR_EDGE = '#5E4B8E';
+const COLOR_EDGE_ACTIVE = '#B89CF0';
+const COLOR_BORDER = '#2A2044';
+const COLOR_GRID = '#201836';
+const COLOR_GRID_AXIS = '#3B2C61';
+const COLOR_TEXT_LIGHT = '#F6F2FF';
+const COLOR_TEXT_MUTED = '#B5A7D9';
+
+/**
+ * Exact solver for CSS cubic-bezier(0.22, 1, 0.36, 1) used for major graph transitions.
+ */
+function easeGraphBezier(t: number): number {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  // Solve x(u) = t for P1=(0.22, 1), P2=(0.36, 1)
+  const cx = 3 * 0.22;
+  const bx = 3 * (0.36 - 0.22) - cx;
+  const ax = 1 - cx - bx;
+
+  let u = t;
+  for (let i = 0; i < 5; i++) {
+    const xu = ((ax * u + bx) * u + cx) * u - t;
+    const dxu = (3 * ax * u + 2 * bx) * u + cx;
+    if (Math.abs(dxu) < 1e-5) break;
+    u -= xu / dxu;
+    if (u < 0) u = 0;
+    else if (u > 1) u = 1;
+  }
+  const cy = 3 * 1.0;
+  const by = 3 * (1.0 - 1.0) - cy;
+  const ay = 1 - cy - by;
+  return ((ay * u + by) * u + cy) * u;
+}
+
+function easeOutQuad(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return 1 - (1 - c) * (1 - c);
+}
+
+interface AnimNodeState {
+  x: number;
+  y: number;
+  r: number;
+  opacity: number;
+  startX: number;
+  startY: number;
+  startR: number;
+  startOpacity: number;
+  targetX: number;
+  targetY: number;
+  targetR: number;
+  targetOpacity: number;
+  startTime: number;
+  duration: number;
+}
+
+interface CameraState {
+  panX: number;
+  panY: number;
+  zoom: number;
+  pitch: number;
+  yaw: number;
+  startPanX: number;
+  startPanY: number;
+  startZoom: number;
+  startPitch: number;
+  startYaw: number;
+  targetPanX: number;
+  targetPanY: number;
+  targetZoom: number;
+  targetPitch: number;
+  targetYaw: number;
+  startTime: number;
+  duration: number;
+  animating: boolean;
+}
+
+const DEFAULT_3D_PITCH = 0.68;
+const DEFAULT_3D_YAW = -0.20;
+
+export function ForensicsNetworkCanvas({
+  caseId,
+  network,
+  scene,
+  roleFilter,
+  roleCounts,
+  highlightedAddresses,
+  interactionMode,
+  layoutMode,
+  selectedAddress,
+  focusedCategory,
+  selectedEdgeId,
+  expandedWings,
+  forceShowAll,
+  isPresenting,
+  onToggleRole,
+  onToggleForceShowAll,
+  onSelectWallet,
+  onClearSelection,
+  onExpandCluster,
+  onCollapseAllClusters,
+  onSelectBranchCategory,
+  onSelectButterflyEndpoint,
+  onToggleExpandWing,
+  onOpenAnalyticsForWallet,
+  onExitPresentation,
+}: ForensicsNetworkCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const contextualLayerRef = useRef<HTMLDivElement | null>(null);
+  const butterflyLayerRef = useRef<HTMLDivElement | null>(null);
+
+  const [size, setSize] = useState({ width: 1200, height: 760 });
+  const [viewMode, setViewMode] = useState<'2d' | '3d'>('2d');
+  const [hoveredNode, setHoveredNode] = useState<{
+    node: SceneNode;
+    sx: number;
+    sy: number;
+  } | null>(null);
+  const [hoveredBranch, setHoveredBranch] = useState<ContextualBranchCategory | null>(null);
+  const [hoveredEndpointId, setHoveredEndpointId] = useState<string | null>(null);
+
+  // Playback state for hop progression
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [speed, setSpeed] = useState<1 | 2 | 4>(1);
+  const [displayHop, setDisplayHop] = useState(0);
+  const [branchesRevealed, setBranchesRevealed] = useState(false);
+  const [butterflyProgress, setButterflyProgress] = useState(1);
+
+  const animNodesRef = useRef<Map<string, AnimNodeState>>(new Map());
+  const camRef = useRef<CameraState>({
+    panX: 0,
+    panY: 0,
+    zoom: 1,
+    pitch: 0,
+    yaw: 0,
+    startPanX: 0,
+    startPanY: 0,
+    startZoom: 1,
+    startPitch: 0,
+    startYaw: 0,
+    targetPanX: 0,
+    targetPanY: 0,
+    targetZoom: 1,
+    targetPitch: 0,
+    targetYaw: 0,
+    startTime: 0,
+    duration: 0,
+    animating: false,
+  });
+
+  // Butterfly screen origin interpolation (from contextual node screen coords -> viewport center)
+  const butterflyOriginAnimRef = useRef<{
+    active: boolean;
+    startDx: number;
+    startDy: number;
+    startTime: number;
+    duration: number;
+  }>({ active: false, startDx: 0, startDy: 0, startTime: 0, duration: 950 });
+
+  const hoverIdRef = useRef<string | null>(null);
+  const hoverAnimRef = useRef<Map<string, number>>(new Map()); // nodeId -> 0..1 hover factor
+  const projectedPosRef = useRef<Map<string, { sx: number; sy: number; r: number; depth: number }>>(
+    new Map()
+  );
+  const pointerRef = useRef<{
+    dragging: boolean;
+    moved: boolean;
+    orbiting: boolean;
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    startPitch: number;
+    startYaw: number;
+  }>({
+    dragging: false,
+    moved: false,
+    orbiting: false,
+    startX: 0,
+    startY: 0,
+    startPanX: 0,
+    startPanY: 0,
+    startPitch: 0,
+    startYaw: 0,
+  });
+
+  const playbackHopRef = useRef<number>(999);
+  const replayCamActiveRef = useRef<boolean>(false);
+  const isPlayingRef = useRef(false);
+  const speedRef = useRef(1);
+  const viewModeRef = useRef<'2d' | '3d'>('2d');
+  const requestDrawRef = useRef<() => void>(() => {});
+  const lastCaseIdRef = useRef<string | null>(null);
+
+  isPlayingRef.current = isPlaying;
+  speedRef.current = speed;
+  viewModeRef.current = viewMode;
+
+  // Derived contextual branches for selected wallet
+  const contextualBranches = useMemo<ContextualBranchItem[]>(() => {
+    if (!network || !selectedAddress || interactionMode !== 'contextual') return [];
+    return buildContextualBranches(network, selectedAddress);
+  }, [network, selectedAddress, interactionMode]);
+
+  // Derived bilateral butterfly layout for focused relationship exploration
+  const butterfly = useMemo(() => {
+    if (!network || !selectedAddress || interactionMode !== 'focused' || !focusedCategory) {
+      return null;
+    }
+    return buildBilateralButterfly(
+      network,
+      selectedAddress,
+      focusedCategory,
+      expandedWings,
+      (raw) => formatRawAmount(raw, network.result.decimals, network.result.asset)
+    );
+  }, [network, selectedAddress, interactionMode, focusedCategory, expandedWings]);
+
+  // Keep latest props in refs for RAF render loop without tearing down canvas
+  const sceneRef = useRef(scene);
+  const networkRef = useRef(network);
+  const roleFilterRef = useRef(roleFilter);
+  const highlightedRef = useRef(highlightedAddresses);
+  const interactionModeRef = useRef(interactionMode);
+  const selectedAddressRef = useRef(selectedAddress);
+  const sizeRef = useRef(size);
+
+  sceneRef.current = scene;
+  networkRef.current = network;
+  roleFilterRef.current = roleFilter;
+  highlightedRef.current = highlightedAddresses;
+  interactionModeRef.current = interactionMode;
+  selectedAddressRef.current = selectedAddress;
+  sizeRef.current = size;
+
+  // Compute spatial quadtree from current settled scene coordinates for O(log N) hit testing
+  const sceneQuadtree = useMemo(() => {
+    if (!scene) return null;
+    return quadtree<SceneNode>()
+      .x((d) => d.x)
+      .y((d) => d.y)
+      .addAll(scene.nodes);
+  }, [scene]);
+
+  // Helper to smoothly animate camera to target pan/zoom/pitch/yaw
+  const animateCameraTo = (
+    targetPanX: number,
+    targetPanY: number,
+    targetZoom: number,
+    duration = 320,
+    targetPitch?: number,
+    targetYaw?: number
+  ) => {
+    const cam = camRef.current;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    cam.startPanX = cam.panX;
+    cam.startPanY = cam.panY;
+    cam.startZoom = cam.zoom;
+    cam.startPitch = cam.pitch;
+    cam.startYaw = cam.yaw;
+    cam.targetPanX = targetPanX;
+    cam.targetPanY = targetPanY;
+    cam.targetZoom = Math.max(0.28, Math.min(4.2, targetZoom));
+    cam.targetPitch = targetPitch !== undefined ? targetPitch : cam.pitch;
+    cam.targetYaw = targetYaw !== undefined ? targetYaw : cam.yaw;
+    cam.startTime = performance.now();
+    cam.duration = reduced ? 1 : duration;
+    cam.animating = true;
+    requestDrawRef.current();
+  };
+
+  const handleSwitchViewMode = (nextMode: '2d' | '3d') => {
+    if (nextMode === viewMode) return;
+    setViewMode(nextMode);
+    const cam = camRef.current;
+    if (nextMode === '3d') {
+      animateCameraTo(cam.panX, cam.panY + 18, Math.min(cam.zoom, 1.05), 580, DEFAULT_3D_PITCH, DEFAULT_3D_YAW);
+    } else {
+      animateCameraTo(cam.panX, cam.panY - 18, cam.zoom, 520, 0, 0);
+    }
+  };
+
+  const fitOverviewCamera = (immediate = false) => {
+    if (!scene || scene.nodes.length === 0) return;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of scene.nodes) {
+      if (n.x - n.radius < minX) minX = n.x - n.radius;
+      if (n.x + n.radius > maxX) maxX = n.x + n.radius;
+      if (n.y - n.radius < minY) minY = n.y - n.radius;
+      if (n.y + n.radius > maxY) maxY = n.y + n.radius;
+    }
+    const spanW = Math.max(200, maxX - minX + 120);
+    const spanH = Math.max(160, maxY - minY + 120);
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const { width, height } = sizeRef.current;
+    const targetZoom = Math.min(1.45, Math.max(0.28, Math.min((width - 80) / spanW, (height - 96) / spanH)));
+    const targetPanX = -cx * targetZoom;
+    const targetPanY = -cy * targetZoom + (viewModeRef.current === '3d' ? 22 : 0);
+    const targetPitch = viewModeRef.current === '3d' ? DEFAULT_3D_PITCH : 0;
+    const targetYaw = viewModeRef.current === '3d' ? DEFAULT_3D_YAW : 0;
+
+    if (immediate) {
+      const cam = camRef.current;
+      cam.panX = targetPanX;
+      cam.panY = targetPanY;
+      cam.zoom = targetZoom;
+      cam.pitch = targetPitch;
+      cam.yaw = targetYaw;
+      cam.targetPanX = targetPanX;
+      cam.targetPanY = targetPanY;
+      cam.targetZoom = targetZoom;
+      cam.targetPitch = targetPitch;
+      cam.targetYaw = targetYaw;
+      cam.animating = false;
+      requestDrawRef.current();
+    } else {
+      animateCameraTo(targetPanX, targetPanY, targetZoom, 460, targetPitch, targetYaw);
+    }
+  };
+
+  // Continuous ResizeObserver so workspace splits (100% -> 62/38 -> 40/60) never jump or reset graph
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.max(240, Math.floor(entry.contentRect.width));
+        const h = Math.max(240, Math.floor(entry.contentRect.height));
+        setSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+        requestDrawRef.current();
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const lastForceShowAllRef = useRef(forceShowAll);
+  const lastExpandedCountRef = useRef(0);
+
+  // Reset camera & playback cleanly when caseId changes; smoothly refit when toggling Expand All or opening clusters
+  useEffect(() => {
+    if (!scene || !caseId) return;
+    if (lastCaseIdRef.current !== caseId) {
+      lastCaseIdRef.current = caseId;
+      lastForceShowAllRef.current = forceShowAll;
+      lastExpandedCountRef.current = scene.expandedClusters;
+      animNodesRef.current.clear();
+      playbackHopRef.current = scene.maxHop;
+      replayCamActiveRef.current = false;
+      setDisplayHop(scene.maxHop);
+      setIsPlaying(false);
+      fitOverviewCamera(true);
+    } else if (
+      lastForceShowAllRef.current !== forceShowAll ||
+      lastExpandedCountRef.current !== scene.expandedClusters
+    ) {
+      lastForceShowAllRef.current = forceShowAll;
+      lastExpandedCountRef.current = scene.expandedClusters;
+      fitOverviewCamera(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [caseId, scene, forceShowAll]);
+
+  // Synchronize node animation targets whenever scene, interactionMode, selection, or filters change
+  useEffect(() => {
+    if (!scene) return;
+    const now = performance.now();
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    const map = animNodesRef.current;
+    const selectedSceneId = selectedAddress
+      ? scene.walletToSceneNodeId.get(selectedAddress.toLowerCase()) || null
+      : null;
+
+    const breathingOffsets =
+      interactionMode === 'contextual' && selectedSceneId
+        ? computeClusterBreathingOffsets(scene, selectedSceneId)
+        : new Map<string, { dx: number; dy: number }>();
+
+    // Determine 1-hop connected neighbor scene IDs when a node is selected
+    const neighborIds = new Set<string>();
+    if (selectedSceneId) {
+      neighborIds.add(selectedSceneId);
+      for (const e of scene.edges) {
+        if (e.sourceId === selectedSceneId) neighborIds.add(e.targetId);
+        if (e.targetId === selectedSceneId) neighborIds.add(e.sourceId);
+      }
+    }
+
+    const modeDuration = reduced
+      ? 1
+      : interactionMode === 'focused'
+      ? 920
+      : interactionMode === 'contextual'
+      ? 620
+      : 580;
+
+    for (const node of scene.nodes) {
+      const roleVisible = roleFilter[node.role];
+      const isSelected = node.id === selectedSceneId;
+      const isNeighbor = neighborIds.has(node.id);
+      const hasHighlightFilter = highlightedAddresses.size > 0;
+      const isHighlighted =
+        node.address !== null && highlightedAddresses.has(node.address.toLowerCase());
+
+      const offset = breathingOffsets.get(node.id) ?? { dx: 0, dy: 0 };
+      const tx = node.x + offset.dx;
+      const ty = node.y + offset.dy;
+
+      let tr = node.radius;
+      if (isSelected && interactionMode !== 'overview') {
+        tr = 22; // 44px focused entity diameter
+      } else if (isHighlighted) {
+        tr = Math.max(node.radius * 1.25, 10);
+      }
+
+      let tOpacity = 1;
+      if (!roleVisible) {
+        tOpacity = 0.05;
+      } else if (interactionMode === 'focused') {
+        tOpacity = 0.05;
+      } else if (interactionMode === 'contextual' && selectedSceneId) {
+        if (isSelected) tOpacity = 1;
+        else if (isNeighbor) tOpacity = 0.82;
+        else tOpacity = 0.2;
+      } else if (hasHighlightFilter) {
+        tOpacity = isHighlighted ? 1 : 0.24;
+      }
+
+      const existing = map.get(node.id);
+      if (existing) {
+        existing.startX = existing.x;
+        existing.startY = existing.y;
+        existing.startR = existing.r;
+        existing.startOpacity = existing.opacity;
+        existing.targetX = tx;
+        existing.targetY = ty;
+        existing.targetR = tr;
+        existing.targetOpacity = tOpacity;
+        existing.startTime = now;
+        existing.duration = modeDuration;
+      } else {
+        // If spawned by expanding a parent cluster, start from parent anchor coordinates
+        const parentAnim = node.parentSceneId ? map.get(node.parentSceneId) : undefined;
+        const clusterAnim = map.get(node.clusterId);
+        const seedX = parentAnim?.x ?? clusterAnim?.x ?? tx;
+        const seedY = parentAnim?.y ?? clusterAnim?.y ?? ty;
+        const isInitialPopulation = map.size < 4;
+
+        map.set(node.id, {
+          x: isInitialPopulation ? tx : seedX,
+          y: isInitialPopulation ? ty : seedY,
+          r: isInitialPopulation ? tr : 2,
+          opacity: isInitialPopulation ? tOpacity : 0,
+          startX: isInitialPopulation ? tx : seedX,
+          startY: isInitialPopulation ? ty : seedY,
+          startR: isInitialPopulation ? tr : 2,
+          startOpacity: isInitialPopulation ? tOpacity : 0,
+          targetX: tx,
+          targetY: ty,
+          targetR: tr,
+          targetOpacity: tOpacity,
+          startTime: now,
+          duration: isInitialPopulation ? 1 : 620,
+        });
+      }
+    }
+
+    // Remove nodes no longer in scene (e.g. collapsed cluster members)
+    const activeIds = new Set(scene.nodes.map((n) => n.id));
+    for (const k of Array.from(map.keys())) {
+      if (!activeIds.has(k)) map.delete(k);
+    }
+
+    // Gentle camera nudge in contextual mode so branches have comfortable room
+    if (interactionMode === 'contextual' && selectedSceneId) {
+      const selNode = scene.nodeById.get(selectedSceneId);
+      if (selNode) {
+        const cam = camRef.current;
+        const { width, height } = sizeRef.current;
+        const sx = width * 0.5 + cam.panX + selNode.x * cam.zoom;
+        const sy = height * 0.5 + cam.panY + selNode.y * cam.zoom;
+        let nextPanX = cam.panX;
+        let nextPanY = cam.panY;
+        if (sx > width - 270) nextPanX -= sx - (width - 270);
+        if (sx < 90) nextPanX += 90 - sx;
+        if (sy < 120) nextPanY += 120 - sy;
+        if (sy > height - 150) nextPanY -= sy - (height - 150);
+        if (nextPanX !== cam.panX || nextPanY !== cam.panY) {
+          animateCameraTo(nextPanX, nextPanY, cam.zoom, 420);
+        }
+      }
+    }
+
+    requestDrawRef.current();
+  }, [scene, interactionMode, selectedAddress, roleFilter, highlightedAddresses]);
+
+  // Trigger staggered contextual branch entrance when entering contextual mode
+  useEffect(() => {
+    if (interactionMode !== 'contextual' || !selectedAddress) {
+      setBranchesRevealed(false);
+      return;
+    }
+    setBranchesRevealed(false);
+    const raf = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => setBranchesRevealed(true));
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [interactionMode, selectedAddress]);
+
+  // Smoothly glide selected wallet to viewport center & grow butterfly arcs when entering focused mode
+  useEffect(() => {
+    if (interactionMode !== 'focused' || !selectedAddress || !scene) {
+      butterflyOriginAnimRef.current.active = false;
+      setButterflyProgress(0);
+      return;
+    }
+
+    const { width, height } = sizeRef.current;
+    const cam = camRef.current;
+    const selectedSceneId = scene.walletToSceneNodeId.get(selectedAddress.toLowerCase());
+    const anim = selectedSceneId ? animNodesRef.current.get(selectedSceneId) : undefined;
+    const curSx = anim ? width * 0.5 + cam.panX + anim.x * cam.zoom : width * 0.5;
+    const curSy = anim ? height * 0.5 + cam.panY + anim.y * cam.zoom : height * 0.5;
+
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    butterflyOriginAnimRef.current = {
+      active: !reduced,
+      startDx: curSx - width * 0.5,
+      startDy: curSy - height * 0.5,
+      startTime: performance.now(),
+      duration: reduced ? 1 : 950,
+    };
+
+    // Animate butterfly curve growth progress (0 -> 1) over ~780ms
+    setButterflyProgress(reduced ? 1 : 0);
+    if (!reduced) {
+      const start = performance.now();
+      let rafId = 0;
+      const step = (now: number) => {
+        const elapsed = now - start;
+        const p = Math.min(1, Math.max(0, (elapsed - 160) / 740));
+        setButterflyProgress(easeGraphBezier(p));
+        if (p < 1) {
+          rafId = window.requestAnimationFrame(step);
+        }
+      };
+      rafId = window.requestAnimationFrame(step);
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [interactionMode, selectedAddress, focusedCategory, scene]);
+
+  // Smoothly refit butterfly when layoutMode changes (100% <-> 62/38 <-> 40/60)
+  const butterflyScale = useMemo(() => {
+    const availW = Math.max(240, size.width - 56);
+    const availH = Math.max(200, size.height - 116);
+    const maxItems = Math.max(
+      butterfly?.leftEndpoints.length ?? 0,
+      butterfly?.rightEndpoints.length ?? 0,
+      1
+    );
+    const neededW = 1040;
+    const neededH = Math.max(260, maxItems * 48 + 80);
+    return Math.min(1.02, Math.max(0.45, Math.min(availW / neededW, availH / neededH)));
+  }, [size.width, size.height, butterfly]);
+
+  // Main High-DPI Canvas render + motion loop (runs ONLY while animations/playback are active)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let rafId = 0;
+    let scheduled = false;
+    let lastTickMs = performance.now();
+
+    const drawFrame = (now: number) => {
+      scheduled = false;
+      const dt = Math.min(0.08, (now - lastTickMs) / 1000);
+      lastTickMs = now;
+
+      const curScene = sceneRef.current;
+      const { width, height } = sizeRef.current;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+      if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = CANVAS_BG;
+      ctx.fillRect(0, 0, width, height);
+
+      if (!curScene) return;
+
+      let stillAnimating = false;
+
+      // Advance continuous cinematic hop playback & camera carry
+      const cam = camRef.current;
+      if (isPlayingRef.current) {
+        const nextHop = playbackHopRef.current + dt * speedRef.current * 0.9;
+        if (nextHop >= curScene.maxHop) {
+          playbackHopRef.current = curScene.maxHop;
+          setDisplayHop(curScene.maxHop);
+          setIsPlaying(false);
+          if (replayCamActiveRef.current) {
+            replayCamActiveRef.current = false;
+            fitOverviewCamera(false);
+          }
+        } else {
+          playbackHopRef.current = nextHop;
+          const rounded = Math.min(curScene.maxHop, Math.floor(nextHop + 0.35));
+          setDisplayHop((prev) => (prev !== rounded ? rounded : prev));
+          stillAnimating = true;
+
+          // Smooth cinematic camera dolly & angle carry tracking the advancing hop wavefront
+          if (replayCamActiveRef.current && interactionModeRef.current !== 'focused') {
+            const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+            if (!reduced) {
+              // Compute full bounds to derive settled fitZoom
+              let minX = Infinity;
+              let maxX = -Infinity;
+              let minY = Infinity;
+              let maxY = -Infinity;
+              let wSum = 0;
+              let fxSum = 0;
+              let fySum = 0;
+
+              for (const n of curScene.nodes) {
+                if (n.x - n.radius < minX) minX = n.x - n.radius;
+                if (n.x + n.radius > maxX) maxX = n.x + n.radius;
+                if (n.y - n.radius < minY) minY = n.y - n.radius;
+                if (n.y + n.radius > maxY) maxY = n.y + n.radius;
+
+                // Focus weight peaks gently near the active wavefront (nextHop) while keeping earlier hops anchored
+                if (n.hop <= nextHop + 0.35) {
+                  const distFromWave = Math.abs(n.hop - nextHop);
+                  const w =
+                    n.hop === 0
+                      ? Math.max(0.25, 1.4 - nextHop * 0.35)
+                      : Math.exp(-distFromWave * 0.95) * (n.isCluster ? 1.5 : 1);
+                  fxSum += n.x * w;
+                  fySum += n.y * w;
+                  wSum += w;
+                }
+              }
+
+              const spanW = Math.max(200, maxX - minX + 120);
+              const spanH = Math.max(160, maxY - minY + 120);
+              const fitZoom = Math.min(
+                1.35,
+                Math.max(0.28, Math.min((width - 80) / spanW, (height - 96) / spanH))
+              );
+
+              const progressRatio = Math.min(1, Math.max(0, nextHop / Math.max(1, curScene.maxHop)));
+              const easedProg = easeGraphBezier(progressRatio);
+              const startZoom = Math.min(1.58, fitZoom * 1.48);
+              const targetZoom = startZoom + (fitZoom - startZoom) * easedProg;
+
+              const focusX = wSum > 0 ? fxSum / wSum : 0;
+              const focusY = wSum > 0 ? fySum / wSum : 0;
+
+              let desiredPitch = cam.pitch;
+              let desiredYaw = cam.yaw;
+              if (viewModeRef.current === '3d') {
+                desiredYaw =
+                  -0.42 + Math.sin(progressRatio * Math.PI) * 0.28 + progressRatio * (DEFAULT_3D_YAW + 0.42);
+                desiredPitch = 0.84 - progressRatio * (0.84 - DEFAULT_3D_PITCH);
+              }
+
+              const poseTarget: Camera3DPose = {
+                pitch: desiredPitch,
+                yaw: desiredYaw,
+                focalLength: 1150,
+              };
+              const focusZ =
+                viewModeRef.current === '3d'
+                  ? computeNodePlaneElevation(nextHop, curScene.maxHop, 'intermediate', false)
+                  : 0;
+              const projFocus = projectWorldPoint(
+                focusX,
+                focusY,
+                focusZ,
+                poseTarget,
+                0,
+                0,
+                0,
+                0,
+                targetZoom
+              );
+              const targetPanX = -projFocus.sx;
+              const targetPanY = -projFocus.sy + (viewModeRef.current === '3d' ? 14 : 0);
+
+              const damp = 1 - Math.exp(-dt * 3.8);
+              cam.animating = false;
+              cam.panX += (targetPanX - cam.panX) * damp;
+              cam.panY += (targetPanY - cam.panY) * damp;
+              cam.zoom += (targetZoom - cam.zoom) * damp;
+              cam.pitch += (desiredPitch - cam.pitch) * damp;
+              cam.yaw += (desiredYaw - cam.yaw) * damp;
+            }
+          }
+        }
+      }
+
+      // Advance camera animation (2D pan/zoom + 3D plane pitch/yaw)
+      if (cam.animating) {
+        const rawT = Math.min(1, (now - cam.startTime) / Math.max(1, cam.duration));
+        const eased = easeGraphBezier(rawT);
+        cam.panX = cam.startPanX + (cam.targetPanX - cam.startPanX) * eased;
+        cam.panY = cam.startPanY + (cam.targetPanY - cam.startPanY) * eased;
+        cam.zoom = cam.startZoom + (cam.targetZoom - cam.startZoom) * eased;
+        cam.pitch = cam.startPitch + (cam.targetPitch - cam.startPitch) * eased;
+        cam.yaw = cam.startYaw + (cam.targetYaw - cam.startYaw) * eased;
+        if (rawT < 1) {
+          stillAnimating = true;
+        } else {
+          cam.animating = false;
+        }
+      }
+
+      // Advance node animations
+      const animMap = animNodesRef.current;
+      for (const anim of animMap.values()) {
+        const rawT = Math.min(1, (now - anim.startTime) / Math.max(1, anim.duration));
+        const eased = easeGraphBezier(rawT);
+        anim.x = anim.startX + (anim.targetX - anim.startX) * eased;
+        anim.y = anim.startY + (anim.targetY - anim.startY) * eased;
+        anim.r = anim.startR + (anim.targetR - anim.startR) * eased;
+        anim.opacity = anim.startOpacity + (anim.targetOpacity - anim.startOpacity) * eased;
+        if (rawT < 1) stillAnimating = true;
+      }
+
+      // Advance hover interpolation smoothly (140ms)
+      const activeHoverId = hoverIdRef.current;
+      for (const node of curScene.nodes) {
+        const curH = hoverAnimRef.current.get(node.id) ?? 0;
+        const targetH = node.id === activeHoverId ? 1 : 0;
+        if (Math.abs(targetH - curH) > 0.01) {
+          const step = dt / 0.14;
+          const nextH =
+            targetH > curH ? Math.min(1, curH + step) : Math.max(0, curH - step);
+          hoverAnimRef.current.set(node.id, nextH);
+          stillAnimating = true;
+        } else if (curH !== targetH) {
+          hoverAnimRef.current.set(node.id, targetH);
+        }
+      }
+
+      const halfW = width * 0.5;
+      const halfH = height * 0.5;
+      const pose: Camera3DPose = {
+        pitch: cam.pitch,
+        yaw: cam.yaw,
+        focalLength: 1150,
+      };
+      const is3DActive = Math.abs(cam.pitch) > 0.01;
+      const projectPt = (wx: number, wy: number, wz: number) =>
+        projectWorldPoint(wx, wy, wz, pose, halfW, halfH, cam.panX, cam.panY, cam.zoom);
+
+      const curMode = interactionModeRef.current;
+      const selAddr = selectedAddressRef.current;
+      const selSceneId = selAddr ? curScene.walletToSceneNodeId.get(selAddr.toLowerCase()) || null : null;
+      const playHop = playbackHopRef.current;
+      const playbackActive = isPlayingRef.current || playHop < curScene.maxHop - 0.01;
+
+      const nodeRevealCache = new Map<number, number>();
+      const getNodeReveal = (hop: number): number => {
+        if (!playbackActive || hop <= 0) return 1;
+        let cached = nodeRevealCache.get(hop);
+        if (cached !== undefined) return cached;
+        const raw = Math.min(1, Math.max(0, (playHop - (hop - 0.45)) / 0.45));
+        cached = easeGraphBezier(raw);
+        nodeRevealCache.set(hop, cached);
+        return cached;
+      };
+      const edgeRevealCache = new Map<number, number>();
+      const getEdgeReveal = (hop: number): number => {
+        if (!playbackActive || hop <= 0) return 1;
+        let cached = edgeRevealCache.get(hop);
+        if (cached !== undefined) return cached;
+        const raw = Math.min(1, Math.max(0, (playHop - (hop - 1)) / 0.78));
+        cached = easeGraphBezier(raw);
+        edgeRevealCache.set(hop, cached);
+        return cached;
+      };
+
+      // Compute projected 3D coordinates for every active node
+      const projectedNodes = new Map<
+        string,
+        {
+          sx: number;
+          sy: number;
+          gx: number;
+          gy: number;
+          depth: number;
+          persp: number;
+          wz: number;
+        }
+      >();
+      const nextHitMap = new Map<string, { sx: number; sy: number; r: number; depth: number }>();
+
+      for (const node of curScene.nodes) {
+        const anim = animMap.get(node.id);
+        if (!anim) continue;
+        const wz = is3DActive
+          ? computeNodePlaneElevation(node.hop, curScene.maxHop, node.role, node.isCluster)
+          : 0;
+        const pt = projectPt(anim.x, anim.y, wz);
+        const ground = is3DActive ? projectPt(anim.x, anim.y, 0) : pt;
+        projectedNodes.set(node.id, {
+          sx: pt.sx,
+          sy: pt.sy,
+          gx: ground.sx,
+          gy: ground.sy,
+          depth: pt.depth,
+          persp: pt.scale,
+          wz,
+        });
+        const zoomScale = Math.min(1.45, Math.max(0.7, Math.sqrt(cam.zoom))) * pt.scale;
+        nextHitMap.set(node.id, {
+          sx: pt.sx,
+          sy: pt.sy,
+          r: anim.r * zoomScale,
+          depth: pt.depth,
+        });
+      }
+      projectedPosRef.current = nextHitMap;
+
+      // Update SVG Contextual layer transform in lockstep at 60fps
+      if (contextualLayerRef.current && curMode === 'contextual' && selSceneId) {
+        const selProj = projectedNodes.get(selSceneId);
+        if (selProj) {
+          contextualLayerRef.current.style.transform = `translate3d(${selProj.sx.toFixed(2)}px, ${selProj.sy.toFixed(2)}px, 0)`;
+        }
+      }
+
+      // Update SVG Bilateral Butterfly layer transform in lockstep during 950ms glide & resize
+      if (butterflyLayerRef.current && curMode === 'focused') {
+        const bAnim = butterflyOriginAnimRef.current;
+        let cx = halfW;
+        let cy = halfH;
+        if (bAnim.active) {
+          const rawT = Math.min(1, (now - bAnim.startTime) / Math.max(1, bAnim.duration));
+          const eased = easeGraphBezier(rawT);
+          cx = halfW + bAnim.startDx * (1 - eased);
+          cy = halfH + bAnim.startDy * (1 - eased);
+          if (rawT < 1) {
+            stillAnimating = true;
+          } else {
+            bAnim.active = false;
+          }
+        }
+        butterflyLayerRef.current.style.transform = `translate3d(${cx.toFixed(2)}px, ${cy.toFixed(2)}px, 0)`;
+      }
+
+      // 0. Draw Architectural 3D Reference Plane Grid (z = 0) when 3D Plane is active
+      if (is3DActive && curMode !== 'focused') {
+        const gridExtent = curScene.nodes.length > 400 ? 1160 : 740;
+        const step = curScene.nodes.length > 400 ? 190 : 148;
+        const pitchAlpha = Math.min(1, cam.pitch / 0.45);
+        ctx.save();
+        ctx.lineWidth = 1;
+        for (let g = -gridExtent; g <= gridExtent; g += step) {
+          const isAxis = g === 0;
+          ctx.strokeStyle = isAxis ? COLOR_GRID_AXIS : COLOR_GRID;
+          ctx.globalAlpha = (isAxis ? 0.72 : 0.45) * pitchAlpha;
+
+          const p1 = projectPt(g, -gridExtent, 0);
+          const p2 = projectPt(g, gridExtent, 0);
+          ctx.beginPath();
+          ctx.moveTo(p1.sx, p1.sy);
+          ctx.lineTo(p2.sx, p2.sy);
+          ctx.stroke();
+
+          const q1 = projectPt(-gridExtent, g, 0);
+          const q2 = projectPt(gridExtent, g, 0);
+          ctx.beginPath();
+          ctx.moveTo(q1.sx, q1.sy);
+          ctx.lineTo(q2.sx, q2.sy);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 1. Draw Edges (batched settled paths when dense > 400 + smooth de Casteljau animated flow lines)
+      ctx.lineCap = 'round';
+      const denseScene = curScene.nodes.length > 400;
+      const tracerTips: Array<{ x: number; y: number; alpha: number }> = [];
+
+      if (denseScene && curMode === 'overview') {
+        // Batch already-settled hops for 60fps
+        ctx.globalAlpha = 0.2;
+        ctx.strokeStyle = COLOR_EDGE;
+        ctx.lineWidth = 0.85;
+        ctx.beginPath();
+        const activeEdges: typeof curScene.edges = [];
+        for (const edge of curScene.edges) {
+          const rev = getEdgeReveal(edge.hop);
+          if (rev <= 0.01) continue;
+          if (rev < 0.995) {
+            activeEdges.push(edge);
+            continue;
+          }
+          const sa = animMap.get(edge.sourceId);
+          const ta = animMap.get(edge.targetId);
+          const sp = projectedNodes.get(edge.sourceId);
+          const tp = projectedNodes.get(edge.targetId);
+          if (!sa || !ta || !sp || !tp) continue;
+          if (Math.min(sa.opacity, ta.opacity) <= 0.04) continue;
+          const sx = sp.sx;
+          const sy = sp.sy;
+          const tx = tp.sx;
+          const ty = tp.sy;
+          if (
+            (sx < -80 && tx < -80) ||
+            (sx > width + 80 && tx > width + 80) ||
+            (sy < -80 && ty < -80) ||
+            (sy > height + 80 && ty > height + 80)
+          ) {
+            continue;
+          }
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(tx, ty);
+        }
+        ctx.stroke();
+
+        // Draw active traveling frontier edges with luminous tip
+        for (const edge of activeEdges) {
+          const rev = getEdgeReveal(edge.hop);
+          const sp = projectedNodes.get(edge.sourceId);
+          const tp = projectedNodes.get(edge.targetId);
+          if (!sp || !tp) continue;
+          const sx = sp.sx;
+          const sy = sp.sy;
+          const tx = tp.sx;
+          const ty = tp.sy;
+          const tipX = sx + (tx - sx) * rev;
+          const tipY = sy + (ty - sy) * rev;
+          ctx.globalAlpha = 0.72;
+          ctx.strokeStyle = COLOR_ACCENT;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+          ctx.lineTo(tipX, tipY);
+          ctx.stroke();
+          tracerTips.push({ x: tipX, y: tipY, alpha: 0.9 });
+        }
+      } else {
+        for (const edge of curScene.edges) {
+          const edgeRev = getEdgeReveal(edge.hop);
+          if (edgeRev <= 0.01) continue;
+          const sa = animMap.get(edge.sourceId);
+          const ta = animMap.get(edge.targetId);
+          const sp = projectedNodes.get(edge.sourceId);
+          const tp = projectedNodes.get(edge.targetId);
+          if (!sa || !ta || !sp || !tp) continue;
+
+          const minOp = Math.min(sa.opacity, ta.opacity);
+          if (minOp <= 0.02) continue;
+
+          const sx = sp.sx;
+          const sy = sp.sy;
+          const tx = tp.sx;
+          const ty = tp.sy;
+
+          // Viewport culling
+          if (
+            (sx < -80 && tx < -80) ||
+            (sx > width + 80 && tx > width + 80) ||
+            (sy < -80 && ty < -80) ||
+            (sy > height + 80 && ty > height + 80)
+          ) {
+            continue;
+          }
+
+          const isHoverConnected =
+            activeHoverId !== null &&
+            (edge.sourceId === activeHoverId || edge.targetId === activeHoverId);
+          const isSelectedConnected =
+            selSceneId !== null &&
+            (edge.sourceId === selSceneId || edge.targetId === selSceneId);
+          const isActivelyFlowing = edgeRev < 0.995;
+
+          let strokeColor = isActivelyFlowing ? COLOR_ACCENT : COLOR_EDGE;
+          let alpha =
+            minOp *
+            (isActivelyFlowing
+              ? 0.85
+              : curMode === 'focused'
+              ? 0.14
+              : denseScene
+              ? 0.2
+              : 0.34);
+          let lineWidth = isActivelyFlowing
+            ? 1.9
+            : Math.min(2.2, 0.85 + Math.log10(edge.edgeCount + 1) * 0.65);
+
+          if (isHoverConnected && curMode !== 'focused') {
+            strokeColor = COLOR_ACCENT;
+            alpha = 0.84;
+            lineWidth = Math.max(lineWidth, 1.6);
+          } else if (isSelectedConnected && curMode === 'contextual') {
+            strokeColor = COLOR_EDGE_ACTIVE;
+            alpha = 0.58;
+          }
+
+          const dx = tx - sx;
+          const dy = ty - sy;
+          const len = Math.hypot(dx, dy) || 1;
+          const curveOffset = Math.min(26, len * 0.11);
+          const mx = (sx + tx) * 0.5 - (dy / len) * curveOffset;
+          const my = (sy + ty) * 0.5 + (dx / len) * curveOffset;
+
+          ctx.globalAlpha = alpha;
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = lineWidth;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy);
+
+          if (isActivelyFlowing) {
+            // Exact de Casteljau quadratic Bézier subdivision for continuous flowing stroke
+            const q0x = sx + (mx - sx) * edgeRev;
+            const q0y = sy + (my - sy) * edgeRev;
+            const q1x = mx + (tx - mx) * edgeRev;
+            const q1y = my + (ty - my) * edgeRev;
+            const tipX = q0x + (q1x - q0x) * edgeRev;
+            const tipY = q0y + (q1y - q0y) * edgeRev;
+            ctx.quadraticCurveTo(q0x, q0y, tipX, tipY);
+            ctx.stroke();
+            tracerTips.push({ x: tipX, y: tipY, alpha: 0.95 });
+          } else {
+            ctx.quadraticCurveTo(mx, my, tx, ty);
+            ctx.stroke();
+          }
+        }
+      }
+
+      // Draw crisp glowing leading tracer tips on flowing edges during playback
+      if (tracerTips.length > 0) {
+        for (const tip of tracerTips) {
+          ctx.globalAlpha = tip.alpha * 0.35;
+          ctx.fillStyle = COLOR_ACCENT;
+          ctx.beginPath();
+          ctx.arc(tip.x, tip.y, 5.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.globalAlpha = tip.alpha;
+          ctx.fillStyle = COLOR_TEXT_LIGHT;
+          ctx.beginPath();
+          ctx.arc(tip.x, tip.y, 2.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // 1b. Draw 3D Elevation Stems & Ground Anchor Shadows onto z=0 plane
+      if (is3DActive && curMode !== 'focused') {
+        const denseAll = curScene.nodes.length > 300;
+        for (const node of curScene.nodes) {
+          const nodeRev = getNodeReveal(node.hop);
+          if (nodeRev <= 0.05) continue;
+          const anim = animMap.get(node.id);
+          const proj = projectedNodes.get(node.id);
+          if (!anim || !proj || anim.opacity <= 0.15) continue;
+
+          const isSelected = node.id === selSceneId;
+          const isImportant =
+            isSelected ||
+            node.id === activeHoverId ||
+            node.isCluster ||
+            node.role === 'origin' ||
+            node.role === 'exit' ||
+            node.role === 'boundary' ||
+            node.tier === 'major';
+          if (denseAll && !isImportant) continue;
+
+          ctx.save();
+          ctx.globalAlpha = anim.opacity * nodeRev * (isSelected ? 0.68 : 0.28);
+          ctx.strokeStyle = isSelected ? COLOR_ACCENT : COLOR_EDGE;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(proj.sx, proj.sy);
+          ctx.lineTo(proj.gx, proj.gy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.beginPath();
+          ctx.ellipse(
+            proj.gx,
+            proj.gy,
+            Math.max(2.2, anim.r * 0.45 * proj.persp * nodeRev),
+            Math.max(1.2, anim.r * 0.22 * proj.persp * nodeRev),
+            0,
+            0,
+            Math.PI * 2
+          );
+          ctx.fillStyle = isSelected ? COLOR_ACCENT : COLOR_BORDER;
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // 2. Draw Nodes (Clusters, Primary Hubs, Standard & Supporting Wallets)
+      const labelCandidates: Array<{
+        text: string;
+        subtext?: string;
+        sx: number;
+        sy: number;
+        r: number;
+        priority: number;
+        opacity: number;
+      }> = [];
+      const nodeCircles: Array<{ sx: number; sy: number; r: number }> = [];
+
+      // Fast batched path for dense intermediate nodes when > 400 nodes
+      const heroAndSelectedNodes: typeof curScene.nodes = [];
+      if (denseScene) {
+        ctx.globalAlpha = 0.78;
+        ctx.fillStyle = ROLE_COLORS.intermediate;
+        ctx.beginPath();
+        for (const node of curScene.nodes) {
+          const nodeRev = getNodeReveal(node.hop);
+          if (nodeRev <= 0.01) continue;
+          const anim = animMap.get(node.id);
+          const proj = projectedNodes.get(node.id);
+          if (!anim || !proj || anim.opacity <= 0.01) continue;
+          const isSelected = node.id === selSceneId;
+          const hoverFactor = hoverAnimRef.current.get(node.id) ?? 0;
+          const isHighlighted =
+            node.address !== null && highlightedRef.current.has(node.address.toLowerCase());
+          if (node.isCluster || node.role !== 'intermediate' || isSelected || isHighlighted || hoverFactor > 0.05) {
+            heroAndSelectedNodes.push(node);
+            continue;
+          }
+          const sx = proj.sx;
+          const sy = proj.sy;
+          if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
+          const zoomScale = Math.min(1.45, Math.max(0.55, Math.sqrt(cam.zoom))) * proj.persp * 0.54;
+          const bloomScale = 0.28 + 0.72 * nodeRev;
+          const r = Math.max(1.6, anim.r * zoomScale * bloomScale);
+          nodeCircles.push({ sx, sy, r });
+          ctx.moveTo(sx + r, sy);
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        }
+        ctx.fill();
+      }
+
+      // In 3D mode sort back-to-front by projected depth; in 2D sort by radius ascending
+      const sortedNodes = [...(denseScene ? heroAndSelectedNodes : curScene.nodes)].sort((a, b) => {
+        if (is3DActive) {
+          const da = projectedNodes.get(a.id)?.depth ?? 0;
+          const db = projectedNodes.get(b.id)?.depth ?? 0;
+          return da - db;
+        }
+        return a.radius - b.radius;
+      });
+
+      for (const node of sortedNodes) {
+        const nodeRev = getNodeReveal(node.hop);
+        if (nodeRev <= 0.01) continue;
+        const anim = animMap.get(node.id);
+        const proj = projectedNodes.get(node.id);
+        if (!anim || !proj || anim.opacity <= 0.01) continue;
+
+        const sx = proj.sx;
+        const sy = proj.sy;
+        const hoverFactor = easeOutQuad(hoverAnimRef.current.get(node.id) ?? 0);
+        const denseAttenuation =
+          curScene.nodes.length > 400 && node.role === 'intermediate' && !node.isCluster ? 0.54 : 1;
+        const zoomScale =
+          Math.min(1.45, Math.max(0.55, Math.sqrt(cam.zoom))) * proj.persp * denseAttenuation;
+        const bloomScale = 0.28 + 0.72 * nodeRev;
+        const r = Math.max(1.6, (anim.r * zoomScale + hoverFactor * 2.2) * bloomScale);
+
+        if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
+        nodeCircles.push({ sx, sy, r: node.isCluster ? r + 4 : r });
+
+        const isSelected = node.id === selSceneId;
+        const isHighlighted =
+          node.address !== null && highlightedRef.current.has(node.address.toLowerCase());
+        const baseColor = ROLE_COLORS[node.role];
+
+        const denseRoleAlpha =
+          denseScene && node.role === 'intermediate' && !node.isCluster && !isSelected && hoverFactor < 0.1
+            ? 0.78
+            : 1;
+        ctx.globalAlpha = anim.opacity * nodeRev * denseRoleAlpha;
+
+        if (node.isCluster) {
+          // Aggregated cluster node: subtle outer dashed contour + crisp inner circle
+          ctx.beginPath();
+          ctx.arc(sx, sy, r + 3.5, 0, Math.PI * 2);
+          ctx.strokeStyle = hoverFactor > 0.1 ? COLOR_ACCENT : COLOR_BORDER;
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([3, 3]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fillStyle = CANVAS_SURFACE;
+          ctx.fill();
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = baseColor;
+          ctx.stroke();
+
+          // Cluster wallet count cleanly centered inside (non-mono Plus Jakarta Sans)
+          if (nodeRev > 0.45) {
+            ctx.fillStyle = COLOR_TEXT_LIGHT;
+            ctx.font = '600 10.5px "Plus Jakarta Sans", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(node.walletCount), sx, sy + 0.5);
+          }
+
+          labelCandidates.push({
+            text: node.label,
+            subtext: node.sublabel,
+            sx,
+            sy,
+            r: r + 4,
+            priority: hoverFactor > 0.2 ? 95 : 70,
+            opacity: anim.opacity * nodeRev,
+          });
+        } else {
+          if (!denseScene || node.role !== 'intermediate' || isSelected || hoverFactor > 0.1) {
+            // Crisp dark knockout separator ring so overlapping circles stay legible
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 1.4, 0, Math.PI * 2);
+            ctx.fillStyle = CANVAS_BG;
+            ctx.fill();
+          }
+
+          // Primary circle fill
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fillStyle = baseColor;
+          ctx.fill();
+
+          // Restrained selection or finding highlight ring (no glow)
+          if (isSelected && curMode !== 'overview') {
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 4.5, 0, Math.PI * 2);
+            ctx.strokeStyle = node.role === 'exit' ? COLOR_PRIMARY : COLOR_ACCENT;
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
+          } else if (isHighlighted || hoverFactor > 0.15) {
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + 3, 0, Math.PI * 2);
+            ctx.strokeStyle = node.role === 'exit' ? COLOR_TEXT_LIGHT : COLOR_ACCENT;
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+          }
+
+          // Decide selective label priority (skip dimmed nodes in contextual mode so branches stay crisp)
+          const showInContextual = curMode !== 'contextual' || anim.opacity >= 0.45;
+          const showByLOD =
+            showInContextual &&
+            (isSelected ||
+              hoverFactor > 0.2 ||
+              isHighlighted ||
+              node.role === 'origin' ||
+              node.role === 'exit' ||
+              node.role === 'boundary' ||
+              (node.tier === 'major' && curScene.nodes.length < 400) ||
+              (node.tier === 'significant' && cam.zoom >= 0.95 && curScene.nodes.length < 300) ||
+              (node.tier === 'standard' && cam.zoom >= 1.55) ||
+              (node.tier === 'supporting' && cam.zoom >= 2.3));
+
+          if (showByLOD && curMode !== 'focused') {
+            const priority = isSelected
+              ? 100
+              : hoverFactor > 0.2
+              ? 98
+              : node.role === 'origin'
+              ? 92
+              : isHighlighted
+              ? 88
+              : node.role === 'exit' || node.role === 'boundary'
+              ? 78
+              : node.tier === 'major'
+              ? 68
+              : 45;
+
+            labelCandidates.push({
+              text: node.label,
+              sx,
+              sy,
+              r,
+              priority,
+              opacity: anim.opacity * nodeRev,
+            });
+          }
+        }
+      }
+
+      // 3. Collision-filtered selective labels (10.5px Plus Jakarta Sans, generous spacing & legibility halo)
+      if (curMode !== 'focused') {
+        labelCandidates.sort((a, b) => b.priority - a.priority);
+        const labelsToCheck = denseScene ? labelCandidates.slice(0, 28) : labelCandidates;
+        const maxLabels = denseScene ? 7 : 36;
+        const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+
+        for (const lbl of labelsToCheck) {
+          if (curMode === 'contextual' && lbl.opacity < 0.45) continue;
+          if (lbl.priority < 95 && placedBoxes.length >= maxLabels) continue;
+          ctx.font = '500 10.5px "Plus Jakarta Sans", sans-serif';
+          const tw = ctx.measureText(lbl.text).width;
+          const padX = denseScene ? 18 : 10;
+          const padY = denseScene ? 12 : 6;
+          const boxH = lbl.subtext ? 26 : 14;
+          const x1 = lbl.sx - tw * 0.5 - padX;
+          const x2 = lbl.sx + tw * 0.5 + padX;
+          const y1 = lbl.sy + lbl.r + 5;
+          const y2 = y1 + boxH + padY;
+
+          let collides = false;
+          if (lbl.priority < 95) {
+            for (const b of placedBoxes) {
+              if (x1 < b.x2 && x2 > b.x1 && y1 - padY * 0.5 < b.y2 && y2 > b.y1 - padY * 0.5) {
+                collides = true;
+                break;
+              }
+            }
+            if (!collides) {
+              const checkLimit = denseScene ? 80 : nodeCircles.length;
+              for (let i = 0; i < checkLimit; i++) {
+                const nc = nodeCircles[i];
+                if (
+                  Math.abs(nc.sx - lbl.sx) < 2 &&
+                  Math.abs(nc.sy - lbl.sy) < 2
+                ) {
+                  continue;
+                }
+                if (
+                  x1 + padX * 0.5 < nc.sx + nc.r + 4 &&
+                  x2 - padX * 0.5 > nc.sx - nc.r - 4 &&
+                  y1 < nc.sy + nc.r + 4 &&
+                  y1 + boxH > nc.sy - nc.r - 4
+                ) {
+                  collides = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (collides) continue;
+          placedBoxes.push({ x1, y1, x2, y2 });
+
+          // Subtle canvas-bg backing keeps labels crisp over edges/dense nodes
+          const pillW = tw + 10;
+          const pillH = lbl.subtext ? 26 : 14;
+          ctx.globalAlpha = Math.min(0.84, lbl.opacity * 0.84);
+          ctx.fillStyle = CANVAS_BG;
+          ctx.beginPath();
+          ctx.roundRect(lbl.sx - pillW * 0.5, y1 - 2, pillW, pillH + 2, 4);
+          ctx.fill();
+
+          ctx.globalAlpha = Math.min(1, lbl.opacity * 0.94);
+          ctx.fillStyle = COLOR_TEXT_LIGHT;
+          ctx.fillText(lbl.text, lbl.sx, y1);
+          if (lbl.subtext) {
+            ctx.font = '400 10px "Plus Jakarta Sans", sans-serif';
+            ctx.fillStyle = COLOR_TEXT_MUTED;
+            ctx.fillText(lbl.subtext, lbl.sx, y1 + 13);
+          }
+        }
+      }
+
+      ctx.globalAlpha = 1;
+
+      if (stillAnimating) {
+        scheduled = true;
+        rafId = window.requestAnimationFrame(drawFrame);
+      }
+    };
+
+    const requestDraw = () => {
+      if (!scheduled) {
+        scheduled = true;
+        rafId = window.requestAnimationFrame(drawFrame);
+      }
+    };
+
+    requestDrawRef.current = requestDraw;
+    requestDraw();
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [size, isPlaying, interactionMode, butterflyProgress]);
+
+  // Trigger canvas redraw when hover state changes
+  useEffect(() => {
+    requestDrawRef.current();
+  }, [hoveredNode, selectedEdgeId]);
+
+  // Hit-testing helper using 2D/3D projected screen coordinates (depth-sorted so front-most node wins)
+  const hitTestSceneNode = (sx: number, sy: number): SceneNode | null => {
+    if (!scene || interactionMode === 'focused') return null;
+    const projMap = projectedPosRef.current;
+
+    if (projMap.size > 0) {
+      let best: SceneNode | null = null;
+      let bestDepth = -Infinity;
+      let bestDist = Infinity;
+      for (const node of scene.nodes) {
+        const p = projMap.get(node.id);
+        if (!p) continue;
+        const anim = animNodesRef.current.get(node.id);
+        if (anim && anim.opacity <= 0.06) continue;
+        const hitR = p.r + 7;
+        const d = Math.hypot(sx - p.sx, sy - p.sy);
+        if (d <= hitR) {
+          if (p.depth > bestDepth + 2 || (Math.abs(p.depth - bestDepth) <= 2 && d < bestDist)) {
+            best = node;
+            bestDepth = p.depth;
+            bestDist = d;
+          }
+        }
+      }
+      return best;
+    }
+
+    if (!sceneQuadtree) return null;
+    const cam = camRef.current;
+    const { width, height } = sizeRef.current;
+    const wx = (sx - width * 0.5 - cam.panX) / cam.zoom;
+    const wy = (sy - height * 0.5 - cam.panY) / cam.zoom;
+
+    let best: SceneNode | null = null;
+    let bestDist = Infinity;
+    for (const node of scene.nodes) {
+      const anim = animNodesRef.current.get(node.id);
+      const nx = anim ? anim.x : node.x;
+      const ny = anim ? anim.y : node.y;
+      const nr = (anim ? anim.r : node.radius) + 7 / cam.zoom;
+      const d = Math.hypot(wx - nx, wy - ny);
+      if (d <= nr && d < bestDist) {
+        bestDist = d;
+        best = node;
+      }
+    }
+    return best;
+  };
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
+    replayCamActiveRef.current = false;
+    const shouldOrbit = viewModeRef.current === '3d' && !e.shiftKey;
+    pointerRef.current = {
+      dragging: true,
+      moved: false,
+      orbiting: shouldOrbit,
+      startX: e.clientX,
+      startY: e.clientY,
+      startPanX: camRef.current.panX,
+      startPanY: camRef.current.panY,
+      startPitch: camRef.current.pitch,
+      startYaw: camRef.current.yaw,
+    };
+    camRef.current.animating = false;
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+
+    if (pointerRef.current.dragging) {
+      const dx = e.clientX - pointerRef.current.startX;
+      const dy = e.clientY - pointerRef.current.startY;
+      if (Math.hypot(dx, dy) > 4) {
+        pointerRef.current.moved = true;
+      }
+      if (pointerRef.current.moved && interactionMode !== 'focused') {
+        if (pointerRef.current.orbiting) {
+          camRef.current.yaw = pointerRef.current.startYaw + dx * 0.0065;
+          camRef.current.pitch = Math.max(
+            0.08,
+            Math.min(1.38, pointerRef.current.startPitch + dy * 0.0055)
+          );
+        } else {
+          camRef.current.panX = pointerRef.current.startPanX + dx;
+          camRef.current.panY = pointerRef.current.startPanY + dy;
+        }
+        setHoveredNode(null);
+        requestDrawRef.current();
+      }
+      return;
+    }
+
+    const hit = hitTestSceneNode(sx, sy);
+    const nextHoverId = hit?.id ?? null;
+    if (hoverIdRef.current !== nextHoverId) {
+      hoverIdRef.current = nextHoverId;
+      requestDrawRef.current();
+    }
+    if (hit) {
+      const proj = projectedPosRef.current.get(hit.id);
+      const anim = animNodesRef.current.get(hit.id);
+      const cam = camRef.current;
+      const nodeSx = proj ? proj.sx : size.width * 0.5 + cam.panX + (anim ? anim.x : hit.x) * cam.zoom;
+      const nodeSy = proj ? proj.sy : size.height * 0.5 + cam.panY + (anim ? anim.y : hit.y) * cam.zoom;
+      setHoveredNode({ node: hit, sx: nodeSx, sy: nodeSy });
+    } else {
+      setHoveredNode(null);
+    }
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    const wasMoved = pointerRef.current.moved;
+    pointerRef.current.dragging = false;
+    pointerRef.current.moved = false;
+    if (wasMoved) return;
+
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const hit = hitTestSceneNode(sx, sy);
+
+    if (hit) {
+      hoverIdRef.current = null;
+      setHoveredNode(null);
+      if (hit.isCluster) {
+        onExpandCluster(hit.id);
+      } else if (hit.address) {
+        onSelectWallet(hit.address);
+      }
+    } else if (interactionMode === 'contextual') {
+      setHoveredNode(null);
+      onClearSelection();
+    }
+  };
+
+  const handleWheel = (e: ReactWheelEvent<HTMLCanvasElement>) => {
+    if (interactionMode === 'focused') return;
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+
+    const cam = camRef.current;
+    cam.animating = false;
+    replayCamActiveRef.current = false;
+    const factor = e.deltaY < 0 ? 1.11 : 0.9;
+    const nextZoom = Math.min(4.2, Math.max(0.28, cam.zoom * factor));
+    const ratio = nextZoom / cam.zoom;
+
+    const dx = sx - size.width * 0.5 - cam.panX;
+    const dy = sy - size.height * 0.5 - cam.panY;
+    cam.panX = sx - size.width * 0.5 - dx * ratio;
+    cam.panY = sy - size.height * 0.5 - dy * ratio;
+    cam.zoom = nextZoom;
+
+    // Semantic zoom auto-expansion when zooming deep over a cluster
+    if (nextZoom > 1.75 && scene) {
+      const hit = hitTestSceneNode(sx, sy);
+      if (hit?.isCluster) {
+        onExpandCluster(hit.id);
+      }
+    }
+
+    requestDrawRef.current();
+  };
+
+  const handlePlayToggle = () => {
+    if (!scene) return;
+    if (isPlaying) {
+      replayCamActiveRef.current = false;
+      setIsPlaying(false);
+    } else {
+      if (playbackHopRef.current >= scene.maxHop - 0.05) {
+        playbackHopRef.current = 0.02;
+        setDisplayHop(0);
+      }
+      replayCamActiveRef.current = true;
+      setIsPlaying(true);
+      requestDrawRef.current();
+    }
+  };
+
+  const handleReplay = () => {
+    if (!scene) return;
+    playbackHopRef.current = 0.02;
+    replayCamActiveRef.current = true;
+    setDisplayHop(0);
+    setIsPlaying(true);
+    requestDrawRef.current();
+  };
+
+  // Compute directional side and initial screen coords for contextual branches (2D & 3D aware)
+  const contextualAnchor = useMemo(() => {
+    if (!scene || !selectedAddress || interactionMode !== 'contextual') {
+      return { dir: 1 as 1 | -1, sx: size.width * 0.5, sy: size.height * 0.5 };
+    }
+    const sid = scene.walletToSceneNodeId.get(selectedAddress.toLowerCase());
+    const sn = sid ? scene.nodeById.get(sid) : undefined;
+    if (!sn) return { dir: 1 as 1 | -1, sx: size.width * 0.5, sy: size.height * 0.5 };
+
+    const proj = projectedPosRef.current.get(sid!);
+    if (proj) {
+      return {
+        dir: (proj.sx > size.width - 280 ? -1 : 1) as 1 | -1,
+        sx: proj.sx,
+        sy: proj.sy,
+      };
+    }
+
+    const anim = animNodesRef.current.get(sid!);
+    const wx = anim ? anim.x : sn.x;
+    const wy = anim ? anim.y : sn.y;
+    const wz =
+      Math.abs(camRef.current.pitch) > 0.01
+        ? computeNodePlaneElevation(sn.hop, scene.maxHop, sn.role, sn.isCluster)
+        : 0;
+    const pt = projectWorldPoint(
+      wx,
+      wy,
+      wz,
+      { pitch: camRef.current.pitch, yaw: camRef.current.yaw, focalLength: 1150 },
+      size.width * 0.5,
+      size.height * 0.5,
+      camRef.current.panX,
+      camRef.current.panY,
+      camRef.current.zoom
+    );
+    return {
+      dir: (pt.sx > size.width - 280 ? -1 : 1) as 1 | -1,
+      sx: pt.sx,
+      sy: pt.sy,
+    };
+  }, [scene, selectedAddress, interactionMode, size.width, size.height, viewMode]);
+  const branchDirection = contextualAnchor.dir;
+
+  // All available categories for focused mode top bar switcher
+  const allFocusedCategories = useMemo(() => {
+    if (!network || !selectedAddress || interactionMode !== 'focused') return [];
+    return buildContextualBranches(network, selectedAddress);
+  }, [network, selectedAddress, interactionMode]);
+
+  const wrapperClass = isPresenting
+    ? 'fixed inset-0 z-40 w-screen h-screen bg-[var(--graph-bg)] overflow-hidden select-none'
+    : 'relative w-full h-full bg-[var(--graph-bg)] overflow-hidden select-none';
+
+  return (
+    <div
+      ref={containerRef}
+      className={wrapperClass}
+      data-testid="graph-stage"
+      data-interaction-mode={interactionMode}
+      data-layout-mode={layoutMode}
+      data-view-mode={viewMode}
+    >
+      {/* High-DPI 2D Network Canvas */}
+      <canvas
+        ref={canvasRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={() => {
+          pointerRef.current.dragging = false;
+          hoverIdRef.current = null;
+          setHoveredNode(null);
+          requestDrawRef.current();
+        }}
+        onWheel={handleWheel}
+        onDoubleClick={() => {
+          if (interactionMode === 'overview') fitOverviewCamera();
+        }}
+        className={`block w-full h-full ${
+          hoveredNode ? 'cursor-pointer' : interactionMode === 'focused' ? 'cursor-default' : 'cursor-grab active:cursor-grabbing'
+        }`}
+      />
+
+      {/* Empty state if no case result */}
+      {!scene && (
+        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+          <p className="text-[13px] text-[var(--graph-muted)]">
+            Select an existing case or start a new investigation trace.
+          </p>
+        </div>
+      )}
+
+      {/* Top-Left Role Visibility Bar (inside graph viewport, overview & contextual modes) */}
+      {scene && !isPresenting && interactionMode !== 'focused' && (
+        <div
+          className="absolute top-3 left-3 z-20 hidden sm:flex items-center gap-1 bg-[var(--graph-surface)] border border-[var(--graph-border)] rounded-[10px] px-1.5 py-1"
+          role="group"
+          aria-label="Filter node roles"
+        >
+          {(
+            [
+              { role: 'origin', label: 'Origin', color: ROLE_COLORS.origin },
+              { role: 'intermediate', label: 'Intermediate', color: ROLE_COLORS.intermediate },
+              { role: 'boundary', label: 'Boundary', color: ROLE_COLORS.boundary },
+              { role: 'exit', label: 'Exit', color: ROLE_COLORS.exit },
+            ] as const
+          ).map(({ role, label, color }) => {
+            const active = roleFilter[role];
+            const count = roleCounts[role] || 0;
+            return (
+              <button
+                key={role}
+                type="button"
+                onClick={() => onToggleRole(role)}
+                aria-pressed={active}
+                className={`h-6 px-2 inline-flex items-center gap-1.5 rounded-[6px] text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  active
+                    ? 'bg-[var(--graph-surface-elevated)] text-[var(--background)] hover:brightness-110'
+                    : 'bg-transparent text-[var(--graph-muted)] opacity-55 hover:opacity-85'
+                }`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: active ? color : COLOR_BORDER }}
+                  aria-hidden="true"
+                />
+                <span>{label}</span>
+                <span className="tabular-nums text-[var(--graph-muted)]">{count.toLocaleString()}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* FIRST INTERACTION: Contextual Wallet Selection & Dotted Bézier Branches */}
+      {interactionMode === 'contextual' && selectedAddress && contextualBranches.length > 0 && (
+        <div
+          ref={contextualLayerRef}
+          className="absolute left-0 top-0 pointer-events-none z-10"
+          style={{
+            willChange: 'transform',
+            transform: `translate3d(${contextualAnchor.sx.toFixed(2)}px, ${contextualAnchor.sy.toFixed(2)}px, 0)`,
+          }}
+        >
+          {/* Dotted cubic Bézier curves radiating cleanly to vertical endpoints */}
+          <svg
+            className="overflow-visible pointer-events-none"
+            width={1}
+            height={1}
+            aria-hidden="true"
+          >
+            <circle
+              cx={0}
+              cy={0}
+              r={26}
+              fill="none"
+              stroke={COLOR_ACCENT}
+              strokeWidth={1.4}
+              strokeOpacity={0.85}
+            />
+            {contextualBranches.map((branch, idx) => {
+              const count = contextualBranches.length;
+              const spacing = count > 6 ? 34 : 38;
+              const ey = (idx - (count - 1) * 0.5) * spacing;
+              const ex = branchDirection * 158;
+              const startX = branchDirection * 26;
+              const c1x = startX + branchDirection * 58;
+              const c2x = ex - branchDirection * 52;
+              const d = `M ${startX} 0 C ${c1x} 0, ${c2x} ${ey}, ${ex} ${ey}`;
+              const isHover = hoveredBranch === branch.category;
+
+              return (
+                <path
+                  key={branch.category}
+                  d={d}
+                  fill="none"
+                  stroke={isHover ? COLOR_ACCENT : COLOR_EDGE}
+                  strokeWidth={isHover ? 1.6 : 1.25}
+                  strokeDasharray="3 3.5"
+                  style={{
+                    opacity: branchesRevealed ? (isHover ? 1 : 0.85) : 0,
+                    transitionProperty: 'opacity, stroke, stroke-width',
+                    transitionDuration: '520ms',
+                    transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+                    transitionDelay: `${idx * 25}ms`,
+                  }}
+                />
+              );
+            })}
+          </svg>
+
+          {/* Interactive Branch Endpoints (accessible native buttons aligned to curve tips) */}
+          {contextualBranches.map((branch, idx) => {
+            const count = contextualBranches.length;
+            const spacing = count > 6 ? 34 : 38;
+            const ey = (idx - (count - 1) * 0.5) * spacing;
+            const ex = branchDirection * 158;
+            const isHover = hoveredBranch === branch.category;
+
+            return (
+              <button
+                key={branch.category}
+                type="button"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onSelectBranchCategory(branch.category);
+                }}
+                onMouseEnter={() => setHoveredBranch(branch.category)}
+                onMouseLeave={() => setHoveredBranch(null)}
+                style={{
+                  left: `${ex}px`,
+                  top: `${ey}px`,
+                  transform:
+                    branchDirection === 1
+                      ? `translate(-4px, -50%) scale(${branchesRevealed ? 1 : 0.92})`
+                      : `translate(calc(-100% + 4px), -50%) scale(${branchesRevealed ? 1 : 0.92})`,
+                  opacity: branchesRevealed ? 1 : 0,
+                  transitionProperty: 'opacity, transform',
+                  transitionDuration: '520ms',
+                  transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+                  transitionDelay: `${idx * 25 + 60}ms`,
+                }}
+                className={`pointer-events-auto absolute inline-flex items-center gap-2 px-2.5 py-1 rounded-[7px] whitespace-nowrap cursor-pointer ${
+                  branchDirection === -1 ? 'flex-row-reverse text-right' : 'text-left'
+                } ${isHover ? 'bg-[var(--graph-surface-elevated)] text-[var(--background)]' : 'bg-[var(--graph-surface)] text-[var(--background)] hover:bg-[var(--graph-surface-elevated)]'}`}
+              >
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-[var(--text)]"
+                  style={{
+                    backgroundColor: isHover ? COLOR_ACCENT : branch.accentColor,
+                  }}
+                  aria-hidden="true"
+                />
+                <span className="text-[11.5px] font-medium">{branch.label}</span>
+                <span className="text-[11px] tabular-nums text-[var(--graph-muted)]">
+                  {branch.count.toLocaleString()}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* SECOND INTERACTION: Centered Bilateral Butterfly Relationship Visualization */}
+      {interactionMode === 'focused' && butterfly && (
+        <>
+          {/* Category Switcher Strip at Top of Focused Graph */}
+          {!isPresenting && allFocusedCategories.length > 0 && (
+            <div className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
+              <div className="pointer-events-auto flex flex-nowrap items-center gap-1 overflow-x-auto max-w-full bg-[var(--graph-surface)] border border-[var(--graph-border)] rounded-[10px] p-1">
+                {allFocusedCategories.map((cat) => {
+                  const active = cat.category === focusedCategory;
+                  return (
+                    <button
+                      key={cat.category}
+                      type="button"
+                      onClick={() => onSelectBranchCategory(cat.category)}
+                      aria-pressed={active}
+                      className={`h-7 px-2.5 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-[7px] text-[11px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                          : 'text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)]'
+                      }`}
+                    >
+                      <span>{cat.label}</span>
+                      <span className="tabular-nums text-[10.5px] opacity-80">
+                        {cat.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {layoutMode === 'global' && (
+                <button
+                  type="button"
+                  onClick={onOpenAnalyticsForWallet}
+                  className="pointer-events-auto shrink-0 whitespace-nowrap h-8 px-3 inline-flex items-center gap-1.5 rounded-[8px] bg-[var(--graph-surface)] hover:bg-[var(--graph-surface-elevated)] border border-[var(--graph-border)] text-[11.5px] font-medium text-[var(--background)] cursor-pointer"
+                >
+                  <SlidersHorizontal size={13} strokeWidth={1.6} aria-hidden="true" />
+                  <span>Open analytics</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Centered Butterfly Graph Layer */}
+          <div
+            ref={butterflyLayerRef}
+            className="absolute left-0 top-0 pointer-events-none z-10"
+            style={{
+              willChange: 'transform',
+              transform: `translate3d(${(size.width * 0.5).toFixed(2)}px, ${(size.height * 0.5).toFixed(2)}px, 0)`,
+            }}
+          >
+            <div
+              style={{
+                transform: `scale(${butterflyScale})`,
+                transformOrigin: '0 0',
+                transition: 'transform 650ms cubic-bezier(0.22, 1, 0.36, 1)',
+              }}
+            >
+              {/* Smooth Tangent Cubic Bézier Relationship Curves */}
+              <svg className="overflow-visible" width={1} height={1}>
+                {[...butterfly.leftEndpoints, ...butterfly.rightEndpoints].map((ep, idx) => {
+                  const isSelected =
+                    (ep.edgeId && ep.edgeId === selectedEdgeId) ||
+                    (ep.address &&
+                      ep.kind !== 'edge' &&
+                      selectedEdgeId === null &&
+                      hoveredEndpointId === ep.id);
+                  const isHovered = hoveredEndpointId === ep.id;
+                  const pathD = `M ${ep.anchorX} ${ep.anchorY} C ${ep.c1x} ${ep.c1y}, ${ep.c2x} ${ep.c2y}, ${ep.x} ${ep.y}`;
+                  const stroke = isSelected || isHovered ? COLOR_ACCENT : COLOR_EDGE;
+                  const strokeWidth = isSelected ? 2.1 : isHovered ? 1.8 : 1.25;
+                  const opacity = isSelected ? 0.98 : isHovered ? 0.9 : 0.52;
+
+                  return (
+                    <g key={ep.id}>
+                      {/* Invisible wider hit area for clicking curves directly */}
+                      <path
+                        d={pathD}
+                        fill="none"
+                        stroke="transparent"
+                        strokeWidth={14}
+                        className="pointer-events-auto cursor-pointer"
+                        onMouseEnter={() => setHoveredEndpointId(ep.id)}
+                        onMouseLeave={() => setHoveredEndpointId(null)}
+                        onClick={() => {
+                          if (ep.kind === 'group') {
+                            onToggleExpandWing(ep.wing);
+                          } else {
+                            onSelectButterflyEndpoint(ep);
+                          }
+                        }}
+                      />
+                      <path
+                        d={pathD}
+                        fill="none"
+                        stroke={stroke}
+                        strokeWidth={strokeWidth}
+                        strokeOpacity={opacity * butterflyProgress}
+                        pathLength={100}
+                        strokeDasharray="100"
+                        strokeDashoffset={100 * (1 - butterflyProgress)}
+                        style={{
+                          transitionProperty: 'stroke, stroke-width, stroke-opacity',
+                          transitionDuration: '180ms',
+                          transitionDelay: `${idx * 12}ms`,
+                        }}
+                      />
+                    </g>
+                  );
+                })}
+
+                {/* Central Focused Entity Anchor (~44px diameter) */}
+                <circle
+                  cx={0}
+                  cy={0}
+                  r={butterfly.centerRadius + 5}
+                  fill="none"
+                  stroke={butterfly.centerRole === 'exit' ? COLOR_PRIMARY : COLOR_ACCENT}
+                  strokeWidth={1.6}
+                  strokeOpacity={0.92}
+                />
+                <circle
+                  cx={0}
+                  cy={0}
+                  r={butterfly.centerRadius}
+                  fill={ROLE_COLORS[butterfly.centerRole]}
+                  stroke={CANVAS_BG}
+                  strokeWidth={2}
+                />
+              </svg>
+
+              {/* Central Wallet Label */}
+              <div
+                className="absolute left-0 top-[30px] -translate-x-1/2 text-center whitespace-nowrap pointer-events-none"
+              >
+                <div className="text-[11.5px] font-semibold tabular-nums text-[var(--background)]">
+                  {butterfly.centerLabel}
+                </div>
+                <div className="text-[10px] text-[var(--graph-muted)]">
+                  {butterfly.totalLeftCount} in · {butterfly.totalRightCount} out/linked
+                </div>
+              </div>
+
+              {/* Wing Endpoints & Sequential Labels */}
+              {[...butterfly.leftEndpoints, ...butterfly.rightEndpoints].map((ep, idx) => {
+                const isSelected = Boolean(ep.edgeId && ep.edgeId === selectedEdgeId);
+                const isHovered = hoveredEndpointId === ep.id;
+                const isLeft = ep.wing === 'left';
+                const revealOpacity = Math.max(0, Math.min(1, (butterflyProgress - 0.35) / 0.65));
+
+                return (
+                  <button
+                    key={ep.id}
+                    type="button"
+                    onClick={() => {
+                      if (ep.kind === 'group') {
+                        onToggleExpandWing(ep.wing);
+                      } else {
+                        onSelectButterflyEndpoint(ep);
+                      }
+                    }}
+                    onMouseEnter={() => setHoveredEndpointId(ep.id)}
+                    onMouseLeave={() => setHoveredEndpointId(null)}
+                    style={{
+                      left: `${ep.x}px`,
+                      top: `${ep.y}px`,
+                      transform: isLeft
+                        ? 'translate(calc(-100% + 9px), -50%)'
+                        : 'translate(-9px, -50%)',
+                      opacity: revealOpacity,
+                      transitionDelay: `${idx * 18}ms`,
+                    }}
+                    className={`pointer-events-auto absolute inline-flex items-center gap-2.5 py-0.5 px-1.5 rounded-[6px] whitespace-nowrap cursor-pointer transition-colors ${
+                      isLeft ? 'flex-row-reverse text-right' : 'text-left'
+                    } ${isSelected || isHovered ? 'bg-[var(--graph-surface-elevated)]' : 'hover:bg-[var(--graph-surface)]'}`}
+                  >
+                    <span
+                      className="rounded-full shrink-0 border transition-transform duration-150"
+                      style={{
+                        width: `${ep.radius * 2}px`,
+                        height: `${ep.radius * 2}px`,
+                        backgroundColor:
+                          isSelected || isHovered
+                            ? COLOR_ACCENT
+                            : ep.kind === 'group'
+                            ? CANVAS_SURFACE
+                            : ROLE_COLORS[ep.role],
+                        borderColor: ep.kind === 'group' ? COLOR_TEXT_MUTED : CANVAS_BG,
+                        transform: isHovered ? 'scale(1.16)' : 'scale(1)',
+                      }}
+                      aria-hidden="true"
+                    />
+                    <span className="leading-tight">
+                      <span
+                        className={`block text-[11px] font-medium ${
+                          ep.kind === 'group'
+                            ? 'text-[var(--accent)]'
+                            : 'text-[var(--background)]'
+                        }`}
+                      >
+                        {ep.label}
+                      </span>
+                      <span className="block text-[10px] tabular-nums text-[var(--graph-muted)]">
+                        {ep.sublabel}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Subtle Hover Tooltip (120ms appearance, overview/contextual only) */}
+      {hoveredNode && interactionMode !== 'focused' && (
+        <div
+          role="status"
+          style={{
+            left: Math.min(size.width - 230, Math.max(12, hoveredNode.sx + 16)),
+            top: Math.max(12, Math.min(size.height - 92, hoveredNode.sy - 16)),
+            transition: 'opacity 120ms ease-out',
+          }}
+          className="pointer-events-none absolute z-20 bg-[var(--graph-surface)] border border-[var(--graph-border)] rounded-[8px] px-2.5 py-1.5 text-[11px]"
+        >
+          <div className="tabular-nums font-medium text-[var(--background)]">
+            {hoveredNode.node.isCluster
+              ? hoveredNode.node.label
+              : hoveredNode.node.address
+              ? truncateHex(hoveredNode.node.address, 8, 6)
+              : hoveredNode.node.label}
+          </div>
+          <div className="text-[var(--graph-muted)] text-[10.5px]">
+            {hoveredNode.node.isCluster
+              ? `${hoveredNode.node.sublabel || 'Cluster'} · Click to expand`
+              : `${hoveredNode.node.role} · Hop ${hoveredNode.node.hop}`}
+          </div>
+        </div>
+      )}
+
+      {/* Compact Bottom-Center Control Bar */}
+      {scene && (
+        <div
+          role="toolbar"
+          aria-label="Graph navigation controls"
+          className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex flex-wrap sm:flex-nowrap items-center justify-center gap-1 max-w-[calc(100%-24px)] bg-[var(--graph-surface)] border border-[var(--graph-border)] rounded-[12px] px-2 py-1"
+        >
+          {isPresenting ? (
+            <>
+              <button
+                type="button"
+                onClick={handlePlayToggle}
+                aria-label={isPlaying ? 'Pause growth' : 'Play growth'}
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] font-medium text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+              >
+                {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                <span>{isPlaying ? 'Pause' : 'Play'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleReplay}
+                aria-label="Replay hop growth"
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw size={13} />
+                <span>Replay</span>
+              </button>
+
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+
+              <span className="px-2 text-[11px] tabular-nums text-[var(--background)] whitespace-nowrap">
+                Hop {displayHop} / {scene.maxHop}
+              </span>
+
+              <div className="flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]">
+                {([1, 2, 4] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSpeed(s)}
+                    aria-pressed={speed === s}
+                    className={`h-6 px-2 rounded-[5px] text-[11px] tabular-nums cursor-pointer ${
+                      speed === s
+                        ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                        : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                    }`}
+                  >
+                    {s}x
+                  </button>
+                ))}
+              </div>
+
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+
+              <div className="flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]" role="group" aria-label="Graph dimension mode">
+                {(['2d', '3d'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => handleSwitchViewMode(m)}
+                    aria-pressed={viewMode === m}
+                    className={`h-6 px-2 rounded-[5px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                      viewMode === m
+                        ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                        : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                    }`}
+                  >
+                    {m === '2d' ? '2D' : '3D Plane'}
+                  </button>
+                ))}
+              </div>
+
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+
+              <button
+                type="button"
+                onClick={onExitPresentation}
+                aria-label="Exit presentation mode"
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+              >
+                <Minimize2 size={13} />
+                <span>Exit</span>
+              </button>
+            </>
+          ) : interactionMode !== 'overview' ? (
+            <>
+              <button
+                type="button"
+                onClick={onClearSelection}
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] font-medium text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+              >
+                <ArrowLeft size={13} />
+                <span>Return to network</span>
+              </button>
+              {interactionMode === 'contextual' && (
+                <>
+                  <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+                  <div className="flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]" role="group" aria-label="Graph dimension mode">
+                    {(['2d', '3d'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => handleSwitchViewMode(m)}
+                        aria-pressed={viewMode === m}
+                        className={`h-6 px-2 rounded-[5px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                          viewMode === m
+                            ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                            : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                        }`}
+                      >
+                        {m === '2d' ? '2D' : '3D Plane'}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+                  <button
+                    type="button"
+                    onClick={onOpenAnalyticsForWallet}
+                    className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] font-medium text-[var(--accent)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+                  >
+                    <SlidersHorizontal size={13} />
+                    <span>Analyze wallet</span>
+                  </button>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={handlePlayToggle}
+                aria-label={isPlaying ? 'Pause growth' : 'Play growth'}
+                className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded-[7px] text-[12px] font-medium text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+              >
+                {isPlaying ? <Pause size={13} /> : <Play size={13} />}
+                <span>{isPlaying ? 'Pause' : 'Play'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleReplay}
+                aria-label="Replay trace hops"
+                className="h-7 px-2 inline-flex items-center gap-1 rounded-[7px] text-[12px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw size={13} />
+                <span className="hidden md:inline">Replay</span>
+              </button>
+
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+
+              <span className="px-1.5 text-[11px] tabular-nums text-[var(--graph-muted)] whitespace-nowrap">
+                Hop {displayHop}/{scene.maxHop}
+              </span>
+
+              <div className="hidden sm:flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]">
+                {([1, 2, 4] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSpeed(s)}
+                    aria-pressed={speed === s}
+                    className={`h-6 px-1.5 rounded-[5px] text-[11px] tabular-nums cursor-pointer ${
+                      speed === s
+                        ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                        : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                    }`}
+                  >
+                    {s}x
+                  </button>
+                ))}
+              </div>
+
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+
+              {/* 2D vs 3D Plane Switcher */}
+              <div
+                className="flex items-center gap-0.5 bg-[var(--graph-bg)] rounded-[7px] p-0.5 border border-[var(--graph-border)]"
+                role="group"
+                aria-label="Graph dimension mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleSwitchViewMode('2d')}
+                  aria-pressed={viewMode === '2d'}
+                  className={`h-6 px-2 rounded-[5px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    viewMode === '2d'
+                      ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                      : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                  }`}
+                >
+                  2D
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchViewMode('3d')}
+                  aria-pressed={viewMode === '3d'}
+                  className={`h-6 px-2 inline-flex items-center gap-1 rounded-[5px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    viewMode === '3d'
+                      ? 'bg-[var(--primary)] text-[var(--text)] font-semibold'
+                      : 'text-[var(--graph-muted)] hover:text-[var(--background)]'
+                  }`}
+                >
+                  <Box size={11.5} aria-hidden="true" />
+                  <span>3D Plane</span>
+                </button>
+              </div>
+
+              {/* Uncollapse / Expand All wallets vs Clustered toggle */}
+              {(scene.totalClusters > 0 || forceShowAll || (network && network.wallets.length > 48)) && (
+                <button
+                  type="button"
+                  onClick={onToggleForceShowAll}
+                  aria-pressed={forceShowAll}
+                  title={
+                    forceShowAll
+                      ? 'Collapse supporting wallets back into numbered groups'
+                      : 'Expand all wallet groups across the plane'
+                  }
+                  className={`h-7 px-2.5 inline-flex items-center gap-1 rounded-[7px] text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                    forceShowAll
+                      ? 'bg-[var(--accent)] text-[var(--text)] font-semibold'
+                      : 'text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)]'
+                  }`}
+                >
+                  <Layers size={12} aria-hidden="true" />
+                  <span>{forceShowAll ? 'Collapse All' : 'Expand All'}</span>
+                </button>
+              )}
+
+              <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+
+              <button
+                type="button"
+                onClick={() =>
+                  animateCameraTo(camRef.current.panX, camRef.current.panY, camRef.current.zoom * 1.25, 240)
+                }
+                aria-label="Zoom in"
+                className="w-7 h-7 inline-flex items-center justify-center rounded-[7px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer"
+              >
+                <ZoomIn size={13} />
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  animateCameraTo(camRef.current.panX, camRef.current.panY, camRef.current.zoom * 0.8, 240)
+                }
+                aria-label="Zoom out"
+                className="w-7 h-7 inline-flex items-center justify-center rounded-[7px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer"
+              >
+                <ZoomOut size={13} />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => fitOverviewCamera(false)}
+                aria-label="Fit network to view"
+                className="h-7 px-2 inline-flex items-center gap-1 rounded-[7px] text-[12px] text-[var(--graph-muted)] hover:text-[var(--background)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+              >
+                <Crosshair size={13} />
+                <span className="hidden sm:inline">Fit</span>
+              </button>
+
+              {!forceShowAll && scene.expandedClusters > 0 && (
+                <>
+                  <span className="h-4 w-px bg-[var(--graph-border)] mx-0.5" aria-hidden="true" />
+                  <button
+                    type="button"
+                    onClick={onCollapseAllClusters}
+                    className="h-7 px-2 inline-flex items-center gap-1 rounded-[7px] text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--graph-surface-elevated)] cursor-pointer whitespace-nowrap"
+                  >
+                    <Layers size={13} />
+                    <span>Collapse ({scene.expandedClusters})</span>
+                  </button>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+````
+
+## File: new-ui/src/types/forensics.ts
+````typescript
+export type CaseMode = 'INVESTIGATION' | 'DEMONSTRATION';
+
+export type CaseStatus =
+  | 'queued'
+  | 'running'
+  | 'partial'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type SupportedChain = 'ETH' | 'POLYGON' | 'BSC' | 'TRON';
+
+export type NodeRole = 'origin' | 'intermediate' | 'boundary' | 'exit';
+
+export interface CaseProgress {
+  phase?: string;
+  slices?: number;
+  saved_responses?: number;
+  paused_for_budget?: boolean;
+  retry_at?: number;
+}
+
+export interface CaseIncident {
+  id: string;
+  tx_hash: string;
+  from: string;
+  to: string;
+  amount: string;
+  attributed_raw: string;
+  hop_number: number;
+  evidence_id: string;
+}
+
+export interface CaseEdge {
+  id: string;
+  tx_hash: string;
+  from: string;
+  to: string;
+  raw_amount: string;
+  attributed_raw: string;
+  amount: string;
+  decimals: number;
+  hop_number: number;
+  timestamp: number;
+  evidence_id: string;
+}
+
+export interface CaseExit {
+  address: string;
+  name: string;
+  kind: 'EXCHANGE';
+  source: string;
+  compliance_contact?: string;
+}
+
+export interface CaseBoundary {
+  address: string;
+  kind: 'BRIDGE' | 'MIXER';
+  source: string;
+  status: 'unresolved';
+}
+
+export interface CaseFinding {
+  rule: string;
+  classification: 'observation' | 'inference';
+  address: string;
+  explanation: string;
+  related_addresses?: string[];
+  evidence_ids: string[];
+}
+
+export interface CaseResult {
+  version: string;
+  chain: string;
+  asset: string;
+  principal_raw: string;
+  decimals: number;
+  coverage: 'partial' | 'complete_within_scope';
+  limitations: string[];
+  incident: CaseIncident;
+  nodes: string[];
+  edges: CaseEdge[];
+  exits: CaseExit[];
+  boundaries: CaseBoundary[];
+  findings: CaseFinding[];
+}
+
+export interface CaseRecord {
+  id: string;
+  owner: string;
+  reference: string;
+  mode: CaseMode;
+  status: CaseStatus;
+  error: string | null;
+  progress: CaseProgress | null;
+  result: CaseResult | null;
+}
+
+export interface AuthUser {
+  username: string;
+  role: string;
+}
+
+export interface AuthMeResponse {
+  username: string;
+  role: string;
+  csrf?: string;
+  csrf_token?: string;
+  csrfToken?: string;
+  development_mode?: boolean;
+  local_sandbox?: boolean;
+  sandbox_session?: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  timestamp: string | number;
+  actor: string;
+  action: string;
+  details?: string;
+}
+
+export interface RegistryLabel {
+  id?: string;
+  address: string;
+  name: string;
+  kind: 'EXCHANGE' | 'BRIDGE' | 'MIXER';
+  source: string;
+  compliance_contact?: string;
+}
+
+export interface ComplaintFromTxResponse {
+  complaint_id?: string;
+  id?: string;
+  chain: string;
+  tx_hash: string;
+  event_index?: number;
+  from?: string;
+  to?: string;
+  asset?: string;
+  amount?: string;
+  incident?: CaseIncident;
+  candidates?: Array<{ id: string; [key: string]: unknown }>;
+}
+
+export interface EvidenceVerifyResponse {
+  valid: boolean;
+  case_id?: string;
+  digest?: string;
+  message?: string;
+  checked_records?: number;
+}
+
+export interface CreateCasePayload {
+  chain: SupportedChain;
+  reference: string;
+  address?: string;
+  tx_hash?: string;
+  mode?: CaseMode;
+  event_index?: number;
+  max_hops?: number;
+  max_nodes?: number;
+  end_timestamp?: number;
+  include_internal?: boolean;
+  demo_preset?: 'basic' | 'top_tier_scam';
+}
+
+export type RoleVisibilityFilter = Record<NodeRole, boolean>;
+
+export type WorkspaceLayoutMode = 'global' | 'focused' | 'expanded';
+
+export type GraphInteractionMode = 'overview' | 'contextual' | 'focused';
+
+export type ContextualBranchCategory =
+  | 'incoming'
+  | 'outgoing'
+  | 'upstream'
+  | 'downstream'
+  | 'exits'
+  | 'boundaries'
+  | 'findings'
+  | 'evidence';
+
+export type InspectorTarget =
+  | { kind: 'node'; address: string }
+  | { kind: 'edge'; edgeId: string }
+  | null;
+````
+
+## File: new-ui/src/index.css
+````css
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+
+  /* Fibonacci Color Palette (H = 258, Accent H = (258 + 144) % 360 = 42) */
+  --primary: #8C66E3;    /* HSB(258, 55, 89) */
+  --text: #08060D;       /* HSB(258, 55, 5)  */
+  --background: #F6F2FF; /* HSB(258, 5, 100) */
+  --accent: #E3BE66;     /* HSB(42, 55, 89)  */
+
+  /* Tonal & Semantic Surfaces derived strictly from the 4 Fibonacci tokens */
+  --surface: color-mix(in srgb, var(--background) 82%, var(--primary) 4%);
+  --surface-card: color-mix(in srgb, var(--background) 92%, var(--primary) 8%);
+  --surface-accent: color-mix(in srgb, var(--background) 84%, var(--accent) 16%);
+  --surface-hover: color-mix(in srgb, var(--primary) 13%, var(--background));
+  --text-muted: color-mix(in srgb, var(--text) 62%, var(--background));
+  --text-subtle: color-mix(in srgb, var(--text) 46%, var(--background));
+  --border-subtle: color-mix(in srgb, var(--text) 11%, transparent);
+  --border-strong: color-mix(in srgb, var(--text) 20%, transparent);
+  --primary-deep: color-mix(in srgb, var(--primary) 72%, var(--text));
+  --accent-deep: color-mix(in srgb, var(--accent) 68%, var(--text));
+
+  /* Graph Viewport Surface Tokens (derived strictly from the 4 Fibonacci tokens) */
+  --graph-bg: color-mix(in srgb, var(--text) 95%, var(--primary) 5%);
+  --graph-surface: color-mix(in srgb, var(--text) 88%, var(--primary) 12%);
+  --graph-surface-elevated: color-mix(in srgb, var(--text) 80%, var(--primary) 20%);
+  --graph-border: color-mix(in srgb, var(--primary) 26%, var(--text));
+  --graph-muted: color-mix(in srgb, var(--background) 68%, var(--primary) 32%);
+
+  /* Typography (non-monospace editorial + geometric sans) */
+  --font-display: 'Bricolage Grotesque', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+
+  /* Motion */
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-graph: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--background);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  overflow: hidden;
+}
+
+.font-display {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+}
+
+.font-numeric {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+/* Subtle proportional scrollbars aligned to Fibonacci tokens */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--primary) 45%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+````
+
 ## File: new-ui/src/WorkflowPanels.tsx
 ````typescript
 import {useEffect, useState} from 'react';
@@ -9659,6 +17615,24 @@ export function RegistryPanel({api, onError, role}: Props & {role: string}) {
       <div className="btn-row">
         <button onClick={() => refresh().catch(e => onError(e.message))}>Load registry</button>
         {role === 'ADMIN' && <button onClick={() => setEditing({})}>Add reviewed address</button>}
+        {role === 'ADMIN' && (
+          <button
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await api('/registry/seed-starter', {});
+                await refresh();
+              } catch (e: any) {
+                onError(e.message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Seed starter reviewed registry
+          </button>
+        )}
       </div>
 
       {rows.map(r => (
@@ -10232,93 +18206,11 @@ export function CaseWorkflow({
 }
 ````
 
-## File: new-ui/.env.example
-````
-# TraceX Frontend — Environment Variables
-# Copy this to .env.local for local dev, or set these in Vercel dashboard
-
-# Render backend URL (no trailing slash)
-VITE_API_URL=https://tracex-backend-h8f4.onrender.com
-VITE_WS_URL=wss://tracex-backend-h8f4.onrender.com
-````
-
-## File: new-ui/index.html
-````html
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TraceX — Investigation workspace</title>
-  <meta name="description" content="Evidence-linked cryptocurrency investigation prototype. Independent validation and legal review pending." />
-</head>
-<body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>
-</html>
-````
-
-## File: new-ui/vite.config.ts
-````typescript
-import tailwindcss from '@tailwindcss/vite';
-import react from '@vitejs/plugin-react';
-import path from 'path';
-import {defineConfig} from 'vite';
-
-export default defineConfig(() => {
-  return {
-    plugins: [react(), tailwindcss()],
-    resolve: {
-      alias: {
-        '@': path.resolve(__dirname, '.'),
-      },
-    },
-    server: {
-      host: '127.0.0.1',
-      port: 3000,
-      proxy: {
-        '/api': 'http://127.0.0.1:8000',
-        '/ws': {target: 'ws://127.0.0.1:8000', ws: true},
-      },
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
-      hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
-    },
-  };
-});
-````
-
-## File: scripts/seed_exchanges.py
-````python
-"""Retired: labels require authenticated human review and supporting provenance."""
-if __name__ == '__main__':
-    raise SystemExit('Automatic label seeding is disabled. Use the ADMIN-only POST /api/v1/labels endpoint. Existing legacy data can be quarantined with scripts/quarantine_legacy_labels.py.')
-````
-
-## File: .env.example
-````
-# Private configuration. Never commit your populated .env.
-DATABASE_URL=sqlite:///./cryptofraud.db
-# Set false ONLY for loopback HTTP development. Keep true behind production TLS.
-COOKIE_SECURE=false
-# Optional loopback-only development login bypass; never enable for deployment.
-TRACEX_DEV_AUTH_BYPASS=false
-ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
-POSTGRES_PASSWORD=
-ETH_RPC_URL=
-POLYGON_RPC_URL=
-BSC_RPC_URL=
-ETHERSCAN_API_KEY=
-TRONGRID_API_KEY=
-EVM_CONFIRMATIONS=12
-# Automatic 180-second work slices before a one-click resource-budget pause.
-# Range 1-100. Saved evidence is reused; this does not change tracing depth.
-TRACEX_MAX_WORK_SLICES=20
-# Operator-reviewed CCTP v1 contract/domain registry; empty means unresolved.
-CCTP_V1_TRANSMITTERS={}
-
-# Reviewed direct Uniswap v2 pool registry; empty rejects swap continuation.
-V2_POOL_REGISTRY={}
+## File: docker-compose.yml
+````yaml
+include:
+  - path: ./docker/compose.investigation.yml
+    project_directory: ./docker
 ````
 
 ## File: backend/investigation/application.py
@@ -10350,13 +18242,19 @@ async def lifespan(app):
     initialize()
     admin_user = os.getenv('TRACEX_BOOTSTRAP_ADMIN_USER', '').strip()
     admin_pass = os.getenv('TRACEX_BOOTSTRAP_ADMIN_PASSWORD', '')
-    if admin_user and len(admin_pass) >= 14:
+    if admin_user and len(admin_pass) >= 4:
         from backend.investigation.store import User, audit
-        from backend.investigation.auth import password_hash
+        from backend.investigation.auth import password_hash, verify_password
         with Session() as db:
-            if not db.get(User, admin_user):
+            existing = db.get(User, admin_user)
+            if not existing:
                 db.add(User(username=admin_user, password_hash=password_hash(admin_pass), role='ADMIN', disabled=0))
                 audit(db, 'system', 'bootstrap', 'user_provisioned', {'username': admin_user, 'role': 'ADMIN'})
+                db.commit()
+            elif not verify_password(admin_pass, existing.password_hash):
+                existing.password_hash = password_hash(admin_pass)
+                existing.disabled = 0
+                audit(db, 'system', 'bootstrap', 'user_password_updated', {'username': admin_user})
                 db.commit()
     yield
 
@@ -10696,6 +18594,8 @@ class EVMProvider(Provider):
             if boundary.get('status') != '1' or not str(boundary.get('result', '')).isdigit():
                 raise Unavailable('Historical index could not resolve the investigation end time to a block')
             end_block = min(end_block, int(boundary['result']))
+            if not getattr(self, 'replay', False):
+                time.sleep(0.25)
         actions = [action]
         if root['asset']=='native' and getattr(self,'include_internal',False):
             actions.append('txlistinternal')
@@ -10706,6 +18606,8 @@ class EVMProvider(Provider):
             if cursor['done']:
                 continue
             for page in range(cursor['page'], self.pages+1):
+                if page > 1 and not getattr(self, 'replay', False):
+                    time.sleep(0.25)
                 params = {'chainid':CHAINS[self.chain][0], 'module':'account', 'action':history_action,
                           'address':address, 'startblock':root['block'], 'endblock':end_block,
                           'page':page, 'offset':100, 'sort':'asc', 'apikey':key}
@@ -10838,27 +18740,6 @@ class TronProvider(Provider):
 
 def provider_for(chain, capture, pages=5):
     return (TronProvider if chain == 'TRON' else EVMProvider)(chain, capture, pages)
-````
-
-## File: docker/Dockerfile.frontend
-````
-FROM node:22-alpine AS build
-WORKDIR /app
-COPY new-ui/package.json new-ui/package-lock.json ./
-RUN npm ci
-COPY new-ui ./
-RUN npm run build
-FROM nginx:alpine
-COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
-EXPOSE 80
-````
-
-## File: docker-compose.yml
-````yaml
-include:
-  - path: ./docker/compose.investigation.yml
-    project_directory: ./docker
 ````
 
 ## File: backend/investigation/store.py
@@ -11050,6 +18931,232 @@ class CaseReview(Base):
     note = Column(Text, nullable=False)
     result_sha256 = Column(String, nullable=False)
     created = Column(Float, default=time.time)
+````
+
+## File: new-ui/src/components/FindingsDrawer.tsx
+````typescript
+import { ArrowUpRight, X } from 'lucide-react';
+import type { CaseFinding } from '../types/forensics';
+import { truncateHex } from '../utils/formatters';
+
+interface FindingsDrawerProps {
+  open: boolean;
+  findings: CaseFinding[];
+  selectedFindingIndex: number | null;
+  onSelectFinding: (index: number | null) => void;
+  onClose: () => void;
+}
+
+export function FindingsDrawer({
+  open,
+  findings,
+  selectedFindingIndex,
+  onSelectFinding,
+  onClose,
+}: FindingsDrawerProps) {
+  if (!open) return null;
+
+  return (
+    <aside
+      aria-label="Forensic findings"
+      className="w-full lg:w-[340px] shrink-0 h-full bg-[var(--surface-card)] border border-[var(--border-subtle)] rounded-[18px] flex flex-col overflow-hidden"
+    >
+      <div className="px-4 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-baseline gap-2">
+          <h2 className="font-display text-[16px] font-bold text-[var(--text)]">
+            Forensic Findings
+          </h2>
+          <span className="text-[12px] font-numeric font-semibold text-[var(--primary-deep)]">
+            {findings.length}
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          {selectedFindingIndex !== null && (
+            <button
+              type="button"
+              onClick={() => onSelectFinding(null)}
+              className="text-[12px] font-semibold text-[var(--primary-deep)] hover:underline cursor-pointer"
+            >
+              Clear
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close findings drawer"
+            className="w-8 h-8 inline-flex items-center justify-center rounded-full text-[var(--text-muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+          >
+            <X size={15} strokeWidth={1.8} />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+        {findings.length === 0 ? (
+          <p className="p-3 text-[12.5px] text-[var(--text-muted)]">
+            No automated findings recorded for this investigation.
+          </p>
+        ) : (
+          findings.map((f, idx) => {
+            const isSelected = selectedFindingIndex === idx;
+            return (
+              <button
+                key={`${f.rule}-${f.address}-${idx}`}
+                type="button"
+                onClick={() => {
+                  onSelectFinding(isSelected ? null : idx);
+                  onClose();
+                }}
+                aria-pressed={isSelected}
+                className={`w-full text-left p-3.5 rounded-[14px] border transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-[var(--text)] text-[var(--background)] border-[var(--text)]'
+                    : 'bg-[var(--background)] hover:bg-[var(--surface-hover)] text-[var(--text)] border-[var(--border-subtle)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-display text-[13.5px] font-bold truncate">
+                    {f.rule}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10.5px] font-semibold shrink-0 ${
+                      isSelected
+                        ? 'bg-[var(--accent)] text-[var(--text)]'
+                        : 'bg-[var(--surface-accent)] text-[var(--accent-deep)]'
+                    }`}
+                  >
+                    {f.classification}
+                  </span>
+                </div>
+                <div
+                  className={`flex items-center justify-between gap-2 text-[12px] font-numeric font-medium mt-1 ${
+                    isSelected ? 'text-[var(--primary)]' : 'text-[var(--primary-deep)]'
+                  }`}
+                >
+                  <span>{truncateHex(f.address, 8, 6)}</span>
+                  <ArrowUpRight size={13} aria-hidden="true" />
+                </div>
+                <p
+                  className={`text-[12px] mt-1.5 leading-snug ${
+                    isSelected ? 'opacity-80' : 'text-[var(--text-muted)]'
+                  }`}
+                >
+                  {f.explanation}
+                </p>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+}
+````
+
+## File: new-ui/index.html
+````html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TraceX — Blockchain Forensics</title>
+    <meta name="description" content="Automated blockchain forensics and fund-flow network intelligence platform." />
+    <meta property="og:title" content="TraceX — Blockchain Forensics" />
+    <meta property="og:description" content="Automated blockchain forensics and fund-flow network intelligence platform." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,600;12..96,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[var(--background)] text-[var(--text)] antialiased selection:bg-[var(--primary)]/30 selection:text-[var(--text)]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+````
+
+## File: .gitignore
+````
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+htmlcov/
+.coverage
+*.sqlite3
+*.db
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+.npm
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Environment & Secrets
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Operating System
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Output / generated files
+/tmp/
+/output/
+*.pdf
+*.zip
+
+# Ponytail
+ponytail.md
+
+# Internal planning & workflow docs (not for public repo)
+.planning/
+TRACEX_*.md
+PERSON*.md
+GITHUB_TWO_PERSON_WORKFLOW.md
+TraceX_Person*_*.md
+
+# AI Studio raw export (code is integrated into new-ui/)
+tracex-ai-studio-export/
+.audit/
+*.db-wal
+*.db-shm
+*.backup
+````
+
+## File: backend/main.py
+````python
+"""Public API entrypoint; legacy prototype routers are intentionally not mounted."""
+from backend.investigation.application import app
 ````
 
 ## File: new-ui/src/components/studio/ForensicCanvas3D.tsx
@@ -12017,10 +20124,16 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.1",
     "@react-three/postprocessing": "^3.1.2",
-    "@tailwindcss/vite": "^4.1.14",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/d3-force": "^3.0.10",
+    "@types/d3-quadtree": "^3.0.6",
+    "@types/d3-shape": "^3.2.0",
     "@types/three": "^0.186.0",
     "@vitejs/plugin-react": "^5.0.4",
     "axios": "^1.20.0",
+    "d3-force": "^3.0.1",
+    "d3-quadtree": "^3.0.2",
+    "d3-shape": "^3.2.1",
     "framer-motion": "^13.4.4",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
@@ -12040,85 +20153,6 @@ export const ForensicCanvas3D: React.FC<ForensicCanvas3DProps> = ({
     "vite": "^6.2.3"
   }
 }
-````
-
-## File: .gitignore
-````
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-venv/
-.venv/
-*.egg-info/
-dist/
-build/
-.pytest_cache/
-htmlcov/
-.coverage
-*.sqlite3
-*.db
-
-# Node / Next.js
-node_modules/
-.next/
-out/
-*.tsbuildinfo
-.npm
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# Environment & Secrets
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# Operating System
-.DS_Store
-Thumbs.db
-Desktop.ini
-
-# Output / generated files
-/tmp/
-/output/
-*.pdf
-*.zip
-
-# Ponytail
-ponytail.md
-
-# Internal planning & workflow docs (not for public repo)
-.planning/
-TRACEX_*.md
-PERSON*.md
-GITHUB_TWO_PERSON_WORKFLOW.md
-TraceX_Person*_*.md
-
-# AI Studio raw export (code is integrated into new-ui/)
-tracex-ai-studio-export/
-.audit/
-*.db-wal
-*.db-shm
-*.backup
-````
-
-## File: backend/main.py
-````python
-"""Public API entrypoint; legacy prototype routers are intentionally not mounted."""
-from backend.investigation.application import app
 ````
 
 ## File: new-ui/src/components/studio/Scene3D.tsx
@@ -14186,9 +22220,1061 @@ function EvidenceInspection({detail}: {detail: any}) {
 }
 ````
 
+## File: new-ui/src/api/client.ts
+````typescript
+import type {
+  AuditEntry,
+  AuthMeResponse,
+  CaseRecord,
+  ComplaintFromTxResponse,
+  CreateCasePayload,
+  EvidenceVerifyResponse,
+  RegistryLabel,
+} from '../types/forensics';
+
+const API_BASE = '/api/v1';
+
+// Stored strictly in memory (never localStorage/sessionStorage)
+let inMemoryCsrfToken: string | null = null;
+let inMemorySandboxSession: string | null = null;
+
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token;
+}
+
+export function getCsrfToken(): string | null {
+  return inMemoryCsrfToken;
+}
+
+function withSandboxSessionHeader(headers: Headers): Headers {
+  if (inMemorySandboxSession) {
+    headers.set('X-TraceX-Session', inMemorySandboxSession);
+  }
+  return headers;
+}
+
+export class ApiError extends Error {
+  status: number;
+  detail: string;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = message;
+  }
+}
+
+async function parseErrorMessage(res: Response): Promise<string> {
+  const text = await res.text().catch(() => '');
+  if (!text) return `Request failed (${res.status})`;
+  try {
+    const parsed = JSON.parse(text) as { detail?: string; error?: string; message?: string };
+    return parsed.detail || parsed.error || parsed.message || `Request failed (${res.status})`;
+  } catch {
+    return text.slice(0, 200);
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  options: RequestInit = {}
+): Promise<{ data: T; headers: Headers }> {
+  const method = (options.method || 'GET').toUpperCase();
+  const headers = new Headers(options.headers || {});
+
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  withSandboxSessionHeader(headers);
+
+  if (method !== 'GET' && method !== 'HEAD' && inMemoryCsrfToken) {
+    headers.set('X-CSRF-Token', inMemoryCsrfToken);
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    method,
+    headers,
+    credentials: 'include',
+  });
+
+  if (!res.ok) {
+    const msg = await parseErrorMessage(res);
+    throw new ApiError(res.status, msg);
+  }
+
+  const data = (await res.json()) as T;
+  return { data, headers: res.headers };
+}
+
+export const apiClient = {
+  async getMe(): Promise<{ user: AuthMeResponse; isLocalSandbox: boolean }> {
+    const headers = withSandboxSessionHeader(new Headers());
+    const res = await fetch(`${API_BASE}/auth/me`, {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+    });
+    const isLocalSandbox = res.headers.get('X-TraceX-Local-Sandbox') === 'true';
+    if (!res.ok) {
+      const msg = await parseErrorMessage(res);
+      const err = new ApiError(res.status, msg);
+      (err as ApiError & { isLocalSandbox?: boolean }).isLocalSandbox = isLocalSandbox;
+      throw err;
+    }
+    const data = (await res.json()) as AuthMeResponse;
+    const token = data.csrf || data.csrf_token || data.csrfToken || null;
+    if (token) {
+      setCsrfToken(token);
+    }
+    if (data.sandbox_session) {
+      inMemorySandboxSession = data.sandbox_session;
+    }
+    return { user: data, isLocalSandbox: isLocalSandbox || Boolean(data.development_mode || data.local_sandbox) };
+  },
+
+  async login(username: string, password: string): Promise<AuthMeResponse> {
+    const { data } = await requestJson<AuthMeResponse>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    const token = data.csrf || data.csrf_token || data.csrfToken || null;
+    setCsrfToken(token);
+    inMemorySandboxSession = data.sandbox_session || null;
+    return data;
+  },
+
+  async logout(): Promise<void> {
+    try {
+      await requestJson('/auth/logout', { method: 'POST', body: JSON.stringify({}) });
+    } finally {
+      setCsrfToken(null);
+      inMemorySandboxSession = null;
+    }
+  },
+
+  async listCases(): Promise<CaseRecord[]> {
+    const { data } = await requestJson<CaseRecord[] | { cases: CaseRecord[] }>('/cases');
+    if (Array.isArray(data)) return data;
+    return data.cases ?? [];
+  },
+
+  async getCase(caseId: string): Promise<CaseRecord> {
+    const { data } = await requestJson<CaseRecord>(`/cases/${encodeURIComponent(caseId)}`);
+    return data;
+  },
+
+  async createCase(payload: CreateCasePayload): Promise<CaseRecord> {
+    const body = {
+      reference: payload.reference,
+      mode: payload.mode || 'INVESTIGATION',
+      chain: payload.chain,
+      tx_hash: payload.tx_hash || (payload.mode === 'DEMONSTRATION' ? '0x' + '0'.repeat(64) : ''),
+      event_index: payload.event_index ?? -1,
+      max_hops: payload.max_hops ?? 5,
+      max_nodes: payload.max_nodes ?? 100,
+      max_pages: 5,
+      end_timestamp: payload.end_timestamp ?? null,
+      include_internal: payload.include_internal ?? false,
+      ...(payload.demo_preset ? { demo_preset: payload.demo_preset } : {}),
+    };
+    const { data } = await requestJson<CaseRecord>('/cases', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    return data;
+  },
+
+  async fromTransaction(payload: {
+    chain: string;
+    tx_hash: string;
+    event_index?: number;
+    reference?: string;
+  }): Promise<ComplaintFromTxResponse> {
+    const { data } = await requestJson<ComplaintFromTxResponse>('/complaints/from-transaction', {
+      method: 'POST',
+      body: JSON.stringify({
+        reference: payload.reference || `TX-${payload.tx_hash.slice(0, 10)}`,
+        chain: payload.chain,
+        tx_hash: payload.tx_hash,
+      }),
+    });
+    return data;
+  },
+
+  async confirmComplaint(payload: {
+    complaint_id?: string;
+    candidate_id?: string;
+    chain: string;
+    tx_hash: string;
+    reference: string;
+    event_index?: number;
+    max_hops?: number;
+    max_nodes?: number;
+    end_timestamp?: number;
+    include_internal?: boolean;
+  }): Promise<CaseRecord> {
+    const cid = payload.complaint_id;
+    if (!cid || !payload.candidate_id) {
+      throw new ApiError(422, 'Complaint search returned no matching transfer candidate to confirm.');
+    }
+    const { data } = await requestJson<CaseRecord>(
+      `/complaints/${encodeURIComponent(cid)}/confirm`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          candidate_id: payload.candidate_id,
+          max_hops: payload.max_hops ?? 5,
+          max_nodes: payload.max_nodes ?? 100,
+        }),
+      }
+    );
+    return data;
+  },
+
+  async replayCase(caseId: string): Promise<CaseRecord> {
+    await requestJson(`/cases/${encodeURIComponent(caseId)}/replay`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    return this.getCase(caseId);
+  },
+
+  async getCaseAudit(caseId: string): Promise<AuditEntry[]> {
+    const { data } = await requestJson<AuditEntry[] | { entries: AuditEntry[] }>(
+      `/cases/${encodeURIComponent(caseId)}/audit`
+    );
+    if (Array.isArray(data)) return data;
+    return data.entries ?? [];
+  },
+
+  async resumeCase(caseId: string): Promise<CaseRecord> {
+    const { data } = await requestJson<CaseRecord>(`/cases/${encodeURIComponent(caseId)}/resume`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    return data;
+  },
+
+  async cancelCase(caseId: string): Promise<CaseRecord> {
+    await requestJson(`/cases/${encodeURIComponent(caseId)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    return this.getCase(caseId);
+  },
+
+  async continueCase(
+    caseId: string,
+    _payload: { boundary_address?: string }
+  ): Promise<CaseRecord> {
+    const { data } = await requestJson<CaseRecord>(
+      `/cases/${encodeURIComponent(caseId)}/rerun`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+    return data;
+  },
+
+  async seedStarterRegistry(): Promise<{ seeded: number; labels: RegistryLabel[] }> {
+    const { data } = await requestJson<{ count?: number; seeded?: string[] }>(
+      '/registry/seed-starter',
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+    const labels = await this.listRegistry();
+    return { seeded: data.count ?? data.seeded?.length ?? 0, labels };
+  },
+
+  async listRegistry(): Promise<RegistryLabel[]> {
+    const { data } = await requestJson<RegistryLabel[] | { labels: RegistryLabel[] }>('/registry');
+    if (Array.isArray(data)) return data;
+    return data.labels ?? [];
+  },
+
+  async addRegistryLabel(label: RegistryLabel): Promise<RegistryLabel> {
+    const today = new Date().toISOString().slice(0, 10);
+    const nextYear = `${Number(today.slice(0, 4)) + 1}${today.slice(4)}`;
+    const sourceUrl = label.source.startsWith('https://')
+      ? label.source
+      : 'https://etherscan.io/address/' + label.address;
+    const { data } = await requestJson<RegistryLabel>('/labels', {
+      method: 'POST',
+      body: JSON.stringify({
+        chain: 'ETH',
+        address: label.address,
+        name: label.name,
+        kind: label.kind,
+        source: sourceUrl,
+        verified_at: today,
+        jurisdiction: 'Operator Reviewed',
+        compliance_contact: label.compliance_contact || 'Pending review',
+        contact_source: sourceUrl,
+        contact_verified_at: today,
+        review_due_at: nextYear,
+        confidence_basis: `Operator-reviewed ${label.kind} attribution added via TraceX workstation.`,
+        supporting_evidence: `Operator-reviewed ${label.kind} label for ${label.address} (${label.name}) sourced from ${sourceUrl}.`,
+        status: 'active',
+      }),
+    });
+    return data;
+  },
+
+  async getReportHtml(caseId: string): Promise<string> {
+    const headers = withSandboxSessionHeader(new Headers());
+    const res = await fetch(`${API_BASE}/cases/${encodeURIComponent(caseId)}/report`, {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, await parseErrorMessage(res));
+    }
+    return res.text();
+  },
+
+  async downloadReportPdf(caseId: string): Promise<Blob> {
+    const headers = withSandboxSessionHeader(new Headers());
+    const res = await fetch(`${API_BASE}/cases/${encodeURIComponent(caseId)}/report.pdf`, {
+      method: 'GET',
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, await parseErrorMessage(res));
+    }
+    return res.blob();
+  },
+
+  async exportEvidence(caseId: string): Promise<{ blob: Blob; filename: string }> {
+    const headers = withSandboxSessionHeader(new Headers({ 'Content-Type': 'application/json' }));
+    if (inMemoryCsrfToken) headers.set('X-CSRF-Token', inMemoryCsrfToken);
+    const res = await fetch(`${API_BASE}/cases/${encodeURIComponent(caseId)}/evidence/export`, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, await parseErrorMessage(res));
+    }
+    const text = await res.text();
+    return {
+      blob: new Blob([text], { type: 'application/json' }),
+      filename: `tracex-evidence-${caseId}.json`,
+    };
+  },
+
+  async verifyEvidence(caseId: string, evidenceJson: unknown): Promise<EvidenceVerifyResponse> {
+    const { data } = await requestJson<EvidenceVerifyResponse>(
+      `/cases/${encodeURIComponent(caseId)}/evidence/verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify(evidenceJson),
+      }
+    );
+    return data;
+  },
+};
+````
+
 ## File: new-ui/src/App.tsx
 ````typescript
-export { default } from "./InvestigationApp";
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ApiError, apiClient } from './api/client';
+import { AdminToolsModal } from './components/AdminToolsModal';
+import { AnalyticsPanel } from './components/AnalyticsPanel';
+import { AuthScreen } from './components/AuthScreen';
+import { CasesDrawer } from './components/CasesDrawer';
+import { FindingsDrawer } from './components/FindingsDrawer';
+import { ForensicsNetworkCanvas } from './components/ForensicsNetworkCanvas';
+import { InvestigationStrip } from './components/InvestigationStrip';
+import { NewCaseModal } from './components/NewCaseModal';
+import { HtmlReportModal, VerifyEvidenceModal } from './components/ReportAndVerifyModals';
+import { SideNavRail, type WorkspaceRightPanel } from './components/SideNavRail';
+import { TopNavBar } from './components/TopNavBar';
+import {
+  buildForensicNetwork,
+  buildVisibleNetworkScene,
+  type ButterflyEndpoint,
+} from './engine/networkModel';
+import type {
+  AuthMeResponse,
+  AuthUser,
+  CaseRecord,
+  ContextualBranchCategory,
+  GraphInteractionMode,
+  NodeRole,
+  RoleVisibilityFilter,
+  WorkspaceLayoutMode,
+} from './types/forensics';
+
+const DEFAULT_ROLE_FILTER: RoleVisibilityFilter = {
+  origin: true,
+  intermediate: true,
+  boundary: true,
+  exit: true,
+};
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export default function App() {
+  const [authChecking, setAuthChecking] = useState(true);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [isLocalSandbox, setIsLocalSandbox] = useState(false);
+
+  const [cases, setCases] = useState<CaseRecord[]>([]);
+  const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
+  const [activeCaseDetail, setActiveCaseDetail] = useState<CaseRecord | null>(null);
+
+  // Adaptive workspace & graph interaction states
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [casesDrawerOpen, setCasesDrawerOpen] = useState(false);
+  const [findingsDrawerOpen, setFindingsDrawerOpen] = useState(false);
+  const [roleFilter, setRoleFilter] = useState<RoleVisibilityFilter>(DEFAULT_ROLE_FILTER);
+  const [selectedFindingIndex, setSelectedFindingIndex] = useState<number | null>(null);
+  const [forceShowAll, setForceShowAll] = useState(false);
+
+  const [interactionMode, setInteractionMode] = useState<GraphInteractionMode>('overview');
+  const [layoutMode, setLayoutMode] = useState<WorkspaceLayoutMode>('global');
+  const [selectedAddress, setSelectedAddress] = useState<string | null>(null);
+  const [focusedCategory, setFocusedCategory] = useState<ContextualBranchCategory | null>(null);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [expandedClusterIds, setExpandedClusterIds] = useState<Set<string>>(() => new Set());
+  const [expandedWings, setExpandedWings] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+
+  const [isPresenting, setIsPresenting] = useState(false);
+  const [newCaseOpen, setNewCaseOpen] = useState(false);
+  const [adminToolsOpen, setAdminToolsOpen] = useState(false);
+  const [reportHtml, setReportHtml] = useState<string | null>(null);
+  const [verifyOpen, setVerifyOpen] = useState(false);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+
+  const resetGraphExploration = useCallback(() => {
+    setInteractionMode('overview');
+    setLayoutMode('global');
+    setSelectedAddress(null);
+    setFocusedCategory(null);
+    setSelectedEdgeId(null);
+    setSelectedFindingIndex(null);
+    setExpandedClusterIds(new Set());
+    setExpandedWings({ left: false, right: false });
+    setForceShowAll(false);
+  }, []);
+
+  const loadCases = useCallback(
+    async (preferredCaseId?: string) => {
+      try {
+        const list = await apiClient.listCases();
+        setCases(list);
+        const targetId =
+          preferredCaseId ||
+          (list.some((c) => c.id === activeCaseId) ? activeCaseId : list[0]?.id ?? null);
+        setActiveCaseId(targetId);
+        if (targetId) {
+          const detail = await apiClient.getCase(targetId);
+          setActiveCaseDetail(detail);
+        } else {
+          setActiveCaseDetail(null);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          setUser(null);
+          return;
+        }
+        setGlobalError(err instanceof ApiError ? err.detail : 'Failed to load cases.');
+      }
+    },
+    [activeCaseId]
+  );
+
+  // Initial auth probe on boot
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiClient.getMe();
+        if (cancelled) return;
+        setUser({ username: res.user.username, role: res.user.role });
+        setIsLocalSandbox(res.isLocalSandbox);
+      } catch (err) {
+        if (cancelled) return;
+        if (
+          err instanceof ApiError &&
+          (err as ApiError & { isLocalSandbox?: boolean }).isLocalSandbox
+        ) {
+          setIsLocalSandbox(true);
+        }
+        setUser(null);
+      } finally {
+        if (!cancelled) setAuthChecking(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Load cases once authenticated
+  useEffect(() => {
+    if (!user) return;
+    loadCases();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user]);
+
+  // Poll active case while queued or running
+  useEffect(() => {
+    if (!user || !activeCaseId || !activeCaseDetail) return;
+    if (activeCaseDetail.status !== 'queued' && activeCaseDetail.status !== 'running') return;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const updated = await apiClient.getCase(activeCaseId);
+        setActiveCaseDetail(updated);
+        setCases((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [user, activeCaseId, activeCaseDetail]);
+
+  // Escape exits presentation mode or closes transient drawers cleanly
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isPresenting) {
+        setIsPresenting(false);
+        if (document.fullscreenElement) {
+          document.exitFullscreen?.().catch(() => {});
+        }
+        return;
+      }
+      if (casesDrawerOpen) setCasesDrawerOpen(false);
+      if (findingsDrawerOpen) setFindingsDrawerOpen(false);
+      if (mobileMenuOpen) setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isPresenting, casesDrawerOpen, findingsDrawerOpen, mobileMenuOpen]);
+
+  const forensicNetwork = useMemo(() => {
+    if (!activeCaseDetail?.result) return null;
+    return buildForensicNetwork(activeCaseDetail.result);
+  }, [activeCaseDetail?.result]);
+
+  const visibleScene = useMemo(() => {
+    if (!forensicNetwork) return null;
+    return buildVisibleNetworkScene(forensicNetwork, expandedClusterIds, forceShowAll);
+  }, [forensicNetwork, expandedClusterIds, forceShowAll]);
+
+  const ensureWalletVisibleInScene = useCallback(
+    (address: string) => {
+      if (!visibleScene) return;
+      const mappedId = visibleScene.walletToSceneNodeId.get(address.toLowerCase());
+      if (mappedId && mappedId.startsWith('cluster:')) {
+        setExpandedClusterIds((prev) => {
+          const next = new Set(prev);
+          next.add(mappedId);
+          return next;
+        });
+      }
+    },
+    [visibleScene]
+  );
+
+  const handleAuthSuccess = (authRes: AuthMeResponse) => {
+    setUser({ username: authRes.username, role: authRes.role });
+    setGlobalError(null);
+  };
+
+  const handleSignOut = async () => {
+    await apiClient.logout();
+    setUser(null);
+    setCases([]);
+    setActiveCaseId(null);
+    setActiveCaseDetail(null);
+    resetGraphExploration();
+    setIsPresenting(false);
+  };
+
+  const handleSelectCase = async (caseId: string) => {
+    setActiveCaseId(caseId);
+    setRoleFilter(DEFAULT_ROLE_FILTER);
+    resetGraphExploration();
+    setGlobalError(null);
+    try {
+      const detail = await apiClient.getCase(caseId);
+      setActiveCaseDetail(detail);
+    } catch (err) {
+      setGlobalError(err instanceof ApiError ? err.detail : 'Failed to load case details.');
+    }
+  };
+
+  const handleCaseCreated = (created: CaseRecord) => {
+    setCasesDrawerOpen(false);
+    setFindingsDrawerOpen(false);
+    setCases((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+    setActiveCaseId(created.id);
+    setActiveCaseDetail(created);
+    setRoleFilter(DEFAULT_ROLE_FILTER);
+    resetGraphExploration();
+  };
+
+  const handleCaseUpdated = (updated: CaseRecord) => {
+    setCases((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    if (updated.id === activeCaseId) {
+      setActiveCaseDetail(updated);
+    }
+  };
+
+  const handleEnterPresent = () => {
+    setCasesDrawerOpen(false);
+    setFindingsDrawerOpen(false);
+    setLayoutMode('global');
+    setIsPresenting(true);
+    try {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } catch {
+      // Embedded iframes may reject browser fullscreen; 100vw x 100vh overlay still applies
+    }
+  };
+
+  const handleExitPresent = () => {
+    setIsPresenting(false);
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  const handleToggleRole = (role: NodeRole) => {
+    setRoleFilter((prev) => ({ ...prev, [role]: !prev[role] }));
+  };
+
+  const handleSelectWallet = useCallback(
+    (address: string) => {
+      ensureWalletVisibleInScene(address);
+      setSelectedAddress(address);
+      setSelectedEdgeId(null);
+      setInteractionMode('contextual');
+      setFocusedCategory(null);
+    },
+    [ensureWalletVisibleInScene]
+  );
+
+  const handleClearSelectionOrBack = useCallback(() => {
+    if (interactionMode === 'focused') {
+      setInteractionMode('contextual');
+      setFocusedCategory(null);
+      setSelectedEdgeId(null);
+      setLayoutMode('global');
+      setExpandedWings({ left: false, right: false });
+    } else if (interactionMode === 'contextual') {
+      setInteractionMode('overview');
+      setSelectedAddress(null);
+      setSelectedEdgeId(null);
+      setLayoutMode('global');
+    }
+  }, [interactionMode]);
+
+  const handleReturnToOverview = useCallback(() => {
+    setInteractionMode('overview');
+    setSelectedAddress(null);
+    setFocusedCategory(null);
+    setSelectedEdgeId(null);
+    setLayoutMode('global');
+    setExpandedWings({ left: false, right: false });
+  }, []);
+
+  const handleSelectBranchCategory = useCallback((category: ContextualBranchCategory) => {
+    setFocusedCategory(category);
+    setInteractionMode('focused');
+    setSelectedEdgeId(null);
+    setExpandedWings({ left: false, right: false });
+  }, []);
+
+  const handleSelectButterflyEndpoint = useCallback((ep: ButterflyEndpoint) => {
+    setCasesDrawerOpen(false);
+    setFindingsDrawerOpen(false);
+    if (ep.edgeId) {
+      setSelectedEdgeId(ep.edgeId);
+    } else {
+      setSelectedEdgeId(null);
+    }
+    setLayoutMode((prev) => (prev === 'expanded' ? 'expanded' : 'focused'));
+  }, []);
+
+  const handleOpenAnalyticsForWallet = useCallback(() => {
+    if (!selectedAddress) return;
+    setCasesDrawerOpen(false);
+    setFindingsDrawerOpen(false);
+    setLayoutMode((prev) => (prev === 'global' ? 'focused' : prev));
+  }, [selectedAddress]);
+
+  const handleSelectFinding = useCallback(
+    (index: number | null) => {
+      setSelectedFindingIndex(index);
+      if (index !== null && activeCaseDetail?.result?.findings[index]) {
+        const f = activeCaseDetail.result.findings[index];
+        if (f.address) {
+          ensureWalletVisibleInScene(f.address);
+          setSelectedAddress(f.address);
+          setSelectedEdgeId(null);
+          setInteractionMode('contextual');
+          setFocusedCategory(null);
+          setCasesDrawerOpen(false);
+          setFindingsDrawerOpen(false);
+          setLayoutMode('focused');
+        }
+      }
+    },
+    [activeCaseDetail?.result, ensureWalletVisibleInScene]
+  );
+
+  const handleExpandCluster = useCallback((clusterId: string) => {
+    setExpandedClusterIds((prev) => {
+      if (prev.has(clusterId)) return prev;
+      const next = new Set(prev);
+      next.add(clusterId);
+      return next;
+    });
+  }, []);
+
+  const handleCollapseAllClusters = useCallback(() => {
+    setExpandedClusterIds(new Set());
+  }, []);
+
+  const handleToggleExpandWing = useCallback((wing: 'left' | 'right') => {
+    setExpandedWings((prev) => ({ ...prev, [wing]: !prev[wing] }));
+  }, []);
+
+  const handleNavigateAddressFromAnalytics = useCallback(
+    (address: string) => {
+      ensureWalletVisibleInScene(address);
+      setSelectedAddress(address);
+      setSelectedEdgeId(null);
+      setExpandedWings({ left: false, right: false });
+    },
+    [ensureWalletVisibleInScene]
+  );
+
+  const handleViewHtmlReport = async () => {
+    if (!activeCaseDetail) return;
+    setGlobalError(null);
+    try {
+      const html = await apiClient.getReportHtml(activeCaseDetail.id);
+      setReportHtml(html);
+    } catch (err) {
+      setGlobalError(err instanceof ApiError ? err.detail : 'Unable to load HTML report.');
+    }
+  };
+
+  const handleDownloadPdfReport = async () => {
+    if (!activeCaseDetail) return;
+    setGlobalError(null);
+    try {
+      const blob = await apiClient.downloadReportPdf(activeCaseDetail.id);
+      triggerBlobDownload(blob, `tracex-report-${activeCaseDetail.reference}.pdf`);
+    } catch (err) {
+      setGlobalError(err instanceof ApiError ? err.detail : 'Unable to download PDF report.');
+    }
+  };
+
+  const handleExportEvidenceJson = async () => {
+    if (!activeCaseDetail) return;
+    setGlobalError(null);
+    try {
+      const { blob, filename } = await apiClient.exportEvidence(activeCaseDetail.id);
+      triggerBlobDownload(blob, filename);
+    } catch (err) {
+      setGlobalError(err instanceof ApiError ? err.detail : 'Unable to export evidence JSON.');
+    }
+  };
+
+  const highlightedAddresses = useMemo(() => {
+    const set = new Set<string>();
+    if (
+      selectedFindingIndex !== null &&
+      activeCaseDetail?.result?.findings[selectedFindingIndex]
+    ) {
+      const f = activeCaseDetail.result.findings[selectedFindingIndex];
+      if (f.address) set.add(f.address.toLowerCase());
+      f.related_addresses?.forEach((a) => set.add(a.toLowerCase()));
+    }
+    return set;
+  }, [selectedFindingIndex, activeCaseDetail?.result]);
+
+  if (authChecking) {
+    return (
+      <div className="h-screen w-screen bg-[var(--background)] flex items-center justify-center text-[13.5px] font-medium text-[var(--text-muted)]">
+        Loading TraceX workspace…
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen onSuccess={handleAuthSuccess} isLocalSandbox={isLocalSandbox} />;
+  }
+
+  const emptyRoleCounts: Record<NodeRole, number> = {
+    origin: 0,
+    intermediate: 0,
+    boundary: 0,
+    exit: 0,
+  };
+
+  const analyticsActive =
+    layoutMode !== 'global' && Boolean(forensicNetwork && activeCaseDetail?.result && selectedAddress);
+
+  const activeRightPanel: WorkspaceRightPanel = casesDrawerOpen
+    ? 'cases'
+    : findingsDrawerOpen
+    ? 'findings'
+    : analyticsActive
+    ? 'analytics'
+    : 'none';
+
+  // Graph container shrinks smoothly alongside unified right column — zero overlapping drawers
+  const graphWidthClass =
+    layoutMode === 'expanded'
+      ? 'hidden lg:block lg:w-[40%]'
+      : layoutMode === 'focused'
+      ? 'hidden lg:block lg:w-[62%]'
+      : casesDrawerOpen || findingsDrawerOpen
+      ? 'hidden lg:block lg:flex-1'
+      : 'w-full';
+
+  return (
+    <div className="h-screen w-screen flex bg-[var(--background)] text-[var(--text)] overflow-hidden">
+      {/* Left Vertical Navigation Rail */}
+      {!isPresenting && (
+        <SideNavRail
+          user={user}
+          casesCount={cases.length}
+          findingsCount={activeCaseDetail?.result?.findings.length ?? 0}
+          activeRightPanel={activeRightPanel}
+          mobileOpen={mobileMenuOpen}
+          hasActiveCase={Boolean(activeCaseDetail)}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+          onSelectNetwork={() => {
+            setCasesDrawerOpen(false);
+            setFindingsDrawerOpen(false);
+            handleReturnToOverview();
+          }}
+          onToggleCases={() => {
+            setFindingsDrawerOpen(false);
+            setLayoutMode('global');
+            setCasesDrawerOpen((o) => !o);
+          }}
+          onToggleFindings={() => {
+            setCasesDrawerOpen(false);
+            setLayoutMode('global');
+            setFindingsDrawerOpen((o) => !o);
+          }}
+          onOpenTools={() => setAdminToolsOpen(true)}
+          onOpenReport={handleViewHtmlReport}
+          onOpenNewCase={() => setNewCaseOpen(true)}
+          onSignOut={handleSignOut}
+        />
+      )}
+
+      {/* Right Main Editorial Shell */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[var(--background)]">
+        {!isPresenting && (
+          <TopNavBar
+            activeCase={activeCaseDetail}
+            interactionMode={interactionMode}
+            selectedAddress={selectedAddress}
+            focusedCategory={focusedCategory}
+            onOpenMobileMenu={() => setMobileMenuOpen(true)}
+            onReturnToOverview={handleReturnToOverview}
+            onOpenNewCase={() => setNewCaseOpen(true)}
+            onEnterPresent={handleEnterPresent}
+            onViewHtmlReport={handleViewHtmlReport}
+            onDownloadPdfReport={handleDownloadPdfReport}
+            onExportEvidenceJson={handleExportEvidenceJson}
+            onOpenVerifyEvidence={() => setVerifyOpen(true)}
+          />
+        )}
+
+        {!isPresenting && (
+          <InvestigationStrip
+            activeCase={activeCaseDetail}
+            clusterCount={visibleScene?.totalClusters ?? 0}
+            findingsCount={activeCaseDetail?.result?.findings.length ?? 0}
+            findingsOpen={findingsDrawerOpen}
+            onToggleFindings={() => {
+              setCasesDrawerOpen(false);
+              setLayoutMode('global');
+              setFindingsDrawerOpen((o) => !o);
+            }}
+          />
+        )}
+
+        {globalError && !isPresenting && (
+          <div
+            role="alert"
+            className="mx-4 sm:mx-5 mb-2.5 px-4 py-2 rounded-[12px] bg-[var(--surface-accent)] border border-[var(--accent-deep)] text-[12.5px] font-medium text-[var(--text)] flex items-center justify-between gap-4 shrink-0"
+          >
+            <span>{globalError}</span>
+            <button
+              type="button"
+              onClick={() => setGlobalError(null)}
+              className="text-[12px] font-semibold underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {!isPresenting &&
+          activeCaseDetail &&
+          (activeCaseDetail.error ||
+            activeCaseDetail.status === 'running' ||
+            activeCaseDetail.status === 'queued') && (
+            <div className="mx-4 sm:mx-5 mb-2.5 px-4 py-1.5 rounded-[12px] bg-[var(--surface-card)] border border-[var(--border-subtle)] text-[12px] text-[var(--text-muted)] flex items-center justify-between gap-4 shrink-0">
+              <span>
+                {activeCaseDetail.error
+                  ? `Trace notice: ${activeCaseDetail.error}`
+                  : `Trace ${activeCaseDetail.status}: ${activeCaseDetail.progress?.phase || 'processing'} (${activeCaseDetail.progress?.slices ?? 0} slices)`}
+              </span>
+            </div>
+          )}
+
+        {/* Adaptive Graph-First Main Stage (100% <-> 62/38 <-> 40/60, zero overlapping drawers) */}
+        <main className="relative flex-1 flex gap-3.5 px-4 sm:px-5 pb-4 min-w-0 min-h-0 overflow-hidden">
+          {/* Graph Canvas Container (stays continuously mounted across all modes) */}
+          <div
+            style={{
+              transitionProperty: 'width',
+              transitionDuration: '650ms',
+              transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            }}
+            className={
+              isPresenting
+                ? 'fixed inset-0 z-40 w-screen h-screen'
+                : `${graphWidthClass} h-full min-w-0 min-h-0 rounded-[18px] overflow-hidden border border-[var(--border-strong)] shadow-sm`
+            }
+          >
+            <ForensicsNetworkCanvas
+              caseId={activeCaseId}
+              network={forensicNetwork}
+              scene={visibleScene}
+              roleFilter={roleFilter}
+              roleCounts={forensicNetwork?.roleCounts ?? emptyRoleCounts}
+              highlightedAddresses={highlightedAddresses}
+              interactionMode={interactionMode}
+              layoutMode={layoutMode}
+              selectedAddress={selectedAddress}
+              focusedCategory={focusedCategory}
+              selectedEdgeId={selectedEdgeId}
+              expandedWings={expandedWings}
+              forceShowAll={forceShowAll}
+              isPresenting={isPresenting}
+              onToggleRole={handleToggleRole}
+              onToggleForceShowAll={() => setForceShowAll((v) => !v)}
+              onSelectWallet={handleSelectWallet}
+              onClearSelection={handleClearSelectionOrBack}
+              onExpandCluster={handleExpandCluster}
+              onCollapseAllClusters={handleCollapseAllClusters}
+              onSelectBranchCategory={handleSelectBranchCategory}
+              onSelectButterflyEndpoint={handleSelectButterflyEndpoint}
+              onToggleExpandWing={handleToggleExpandWing}
+              onOpenAnalyticsForWallet={handleOpenAnalyticsForWallet}
+              onExitPresentation={handleExitPresent}
+            />
+          </div>
+
+          {/* Unified Right Column (Cases, Findings, or AnalyticsPanel — never overlaps graph) */}
+          {!isPresenting && casesDrawerOpen && (
+            <CasesDrawer
+              open={casesDrawerOpen}
+              cases={cases}
+              activeCaseId={activeCaseId}
+              onSelectCase={handleSelectCase}
+              onOpenNewCase={() => setNewCaseOpen(true)}
+              onClose={() => setCasesDrawerOpen(false)}
+            />
+          )}
+
+          {!isPresenting && findingsDrawerOpen && (
+            <FindingsDrawer
+              open={findingsDrawerOpen}
+              findings={activeCaseDetail?.result?.findings ?? []}
+              selectedFindingIndex={selectedFindingIndex}
+              onSelectFinding={handleSelectFinding}
+              onClose={() => setFindingsDrawerOpen(false)}
+            />
+          )}
+
+          {!isPresenting && !casesDrawerOpen && !findingsDrawerOpen && (
+            <AnalyticsPanel
+              layoutMode={layoutMode}
+              network={forensicNetwork}
+              result={activeCaseDetail?.result ?? null}
+              selectedAddress={selectedAddress}
+              selectedEdgeId={selectedEdgeId}
+              onSelectAddress={handleNavigateAddressFromAnalytics}
+              onSelectEdge={setSelectedEdgeId}
+              onToggleExpand={() =>
+                setLayoutMode((m) => (m === 'expanded' ? 'focused' : 'expanded'))
+              }
+              onClose={() => setLayoutMode('global')}
+              onExportEvidenceJson={handleExportEvidenceJson}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Modals */}
+      <NewCaseModal
+        open={newCaseOpen}
+        onClose={() => setNewCaseOpen(false)}
+        onCaseCreated={handleCaseCreated}
+      />
+
+      <AdminToolsModal
+        open={adminToolsOpen}
+        user={user}
+        activeCase={activeCaseDetail}
+        onClose={() => setAdminToolsOpen(false)}
+        onCaseUpdated={handleCaseUpdated}
+      />
+
+      <HtmlReportModal
+        open={reportHtml !== null}
+        html={reportHtml ?? ''}
+        caseReference={activeCaseDetail?.reference ?? ''}
+        onClose={() => setReportHtml(null)}
+      />
+
+      <VerifyEvidenceModal
+        open={verifyOpen}
+        caseId={activeCaseId}
+        caseReference={activeCaseDetail?.reference ?? ''}
+        onClose={() => setVerifyOpen(false)}
+      />
+    </div>
+  );
+}
 ````
 
 ## File: README.md

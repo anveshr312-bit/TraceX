@@ -381,27 +381,33 @@ export function AnalyticsPanel({
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 pt-3 border-t border-[var(--border-subtle)]">
-                <div>
+                <div className="min-w-0">
                   <div className="text-[11px] text-[var(--text-muted)]">Attributed inflow</div>
-                  <div className="font-display font-numeric text-[15px] font-bold text-[var(--text)] mt-0.5">
+                  <div
+                    title={result.asset}
+                    className="font-display font-numeric text-[14px] font-bold text-[var(--text)] mt-0.5 break-words"
+                  >
                     {formatRawAmount(wallet.attributedInRaw, result.decimals, result.asset)}
                   </div>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-[11px] text-[var(--text-muted)]">Attributed outflow</div>
-                  <div className="font-display font-numeric text-[15px] font-bold text-[var(--text)] mt-0.5">
+                  <div
+                    title={result.asset}
+                    className="font-display font-numeric text-[14px] font-bold text-[var(--text)] mt-0.5 break-words"
+                  >
                     {formatRawAmount(wallet.attributedOutRaw, result.decimals, result.asset)}
                   </div>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-[11px] text-[var(--text-muted)]">Observed transfers</div>
-                  <div className="font-display font-numeric text-[15px] font-bold text-[var(--text)] mt-0.5">
+                  <div className="font-display font-numeric text-[14px] font-bold text-[var(--text)] mt-0.5 break-words">
                     {wallet.incomingEdgeIds.length} in · {wallet.outgoingEdgeIds.length} out
                   </div>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-[11px] text-[var(--text-muted)]">Downstream reach</div>
-                  <div className="font-display font-numeric text-[15px] font-bold text-[var(--text)] mt-0.5">
+                  <div className="font-display font-numeric text-[14px] font-bold text-[var(--text)] mt-0.5 break-words">
                     {wallet.downstreamExitAddresses.length} exits · {wallet.downstreamBoundaryAddresses.length} bnd
                   </div>
                 </div>
