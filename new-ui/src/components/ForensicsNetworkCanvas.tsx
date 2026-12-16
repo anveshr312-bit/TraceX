@@ -682,7 +682,7 @@ export function ForensicsNetworkCanvas({
       // Advance continuous cinematic hop playback & camera carry
       const cam = camRef.current;
       if (isPlayingRef.current) {
-        const nextHop = playbackHopRef.current + dt * speedRef.current * 0.56;
+        const nextHop = playbackHopRef.current + dt * speedRef.current * 0.9;
         if (nextHop >= curScene.maxHop) {
           playbackHopRef.current = curScene.maxHop;
           setDisplayHop(curScene.maxHop);
@@ -848,15 +848,25 @@ export function ForensicsNetworkCanvas({
       const playHop = playbackHopRef.current;
       const playbackActive = isPlayingRef.current || playHop < curScene.maxHop - 0.01;
 
+      const nodeRevealCache = new Map<number, number>();
       const getNodeReveal = (hop: number): number => {
         if (!playbackActive || hop <= 0) return 1;
+        let cached = nodeRevealCache.get(hop);
+        if (cached !== undefined) return cached;
         const raw = Math.min(1, Math.max(0, (playHop - (hop - 0.45)) / 0.45));
-        return easeGraphBezier(raw);
+        cached = easeGraphBezier(raw);
+        nodeRevealCache.set(hop, cached);
+        return cached;
       };
+      const edgeRevealCache = new Map<number, number>();
       const getEdgeReveal = (hop: number): number => {
         if (!playbackActive || hop <= 0) return 1;
+        let cached = edgeRevealCache.get(hop);
+        if (cached !== undefined) return cached;
         const raw = Math.min(1, Math.max(0, (playHop - (hop - 1)) / 0.78));
-        return easeGraphBezier(raw);
+        cached = easeGraphBezier(raw);
+        edgeRevealCache.set(hop, cached);
+        return cached;
       };
 
       // Compute projected 3D coordinates for every active node
@@ -962,7 +972,7 @@ export function ForensicsNetworkCanvas({
       const denseScene = curScene.nodes.length > 400;
       const tracerTips: Array<{ x: number; y: number; alpha: number }> = [];
 
-      if (denseScene && curMode === 'overview' && activeHoverId === null) {
+      if (denseScene && curMode === 'overview') {
         // Batch already-settled hops for 60fps
         ctx.globalAlpha = 0.2;
         ctx.strokeStyle = COLOR_EDGE;
@@ -1187,8 +1197,41 @@ export function ForensicsNetworkCanvas({
       }> = [];
       const nodeCircles: Array<{ sx: number; sy: number; r: number }> = [];
 
+      // Fast batched path for dense intermediate nodes when > 400 nodes
+      const heroAndSelectedNodes: typeof curScene.nodes = [];
+      if (denseScene) {
+        ctx.globalAlpha = 0.78;
+        ctx.fillStyle = ROLE_COLORS.intermediate;
+        ctx.beginPath();
+        for (const node of curScene.nodes) {
+          const nodeRev = getNodeReveal(node.hop);
+          if (nodeRev <= 0.01) continue;
+          const anim = animMap.get(node.id);
+          const proj = projectedNodes.get(node.id);
+          if (!anim || !proj || anim.opacity <= 0.01) continue;
+          const isSelected = node.id === selSceneId;
+          const hoverFactor = hoverAnimRef.current.get(node.id) ?? 0;
+          const isHighlighted =
+            node.address !== null && highlightedRef.current.has(node.address.toLowerCase());
+          if (node.isCluster || node.role !== 'intermediate' || isSelected || isHighlighted || hoverFactor > 0.05) {
+            heroAndSelectedNodes.push(node);
+            continue;
+          }
+          const sx = proj.sx;
+          const sy = proj.sy;
+          if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
+          const zoomScale = Math.min(1.45, Math.max(0.55, Math.sqrt(cam.zoom))) * proj.persp * 0.54;
+          const bloomScale = 0.28 + 0.72 * nodeRev;
+          const r = Math.max(1.6, anim.r * zoomScale * bloomScale);
+          nodeCircles.push({ sx, sy, r });
+          ctx.moveTo(sx + r, sy);
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        }
+        ctx.fill();
+      }
+
       // In 3D mode sort back-to-front by projected depth; in 2D sort by radius ascending
-      const sortedNodes = [...curScene.nodes].sort((a, b) => {
+      const sortedNodes = [...(denseScene ? heroAndSelectedNodes : curScene.nodes)].sort((a, b) => {
         if (is3DActive) {
           const da = projectedNodes.get(a.id)?.depth ?? 0;
           const db = projectedNodes.get(b.id)?.depth ?? 0;

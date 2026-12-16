@@ -302,16 +302,24 @@ export function AdminToolsModal({
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-[var(--border-subtle)] bg-[var(--background)]">
-                            {auditEntries.map((entry) => (
-                              <tr key={entry.id} className="text-[11.5px]">
+                            {auditEntries.map((entry, idx) => (
+                              <tr key={entry.id || idx} className="text-[11.5px]">
                                 <td className="px-3 py-2 font-numeric text-[var(--text-muted)] whitespace-nowrap">
-                                  {String(entry.timestamp).slice(0, 19).replace('T', ' ')}
+                                  {typeof entry.timestamp === 'number'
+                                    ? new Date(entry.timestamp * 1000).toISOString().slice(0, 19).replace('T', ' ')
+                                    : String(entry.timestamp || '').slice(0, 19).replace('T', ' ')}
                                 </td>
-                                <td className="px-3 py-2 text-[var(--text)] font-medium">{entry.actor}</td>
+                                <td className="px-3 py-2 text-[var(--text)] font-medium">{String(entry.actor || '')}</td>
                                 <td className="px-3 py-2 font-numeric font-semibold text-[var(--primary-deep)]">
-                                  {entry.action}
+                                  {String(entry.action || '')}
                                 </td>
-                                <td className="px-3 py-2 text-[var(--text-muted)]">{entry.details}</td>
+                                <td className="px-3 py-2 text-[var(--text-muted)] break-all max-w-[260px]">
+                                  {typeof entry.details === 'string'
+                                    ? entry.details
+                                    : entry.details
+                                    ? JSON.stringify(entry.details)
+                                    : '—'}
+                                </td>
                               </tr>
                             ))}
                           </tbody>
